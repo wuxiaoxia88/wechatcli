@@ -33,7 +33,7 @@ async fn serve_unix(db: Arc<DbCache>, names: Arc<tokio::sync::RwLock<Arc<Names>>
         std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
     }
 
-    eprintln!("[server] 监听 {}", sock_path.display());
+    crate::event!("[server] 监听 {}", sock_path.display());
 
     loop {
         let (stream, _) = listener.accept().await?;
@@ -42,7 +42,7 @@ async fn serve_unix(db: Arc<DbCache>, names: Arc<tokio::sync::RwLock<Arc<Names>>
 
         tokio::spawn(async move {
             if let Err(e) = handle_connection_unix(stream, db2, names2).await {
-                eprintln!("[server] 连接处理错误: {}", e);
+                crate::event!("[server] 连接处理错误: {}", e);
             }
         });
     }
@@ -90,7 +90,7 @@ async fn serve_windows(
     let opts = ListenerOptions::new().name(name);
     let listener = opts.create_tokio()?;
 
-    eprintln!("[server] 监听 \\\\.\\pipe\\wx-cli-daemon");
+    crate::event!("[server] 监听 \\\\.\\pipe\\wx-cli-daemon");
 
     loop {
         let conn = listener.accept().await?;
@@ -99,7 +99,7 @@ async fn serve_windows(
 
         tokio::spawn(async move {
             if let Err(e) = handle_connection_windows(conn, db2, names2).await {
-                eprintln!("[server] 连接处理错误: {}", e);
+                crate::event!("[server] 连接处理错误: {}", e);
             }
         });
     }
@@ -416,7 +416,7 @@ async fn reload_config(
     let biz_msg_db_keys = collect_db_keys(&all_keys, is_biz_msg_db_key);
 
     let names_raw = super::query::load_names(db).await.unwrap_or_else(|e| {
-        eprintln!("[server] reload: 加载联系人失败: {}", e);
+        crate::event!("[server] reload: 加载联系人失败: {}", e);
         Names {
             map: Default::default(),
             md5_to_uname: Default::default(),
@@ -434,7 +434,7 @@ async fn reload_config(
         *guard = Arc::new(new_names);
     }
 
-    eprintln!(
+    crate::event!(
         "[server] ReloadConfig: keys={} msg_shards={} contacts={}",
         key_count,
         msg_db_keys.len(),

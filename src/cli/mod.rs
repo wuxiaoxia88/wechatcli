@@ -337,6 +337,8 @@ enum Commands {
     },
     /// 环境 / 密钥 / 分片健康检查
     Doctor {
+        #[arg(long)]
+        disk: bool,
         /// 输出 JSON
         #[arg(long)]
         json: bool,
@@ -636,7 +638,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             json,
         } => extract::cmd_extract(attachment_id, output, overwrite, json),
         Commands::Daemon { cmd } => daemon_cmd::cmd_daemon(cmd),
-        Commands::Doctor { json, fix } => doctor::cmd_doctor(json, fix),
+        Commands::Doctor { json, fix, disk } => doctor::cmd_doctor(json, fix, disk),
         Commands::Key { action } => match action {
             KeyAction::Extract { hook_seconds } => key_cmd::cmd_key_extract(hook_seconds),
             KeyAction::List { json, show_secrets } => key_cmd::cmd_key_list(json, show_secrets),

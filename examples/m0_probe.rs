@@ -34,7 +34,7 @@ fn ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 fn run() -> Result<()> {
-    let home = dirs::home_dir().unwrap().join(".wx-cli");
+    let home = dirs::home_dir().unwrap().join(".wechatcli");
     let cfg: Value = serde_json::from_str(&fs::read_to_string(home.join("config.json"))?)?;
     let root = PathBuf::from(cfg["db_dir"].as_str().unwrap());
     let keys: Value = serde_json::from_str(&fs::read_to_string(home.join("all_keys.json"))?)?;

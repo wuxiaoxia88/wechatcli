@@ -1,0 +1,207 @@
+//! Data-directory policy and bounded, content-free event logging.
+use anyhow::{bail, Result};
+use serde::Serialize;
+use std::path::Path;
+pub const LOG_LIMIT: u64 = 5 * 1024 * 1024;
+pub const DATA_LIMIT: u64 = 200 * 1024 * 1024;
+const ALLOWED: &[&str] = &[
+    "config.json",
+    "all_keys.json",
+    "state.db",
+    "state.db-wal",
+    "state.db-shm",
+    "logs",
+    "models",
+    "daemon.pid",
+    "daemon.sock",
+    "last_check.json",
+    "watch_state.json",
+    "shard-meta.json",
+];
+#[derive(Serialize)]
+pub struct Audit {
+    pub total_bytes: u64,
+    pub items: std::collections::BTreeMap<String, u64>,
+    pub unexpected: Vec<String>,
+    pub logs_over_quota: bool,
+    pub data_over_quota: bool,
+}
+fn size(path: &Path) -> Result<u64> {
+    let m = std::fs::symlink_metadata(path)?;
+    if m.is_dir() {
+        let mut n = 0;
+        for e in std::fs::read_dir(path)? {
+            n += size(&e?.path())?;
+        }
+        Ok(n)
+    } else {
+        Ok(m.len())
+    }
+}
+pub fn audit(root: &Path) -> Result<Audit> {
+    let mut a = Audit {
+        total_bytes: 0,
+        items: Default::default(),
+        unexpected: vec![],
+        logs_over_quota: false,
+        data_over_quota: false,
+    };
+    if !root.exists() {
+        return Ok(a);
+    }
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let n = size(&entry.path())?;
+        a.total_bytes += n;
+        if !ALLOWED.contains(&name.as_str()) || entry.file_type()?.is_symlink() {
+            a.unexpected.push(name.clone());
+        }
+        a.items.insert(name, n);
+    }
+    a.logs_over_quota = a.items.get("logs").copied().unwrap_or(0) > LOG_LIMIT * 4;
+    a.data_over_quota = a
+        .total_bytes
+        .saturating_sub(a.items.get("models").copied().unwrap_or(0))
+        > DATA_LIMIT;
+    a.unexpected.sort();
+    Ok(a)
+}
+pub fn ensure_capacity(root: &Path, incoming: u64) -> Result<()> {
+    let usage = |a: Audit| {
+        a.total_bytes
+            .saturating_sub(a.items.get("models").copied().unwrap_or(0))
+    };
+    if usage(audit(root)?) + incoming <= DATA_LIMIT {
+        return Ok(());
+    }
+    for i in (1..=3).rev() {
+        let p = root.join(format!("logs/daemon.log.{i}"));
+        if p.exists() {
+            std::fs::remove_file(p)?;
+        }
+        if usage(audit(root)?) + incoming <= DATA_LIMIT {
+            return Ok(());
+        }
+    }
+    bail!("data quota exceeded; remove old logs and retry")
+}
+pub fn atomic_write(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let bytes = bytes.as_ref();
+    if std::fs::read(path).ok().as_deref() == Some(bytes) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(parent)?;
+    if parent == crate::config::cli_dir() {
+        ensure_capacity(parent, bytes.len() as u64)?;
+    }
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let result = (|| -> Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
+}
+pub fn rotate(path: &Path, incoming: u64) -> Result<()> {
+    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) + incoming <= LOG_LIMIT {
+        return Ok(());
+    }
+    let archive = |i| path.with_file_name(format!("daemon.log.{i}"));
+    if archive(3).exists() {
+        std::fs::remove_file(archive(3))?;
+    }
+    for i in (1..3).rev() {
+        if archive(i).exists() {
+            std::fs::rename(archive(i), archive(i + 1))?;
+        }
+    }
+    if path.exists() {
+        std::fs::rename(path, archive(1))?;
+    }
+    Ok(())
+}
+/// Logs contain event locations only; caller-supplied values never reach disk.
+pub fn redact(_message: &str) -> &'static str {
+    "[redacted]"
+}
+pub fn event(location: &str, message: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap();
+    let line = format!("{location}: {}\n", redact(&message.to_string()));
+    let path = crate::config::log_path();
+    let _ = (|| -> Result<()> {
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        rotate(&path, line.len() as u64)?;
+        ensure_capacity(&crate::config::cli_dir(), line.len() as u64)?;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        f.write_all(line.as_bytes())?;
+        Ok(())
+    })();
+}
+#[macro_export]
+macro_rules! event { ($($arg:tt)*) => { $crate::disk::event(concat!(file!(), ":", line!()), format_args!($($arg)*)) }; }
+pub fn migrate(old: &Path, new: &Path) -> Result<()> {
+    std::fs::create_dir_all(new)?;
+    for name in ["all_keys.json", "config.json"] {
+        let src = old.join(name);
+        let dst = new.join(name);
+        if src.exists() && !dst.exists() {
+            let mut bytes = std::fs::read(&src)?;
+            if name == "config.json" {
+                let mut v: serde_json::Value = serde_json::from_slice(&bytes)?;
+                v["keys_file"] = serde_json::json!("all_keys.json");
+                bytes = serde_json::to_vec_pretty(&v)?;
+            }
+            atomic_write(&dst, bytes)?;
+            std::fs::remove_file(src)?;
+        }
+    }
+    for root in [old, new] {
+        let cache = root.join("cache");
+        if cache.exists() {
+            std::fs::remove_dir_all(cache)?;
+        }
+    }
+    Ok(())
+}
+pub fn startup() -> Result<()> {
+    let new = crate::config::cli_dir();
+    let old = new.parent().unwrap().join(".wx-cli");
+    migrate(&old, &new)?;
+    for e in std::fs::read_dir(std::env::temp_dir())? {
+        let e = e?;
+        if e.file_name().to_string_lossy().starts_with("wx-cli-hook-") && e.file_type()?.is_dir() {
+            let name = e.file_name();
+            let pid = name
+                .to_string_lossy()
+                .trim_start_matches("wx-cli-hook-")
+                .parse::<i32>()
+                .ok();
+            #[cfg(unix)]
+            if pid.is_some_and(|pid| unsafe { libc::kill(pid, 0) } == 0) {
+                continue;
+            }
+            std::fs::remove_dir_all(e.path())?;
+        }
+    }
+    Ok(())
+}

@@ -29,6 +29,8 @@ mod recommended_cmd_tests {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
+    #[serde(default)]
+    pub wechat_version: String,
     pub db_dir: PathBuf,
     pub keys_file: PathBuf,
     pub decrypted_dir: PathBuf,
@@ -85,6 +87,11 @@ pub fn load_config() -> Result<Config> {
         .to_string();
 
     Ok(Config {
+        wechat_version: raw
+            .get("wechat_version")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .into(),
         db_dir,
         keys_file,
         decrypted_dir,
@@ -93,25 +100,10 @@ pub fn load_config() -> Result<Config> {
 }
 
 fn find_config_file() -> Result<PathBuf> {
-    let cwd_dir = std::env::current_dir().ok();
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(PathBuf::from));
-    let cli_home = cli_home_dir();
-    let home_dir = (cli_home != *"/tmp").then_some(cli_home.as_path());
-
-    if let Some(path) = find_existing_config_path(cwd_dir.as_deref(), exe_dir.as_deref(), home_dir)
-    {
-        return Ok(path);
-    }
-
-    Ok(default_config_path(
-        cwd_dir.as_deref(),
-        exe_dir.as_deref(),
-        home_dir,
-    ))
+    Ok(cli_dir().join("config.json"))
 }
 
+#[cfg(test)]
 fn find_existing_config_path(
     cwd_dir: Option<&Path>,
     exe_dir: Option<&Path>,
@@ -125,6 +117,7 @@ fn find_existing_config_path(
     candidates.into_iter().flatten().find(|path| path.exists())
 }
 
+#[cfg(test)]
 fn default_config_path(
     cwd_dir: Option<&Path>,
     exe_dir: Option<&Path>,
@@ -137,16 +130,18 @@ fn default_config_path(
         .unwrap_or_else(|| PathBuf::from("config.json"))
 }
 
+#[cfg(test)]
 fn config_path_in_dir(dir: &Path) -> PathBuf {
     dir.join("config.json")
 }
 
+#[cfg(test)]
 fn home_config_path(home_dir: &Path) -> PathBuf {
     home_dir.join(".wx-cli").join("config.json")
 }
 
 pub fn cli_dir() -> PathBuf {
-    cli_home_dir().join(".wx-cli")
+    cli_home_dir().join(".wechatcli")
 }
 
 fn cli_home_dir() -> PathBuf {
@@ -195,15 +190,7 @@ pub fn pid_path() -> PathBuf {
 }
 
 pub fn log_path() -> PathBuf {
-    cli_dir().join("daemon.log")
-}
-
-pub fn cache_dir() -> PathBuf {
-    cli_dir().join("cache")
-}
-
-pub fn mtime_file() -> PathBuf {
-    cache_dir().join("_mtimes.json")
+    cli_dir().join("logs/daemon.log")
 }
 
 fn default_db_dir() -> PathBuf {
@@ -523,4 +510,29 @@ mod tests {
             assert_eq!(resolved, docs, "keyword {keyword:?}");
         }
     }
+}
+
+pub fn wechat_version() -> String {
+    std::process::Command::new("/usr/libexec/PlistBuddy")
+        .args([
+            "-c",
+            "Print :CFBundleShortVersionString",
+            "/Applications/WeChat.app/Contents/Info.plist",
+        ])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_default()
+}
+pub fn container_root() -> PathBuf {
+    cli_home_dir().join("Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files")
+}
+pub fn check_container() -> Result<()> {
+    std::fs::read_dir(container_root()).map(|_|()).map_err(|e| match e.raw_os_error() { Some(1)|Some(13) => anyhow::anyhow!("没有权限读取微信容器；隐私与安全性 → 完全磁盘访问权限：授权运行 wx 的终端。Claude 应用终端面板通常无权限；sudo 子进程继承发起应用权限"), _ if e.kind()==std::io::ErrorKind::NotFound => anyhow::anyhow!("微信数据目录不存在；请安装微信并登录"), _ => anyhow::anyhow!("微信数据目录读取失败：{}",e.kind()) })
+}
+pub fn detect_db_dir_checked() -> Result<PathBuf> {
+    check_container()?;
+    auto_detect_db_dir()
+        .context("没有找到已登录账号的 db_storage；请登录微信，或配置 config.json 的 db_dir")
 }

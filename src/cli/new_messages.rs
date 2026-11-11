@@ -5,10 +5,7 @@ use anyhow::Result;
 use std::collections::HashMap;
 
 fn state_file() -> std::path::PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join(".wx-cli")
-        .join("last_check.json")
+    crate::config::cli_dir().join("last_check.json")
 }
 
 /// 加载上次的 per-session 时间戳快照
@@ -34,7 +31,7 @@ fn save_state(new_state: &HashMap<String, i64>) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(
+    crate::disk::atomic_write(
         &path,
         serde_json::to_string(&serde_json::json!({ "sessions": new_state }))?,
     )?;

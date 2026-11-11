@@ -28,7 +28,7 @@ pub fn open_encrypted_readonly(path: &Path, key_hex: &str) -> Result<Connection>
     // for SQLCipher builds that expect the salt-suffixed form.
     let key_only = format!("x'{}'", key_hex.to_lowercase());
     if try_apply_key(&conn, &key_only).is_ok() {
-        let _ = conn.execute_batch("PRAGMA query_only = ON");
+        secure_connection(&conn)?;
         return Ok(conn);
     }
 
@@ -41,8 +41,18 @@ pub fn open_encrypted_readonly(path: &Path, key_hex: &str) -> Result<Connection>
         bail!("SQLCipher 密钥不匹配: {}", path.display());
     }
 
-    let _ = conn.execute_batch("PRAGMA query_only = ON");
+    secure_connection(&conn)?;
     Ok(conn)
+}
+
+fn secure_connection(conn: &Connection) -> Result<()> {
+    conn.execute_batch("PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;")?;
+    let query_only: i64 = conn.query_row("PRAGMA query_only", [], |r| r.get(0))?;
+    let temp_store: i64 = conn.query_row("PRAGMA temp_store", [], |r| r.get(0))?;
+    if query_only != 1 || temp_store != 2 {
+        bail!("unsafe connection pragmas");
+    }
+    Ok(())
 }
 
 fn try_apply_key(conn: &Connection, keyspec: &str) -> Result<()> {

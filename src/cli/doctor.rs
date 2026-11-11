@@ -16,7 +16,16 @@ struct Check {
     fix: Option<String>,
 }
 
-pub fn cmd_doctor(json: bool, fix: bool) -> Result<()> {
+pub fn cmd_doctor(json: bool, fix: bool, disk: bool) -> Result<()> {
+    if disk {
+        let audit = crate::disk::audit(&config::cli_dir())?;
+        let ok = audit.unexpected.is_empty() && !audit.logs_over_quota && !audit.data_over_quota;
+        println!("{}", serde_json::to_string_pretty(&audit)?);
+        if !ok {
+            anyhow::bail!("磁盘审计失败；移走白名单外文件，清理旧日志后重试 wx doctor --disk");
+        }
+        return Ok(());
+    }
     let checks = run_checks();
     if json {
         let arr: Vec<_> = checks
@@ -69,6 +78,8 @@ pub fn cmd_doctor(json: bool, fix: bool) -> Result<()> {
 fn run_checks() -> Vec<Check> {
     let mut out = Vec::new();
 
+    let access = config::check_container();
+    out.push(Check { name:"完全磁盘访问权限".into(), ok:access.is_ok(), detail:access.err().map(|e|e.to_string()).unwrap_or_else(||"容器可读".into()), fix:Some("系统设置 → 隐私与安全性 → 完全磁盘访问权限：授权运行 wx 的终端并重启；Claude 应用的终端面板通常无权限，sudo 子进程继承发起应用权限".into()) });
     // WeChat process
     let wechat_pid = find_wechat_pid();
     out.push(Check {
@@ -122,9 +133,9 @@ fn run_checks() -> Vec<Check> {
         };
         out.push(Check {
             name: "WeChat 签名".into(),
-            ok: Path::new("/Applications/WeChat.app").exists(),
+            ok: kind == "ad-hoc",
             detail: kind.into(),
-            fix: Some("官网包可为 ad-hoc；官方 Developer ID 包请 sudo 内存扫描".into()),
+            fix: Some("Hardened Runtime 取钥前需重签名：退出微信，运行 sudo codesign --force --deep --sign - /Applications/WeChat.app，然后重启微信并运行 sudo wx key extract --hook-seconds 90".into()),
         });
     }
 
@@ -164,6 +175,8 @@ fn run_checks() -> Vec<Check> {
 
     // keys + missing shards
     if let Some(ref c) = cfg {
+        let current = config::wechat_version();
+        out.push(Check { name:"微信版本变化".into(), ok:!c.wechat_version.is_empty() && c.wechat_version==current, detail:if c.wechat_version.is_empty(){"取钥版本未记录".into()}else if current==c.wechat_version{"版本一致".into()}else{"版本已变化或无法读取".into()}, fix:Some("微信升级可能需重新签名：sudo codesign --force --deep --sign - /Applications/WeChat.app；重启微信后 sudo wx key extract --hook-seconds 90".into()) });
         let keys_ok = c.keys_file.exists();
         let (n_keys, known) = if keys_ok {
             load_known_entries(&c.keys_file)
@@ -178,6 +191,31 @@ fn run_checks() -> Vec<Check> {
         });
 
         let missing = scanner::list_missing_encrypted_dbs(&c.db_dir, &known);
+        for (label, prefix) in [
+            ("消息", "message/message_"),
+            ("会话", "session/"),
+            ("联系人", "contact/"),
+            ("语音(media)", "message/media_"),
+        ] {
+            let group: Vec<_> = missing
+                .iter()
+                .filter(|m| m.rel.replace('\\', "/").starts_with(prefix))
+                .collect();
+            out.push(Check {
+                name: format!("密钥覆盖/{label}"),
+                ok: n_keys > 0 && group.is_empty(),
+                detail: format!(
+                    "缺失 {} 个：{}",
+                    group.len(),
+                    group
+                        .iter()
+                        .map(|m| m.rel.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                fix: Some(config::RECOMMENDED_KEY_EXTRACT.into()),
+            });
+        }
         let critical: Vec<_> = missing
             .iter()
             .filter(|m| scanner::is_critical_missing_db(&m.rel))

@@ -183,9 +183,10 @@ async fn session_last_timestamp(db: &DbCache, username: &str) -> Option<i64> {
         Ok(Some(path)) => path,
         Ok(None) => return None,
         Err(e) => {
-            eprintln!(
+            crate::event!(
                 "[freshness] skip session_last_timestamp {}: {}",
-                username, e
+                username,
+                e
             );
             return None;
         }
@@ -194,7 +195,7 @@ async fn session_last_timestamp(db: &DbCache, username: &str) -> Option<i64> {
     let username = username.to_string();
     let username_for_query = username.clone();
     match tokio::task::spawn_blocking(move || -> Result<Option<i64>> {
-        let conn = Connection::open(&path)?;
+        let conn = path.open()?;
         let ts = conn
             .query_row(
                 "SELECT last_timestamp FROM SessionTable WHERE username = ?",
@@ -208,16 +209,18 @@ async fn session_last_timestamp(db: &DbCache, username: &str) -> Option<i64> {
     {
         Ok(Ok(ts)) => ts,
         Ok(Err(e)) => {
-            eprintln!(
+            crate::event!(
                 "[freshness] skip session_last_timestamp {}: {}",
-                username, e
+                username,
+                e
             );
             None
         }
         Err(e) => {
-            eprintln!(
+            crate::event!(
                 "[freshness] task error session_last_timestamp {}: {}",
-                username, e
+                username,
+                e
             );
             None
         }
@@ -232,7 +235,7 @@ pub async fn load_names(db: &DbCache) -> Result<Names> {
     if let Some(p) = path {
         let p2 = p.clone();
         let rows: Vec<(String, String, String, i64)> = tokio::task::spawn_blocking(move || {
-            let conn = Connection::open(&p2).context("打开 contact.db 失败")?;
+            let conn = p2.open().context("打开 contact.db 失败")?;
             let mut stmt =
                 conn.prepare("SELECT username, nick_name, remark, verify_flag FROM contact")?;
             let rows = stmt
@@ -293,7 +296,7 @@ pub async fn q_sessions(
     let limit_val = limit;
     let rows: Vec<(String, i64, Vec<u8>, i64, i64, String, String)> =
         tokio::task::spawn_blocking(move || {
-            let conn = Connection::open(&path2)?;
+            let conn = path2.open()?;
             let mut stmt = conn.prepare(
                 "SELECT username, unread_count, summary, last_timestamp,
                     last_msg_type, last_msg_sender, last_sender_display_name
@@ -945,7 +948,7 @@ pub async fn q_search(
                     debug_source,
                     Some(HashMap::from([(
                         "message/message_fts.db".into(),
-                        "online_or_cache".into(),
+                        "online".into(),
                     )])),
                     None,
                 );
@@ -960,9 +963,7 @@ pub async fn q_search(
                 return Ok(v);
             }
             Ok(None) => {}
-            Err(e) => {
-                eprintln!("[search] FTS 路径失败，回退全库扫描: {:#}", e);
-            }
+            Err(e) => return Err(e.context("FTS query failed")),
         }
     }
 
@@ -1044,11 +1045,11 @@ pub async fn q_search(
                 {
                     Ok(Ok(v)) => v,
                     Ok(Err(e)) => {
-                        eprintln!("[search] skip DB {}: {}", rel_key, e);
+                        crate::event!("[search] skip DB {}: {}", rel_key, e);
                         continue;
                     }
                     Err(e) => {
-                        eprintln!("[search] task error {}: {}", rel_key, e);
+                        crate::event!("[search] task error {}: {}", rel_key, e);
                         continue;
                     }
                 };
@@ -1143,9 +1144,11 @@ pub async fn q_search(
                             all.push(row);
                         }
                     }
-                    Err(e) => eprintln!(
+                    Err(e) => crate::event!(
                         "[search] skip table {} (db={}): {}",
-                        tname, db_path_for_log, e
+                        tname,
+                        db_path_for_log,
+                        e
                     ),
                 }
             }
@@ -1165,8 +1168,8 @@ pub async fn q_search(
                 }
                 results.extend(rows)
             }
-            Ok(Err(e)) => eprintln!("[search] skip DB: {}", e),
-            Err(e) => eprintln!("[search] task error: {}", e),
+            Ok(Err(e)) => crate::event!("[search] skip DB: {}", e),
+            Err(e) => crate::event!("[search] task error: {}", e),
         }
     }
 
@@ -1405,7 +1408,7 @@ async fn find_msg_shards(
     Ok((results, scanned))
 }
 
-#[allow(dead_code)] // tests still open by path
+#[cfg(test)]
 fn query_messages(
     db_path: &std::path::Path,
     table: &str,
@@ -1719,7 +1722,7 @@ async fn load_group_nicknames(
     };
     let chat = chat_username.to_string();
     tokio::task::spawn_blocking(move || {
-        let conn = Connection::open(&contact_p)?;
+        let conn = contact_p.open()?;
         Ok::<_, anyhow::Error>(load_group_nickname_map_from_conn(&conn, &chat, None))
     })
     .await?
@@ -1736,7 +1739,7 @@ async fn load_group_nickname_maps(
         return Ok(HashMap::new());
     };
     tokio::task::spawn_blocking(move || {
-        let conn = Connection::open(&contact_p)?;
+        let conn = contact_p.open()?;
         let mut out = HashMap::new();
         for chat in chat_usernames {
             let nicknames = load_group_nickname_map_from_conn(&conn, &chat, None);
@@ -3281,7 +3284,7 @@ pub async fn q_unread(
     let limit_val = limit;
     let rows: Vec<(String, i64, Vec<u8>, i64, i64, String, String)> =
         tokio::task::spawn_blocking(move || {
-            let conn = Connection::open(&path)?;
+            let conn = path.open()?;
             let sql = if has_filter {
                 "SELECT username, unread_count, summary, last_timestamp,
                     last_msg_type, last_msg_sender, last_sender_display_name
@@ -3403,7 +3406,7 @@ pub async fn q_members(db: &DbCache, names: &Names, chat: &str) -> Result<Value>
         let names_map2 = names_map.clone();
 
         let members_opt: Option<Vec<Value>> = tokio::task::spawn_blocking(move || {
-            let conn = Connection::open(&contact_p)?;
+            let conn = contact_p.open()?;
 
             let has_table: bool = conn
                 .query_row(
@@ -3615,7 +3618,7 @@ pub async fn q_new_messages(
         .context("无法解密 session.db")?;
 
     let all_sessions: Vec<(String, i64)> = tokio::task::spawn_blocking(move || {
-        let conn = Connection::open(&session_path)?;
+        let conn = session_path.open()?;
         let mut stmt = conn.prepare(
             "SELECT username, last_timestamp FROM SessionTable WHERE last_timestamp > 0",
         )?;
@@ -3719,7 +3722,7 @@ pub async fn q_new_messages(
             let rel_key_for_hit = shard.rel_key.clone();
 
             let Some((conn, _)) = db.open_query_conn(&rel).await? else {
-                eprintln!("[new-messages] open failed for {}", rel);
+                crate::event!("[new-messages] open failed for {}", rel);
                 continue;
             };
 
@@ -3795,11 +3798,11 @@ pub async fn q_new_messages(
             {
                 Ok(Ok(v)) => v,
                 Ok(Err(e)) => {
-                    eprintln!("[new-messages] skip {}: {}", tname_for_log, e);
+                    crate::event!("[new-messages] skip {}: {}", tname_for_log, e);
                     continue;
                 }
                 Err(e) => {
-                    eprintln!("[new-messages] task error: {}", e);
+                    crate::event!("[new-messages] task error: {}", e);
                     continue;
                 }
             };
@@ -3885,7 +3888,7 @@ pub async fn q_favorites(
         .context("找不到 favorite.db，请确认微信数据目录")?;
 
     let rows: Vec<Value> = tokio::task::spawn_blocking(move || {
-        let conn = Connection::open(&path)?;
+        let conn = path.open()?;
 
         let mut clauses: Vec<&'static str> = Vec::new();
         let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
@@ -4195,7 +4198,7 @@ pub async fn q_sns_notifications(
     let path2 = path.clone();
     type Row = (i64, i64, i64, i64, String, String, String);
     let rows: Vec<Row> = tokio::task::spawn_blocking(move || {
-        let conn = Connection::open(&path2)?;
+        let conn = path2.open()?;
         let mut clauses: Vec<&str> = Vec::new();
         let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
         if !include_read {
@@ -4253,7 +4256,7 @@ pub async fn q_sns_notifications(
         if feed_ids_clone.is_empty() {
             return Ok::<_, anyhow::Error>(HashMap::new());
         }
-        let conn = Connection::open(&path3)?;
+        let conn = path3.open()?;
         let placeholders = std::iter::repeat_n("?", feed_ids_clone.len())
             .collect::<Vec<_>>()
             .join(",");
@@ -4566,7 +4569,7 @@ pub async fn q_sns_feed(
     // (createTime 也不是列，本来就要扫全表 parse XML 才能正确按时间排序。)
     let path2 = path.clone();
     let parsed: Vec<ParsedPost> = tokio::task::spawn_blocking(move || {
-        let conn = Connection::open(&path2)?;
+        let conn = path2.open()?;
         let sql = "SELECT tid, user_name, content FROM SnsTimeLine ORDER BY tid DESC";
         let mut stmt = conn.prepare(sql)?;
         let rows = stmt.query_map([], |row| Ok((
@@ -4580,7 +4583,7 @@ pub async fn q_sns_feed(
         for row in rows {
             scanned += 1;
             if scanned > SNS_MAX_SCAN {
-                eprintln!(
+                crate::event!(
                     "[sns_feed] scan 超过硬上限 {}，结果可能不完整。建议加 --user / --since 缩小范围。",
                     SNS_MAX_SCAN
                 );
@@ -4639,7 +4642,7 @@ pub async fn q_sns_search(
 
     let path2 = path.clone();
     let parsed: Vec<ParsedPost> = tokio::task::spawn_blocking(move || {
-        let conn = Connection::open(&path2)?;
+        let conn = path2.open()?;
         let sql = "SELECT tid, user_name, content FROM SnsTimeLine \
                    WHERE content LIKE ? ESCAPE '\\' ORDER BY tid DESC";
         let mut stmt = conn.prepare(sql)?;
@@ -4655,7 +4658,7 @@ pub async fn q_sns_search(
         for row in rows {
             scanned += 1;
             if scanned > SNS_MAX_SCAN {
-                eprintln!(
+                crate::event!(
                     "[sns_search] scan 超过硬上限 {}，结果可能不完整。建议缩小 keyword 或加 --user / --since。",
                     SNS_MAX_SCAN
                 );
@@ -4812,7 +4815,7 @@ pub async fn q_biz_articles(
             .context("无法解密 session.db")?;
         let session_path2 = session_path.clone();
         let unread_rows: Vec<String> = tokio::task::spawn_blocking(move || {
-            let conn = Connection::open(&session_path2)?;
+            let conn = session_path2.open()?;
             let mut stmt =
                 conn.prepare("SELECT username FROM SessionTable WHERE unread_count > 0")?;
             let rows: Vec<String> = stmt
@@ -4841,7 +4844,7 @@ pub async fn q_biz_articles(
     let biz_usernames: HashSet<String> = tokio::task::spawn_blocking(move || {
         let mut usernames = HashSet::new();
         for biz_path in biz_paths2 {
-            let conn = Connection::open(&biz_path)?;
+            let conn = biz_path.open()?;
             let mut stmt = conn.prepare(
                 "SELECT DISTINCT user_name FROM Name2Id \
                  WHERE user_name IS NOT NULL AND user_name != ''",
@@ -4911,7 +4914,7 @@ pub async fn q_biz_articles(
         let mut all_rows: Vec<(String, i64, i64, Vec<u8>, i64)> = Vec::new();
 
         for biz_path in biz_paths3 {
-            let conn = Connection::open(&biz_path)?;
+            let conn = biz_path.open()?;
             let mut stmt = conn.prepare(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'",
             )?;
@@ -5331,9 +5334,10 @@ pub async fn q_extract(
                 match p.get_key(&wxid) {
                     Ok(km) => Some(km),
                     Err(e) => {
-                        eprintln!(
+                        crate::event!(
                             "[extract] image key 提取失败 (wxid={}): {} — V2 文件将无法解码",
-                            wxid, e
+                            wxid,
+                            e
                         );
                         None
                     }

@@ -122,19 +122,8 @@ fn start_daemon() -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        // 日志文件：~/.wx-cli/daemon.log
-        let log_path = config::log_path();
-        // 确保父目录存在
-        if let Some(parent) = log_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let (stdout_stdio, stderr_stdio) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-            .and_then(|f| f.try_clone().map(|g| (f, g)))
-            .map(|(f, g)| (std::process::Stdio::from(f), std::process::Stdio::from(g)))
-            .unwrap_or_else(|_| (std::process::Stdio::null(), std::process::Stdio::null()));
+        let stdout_stdio = std::process::Stdio::null();
+        let stderr_stdio = std::process::Stdio::null();
         let mut cmd = std::process::Command::new(&exe);
         cmd.env("WX_DAEMON_MODE", "1")
             .stdin(std::process::Stdio::null())
@@ -154,17 +143,8 @@ fn start_daemon() -> Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let log_path = config::log_path();
-        if let Some(parent) = log_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let (stdout_stdio, stderr_stdio) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-            .and_then(|f| f.try_clone().map(|g| (f, g)))
-            .map(|(f, g)| (std::process::Stdio::from(f), std::process::Stdio::from(g)))
-            .unwrap_or_else(|_| (std::process::Stdio::null(), std::process::Stdio::null()));
+        let stdout_stdio = std::process::Stdio::null();
+        let stderr_stdio = std::process::Stdio::null();
         let child = std::process::Command::new(&exe)
             .env("WX_DAEMON_MODE", "1")
             .stdin(std::process::Stdio::null())
@@ -203,7 +183,7 @@ fn write_pid_file(pid: u32, exe: &Path) -> Result<()> {
         exe: Some(exe.to_path_buf()),
     };
     let content = serde_json::to_string(&pid_file)?;
-    std::fs::write(config::pid_path(), content)
+    crate::disk::atomic_write(&config::pid_path(), content)
         .with_context(|| format!("写入 {} 失败", config::pid_path().display()))?;
     Ok(())
 }

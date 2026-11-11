@@ -67,16 +67,23 @@ pub fn save(meta: &ShardMetaFile) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    if let Ok(bytes) = std::fs::read(&path) {
+        if let Ok(mut old) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            let mut current = serde_json::to_value(meta).unwrap_or_default();
+            old.as_object_mut().map(|v| v.remove("written_at_ns"));
+            current.as_object_mut().map(|v| v.remove("written_at_ns"));
+            if old == current {
+                return;
+            }
+        }
+    }
     let mut out = meta.clone();
     out.written_at_ns = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     if let Ok(json) = serde_json::to_string_pretty(&out) {
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(tmp, path);
-        }
+        let _ = crate::disk::atomic_write(&path, json);
     }
 }
 

@@ -42,13 +42,8 @@ pub fn cmd_voice_export(svr_id: i64, chat: Option<String>, output: String) -> Re
     }
 
     for (path, key) in candidates {
-        let conn = match sqlcipher::open_encrypted_readonly(&path, &key) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("skip {}: {:#}", path.display(), e);
-                continue;
-            }
-        };
+        let conn = sqlcipher::open_encrypted_readonly(&path, &key)
+            .context("media database: online_open_failed")?;
         let has = conn
             .query_row(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='VoiceInfo'",

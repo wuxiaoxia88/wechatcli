@@ -121,7 +121,7 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
             }),
         );
     }
-    std::fs::write(&keys_file_path, serde_json::to_string_pretty(&keys_json)?)
+    crate::disk::atomic_write(&keys_file_path, serde_json::to_string_pretty(&keys_json)?)
         .context("写入 all_keys.json 失败")?;
     println!(
         "成功保存 {} 个数据库密钥（本次新匹配 {}）",
@@ -172,13 +172,14 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
             }
         }
     }
+    cfg.insert("wechat_version".into(), json!(config::wechat_version()));
     cfg.insert("db_dir".into(), json!(db_dir.to_string_lossy()));
     cfg.entry("keys_file".into())
         .or_insert_with(|| json!("all_keys.json"));
     cfg.entry("decrypted_dir".into())
         .or_insert_with(|| json!("decrypted"));
 
-    std::fs::write(&config_path, serde_json::to_string_pretty(&cfg)?)
+    crate::disk::atomic_write(&config_path, serde_json::to_string_pretty(&cfg)?)
         .context("写入 config.json 失败")?;
     println!("配置已保存: {}", config_path.display());
     println!("初始化完成，可以使用 wx sessions / wx history 等命令了");
@@ -216,6 +217,15 @@ fn resolve_db_dir(config_path: &Path) -> Result<PathBuf> {
             if let Ok(cfg) = serde_json::from_str::<serde_json::Value>(&content) {
                 if let Some(dir) = cfg.get("db_dir").and_then(|v| v.as_str()) {
                     let p = PathBuf::from(dir);
+                    if !dir.is_empty() && !dir.contains("your_wxid") {
+                        if let Err(e) = std::fs::read_dir(&p) {
+                            if e.kind() == std::io::ErrorKind::PermissionDenied
+                                || e.raw_os_error() == Some(1)
+                            {
+                                bail!("没有权限读取已配置的微信数据目录；系统设置 → 隐私与安全性 → 完全磁盘访问权限：授权运行 wx 的终端并重启。Claude 终端面板通常无权限；sudo 子进程继承发起应用权限");
+                            }
+                        }
+                    }
                     if !dir.is_empty() && !dir.contains("your_wxid") && p.is_dir() {
                         // 若磁盘上另有更新的账号目录，仅提示，不擅自切换
                         if let Some(detected) = config::auto_detect_db_dir() {
@@ -236,8 +246,7 @@ fn resolve_db_dir(config_path: &Path) -> Result<PathBuf> {
         }
     }
     println!("检测微信数据目录...");
-    config::auto_detect_db_dir()
-        .context("未能自动检测到微信数据目录\n请手动编辑 config.json 中的 db_dir 字段")
+    config::detect_db_dir_checked()
 }
 
 /// 加载已有 all_keys.json，并丢弃无法再解密对应 DB 的条目。
@@ -372,22 +381,6 @@ fn drop_privileges_if_sudo() -> Result<()> {
     Ok(())
 }
 
-fn find_or_create_config_path() -> std::path::PathBuf {
-    // 如果当前工作目录或可执行文件目录已有 config.json，沿用它（支持便携模式）
-    if let Ok(cwd) = std::env::current_dir() {
-        let p = cwd.join("config.json");
-        if p.exists() {
-            return p;
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let p = dir.join("config.json");
-            if p.exists() {
-                return p;
-            }
-        }
-    }
-    // 默认写入 ~/.wx-cli/config.json（与 load_config 的最终查找路径保持一致）
+fn find_or_create_config_path() -> PathBuf {
     config::cli_dir().join("config.json")
 }

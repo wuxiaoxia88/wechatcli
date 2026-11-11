@@ -45,7 +45,7 @@ pub(crate) fn collect_db_keys(
 pub fn run() {
     let rt = tokio::runtime::Runtime::new().expect("无法创建 tokio runtime");
     if let Err(e) = rt.block_on(async_run()) {
-        eprintln!("[daemon] 启动失败: {}", e);
+        crate::event!("[daemon] 启动失败: {}", e);
         std::process::exit(1);
     }
 }
@@ -54,18 +54,17 @@ async fn async_run() -> Result<()> {
     // 确保工作目录存在
     let cli_dir = config::cli_dir();
     tokio::fs::create_dir_all(&cli_dir).await?;
-    tokio::fs::create_dir_all(config::cache_dir()).await?;
 
     let pid = std::process::id();
 
     // 注册 SIGTERM / SIGINT 处理
     setup_signal_handler().await;
 
-    eprintln!("[daemon] wx-daemon 启动 (PID {})", pid);
+    crate::event!("[daemon] wx-daemon 启动 (PID {})", pid);
 
     // 加载配置
     let cfg = config::load_config()?;
-    eprintln!("[daemon] DB_DIR: {}", cfg.db_dir.display());
+    crate::event!("[daemon] DB_DIR: {}", cfg.db_dir.display());
 
     // 加载密钥
     let keys_content = tokio::fs::read_to_string(&cfg.keys_file)
@@ -73,7 +72,7 @@ async fn async_run() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("读取密钥文件 {:?} 失败: {}", cfg.keys_file, e))?;
     let keys_raw: serde_json::Value = serde_json::from_str(&keys_content)?;
     let all_keys = extract_keys(&keys_raw);
-    eprintln!("[daemon] 密钥数量: {}", all_keys.len());
+    crate::event!("[daemon] 密钥数量: {}", all_keys.len());
     warn_unknown_shards(&cfg.db_dir, &all_keys);
 
     // 初始化 DbCache
@@ -84,24 +83,15 @@ async fn async_run() -> Result<()> {
     let biz_msg_db_keys = collect_db_keys(&all_keys, is_biz_msg_db_key);
 
     // 预热：加载联系人 + 解密 session.db
-    eprintln!("[daemon] 预热...");
-    let names_raw = query::load_names(&db).await.unwrap_or_else(|e| {
-        eprintln!("[daemon] 加载联系人失败: {}", e);
-        query::Names {
-            map: HashMap::new(),
-            md5_to_uname: HashMap::new(),
-            msg_db_keys: Vec::new(),
-            biz_msg_db_keys: Vec::new(),
-            verify_flags: HashMap::new(),
-        }
-    });
+    crate::event!("[daemon] 预热...");
+    let names_raw = query::load_names(&db).await?;
     let mut names = names_raw;
     names.msg_db_keys = msg_db_keys;
     names.biz_msg_db_keys = biz_msg_db_keys;
 
     let _ = db.get("session/session.db").await;
     let _ = db.get("sns/sns.db").await;
-    eprintln!("[daemon] 预热完成，联系人 {} 个", names.map.len());
+    crate::event!("[daemon] 预热完成，联系人 {} 个", names.map.len());
 
     // 包一层内部 Arc：IPC 请求取 guard 后只做 Arc::clone（O(1)），
     // 避免每次请求都全量 clone 几千个联系人的 HashMap。
@@ -135,7 +125,7 @@ fn warn_unknown_shards(db_dir: &std::path::Path, all_keys: &HashMap<String, Stri
     if missing.is_empty() {
         return;
     }
-    eprintln!(
+    crate::event!(
         "[wx] 警告：磁盘上发现 daemon 不认识的分片 {}，结果可能不完整；{}",
         missing.join(", "),
         crate::config::RECOMMENDED_KEY_EXTRACT_HINT

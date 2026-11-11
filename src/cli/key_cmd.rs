@@ -158,7 +158,7 @@ pub fn cmd_key_set(db_name: &str, enc_key: &str) -> Result<()> {
     if let Some(parent) = cfg.keys_file.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&cfg.keys_file, serde_json::to_string_pretty(&map)?)?;
+    crate::disk::atomic_write(&cfg.keys_file, serde_json::to_string_pretty(&map)?)?;
     println!("已写入密钥: {} → {}", rel, cfg.keys_file.display());
     // try hot-reload（会 invalidate 解密缓存）
     match super::transport::send(crate::ipc::Request::ReloadConfig) {
