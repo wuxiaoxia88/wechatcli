@@ -15,3 +15,10 @@ pub mod scanner;
 pub mod shard_meta;
 #[cfg(test)]
 mod testutil;
+
+pub mod error;
+pub mod model;
+pub mod parse;
+pub use error::Error;
+
+pub mod schema;

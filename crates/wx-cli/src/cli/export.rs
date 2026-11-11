@@ -18,7 +18,8 @@ pub fn cmd_export(
     let (with_meta, debug_source) = opts.request_flags();
 
     let req = Request::History {
-        chat,
+        cursor: None,
+        chat: chat.clone(),
         limit,
         offset: 0,
         since: since_ts,
@@ -32,12 +33,15 @@ pub fn cmd_export(
 
     let resp = transport::send(req)?;
     emit_warnings(&resp.data);
-    let messages = resp.data["messages"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let chat_name = resp.data["chat"].as_str().unwrap_or("").to_string();
-    let is_group = resp.data["is_group"].as_bool().unwrap_or(false);
+    let messages = resp.data["data"].as_array().cloned().unwrap_or_default();
+    let chat_name = messages
+        .first()
+        .and_then(|m| m["chat"]["display_name"].as_str())
+        .unwrap_or(&chat)
+        .to_owned();
+    let is_group = messages
+        .first()
+        .is_some_and(|m| m["chat"]["kind"] == "group");
     let count = messages.len();
 
     let text = match format.as_str() {
@@ -55,8 +59,8 @@ pub fn cmd_export(
             }
             for m in &messages {
                 let time = m["time"].as_str().unwrap_or("");
-                let sender = m["sender"].as_str().unwrap_or("");
-                let content = m["content"].as_str().unwrap_or("");
+                let sender = m["sender"]["display_name"].as_str().unwrap_or("");
+                let content = m["text"].as_str().unwrap_or("");
                 let sender_str = if !sender.is_empty() {
                     format!("{}: ", sender)
                 } else {
@@ -78,8 +82,8 @@ pub fn cmd_export(
             }
             for m in &messages {
                 let time = m["time"].as_str().unwrap_or("");
-                let sender = m["sender"].as_str().unwrap_or("");
-                let content = m["content"].as_str().unwrap_or("").replace('\n', "\n> ");
+                let sender = m["sender"]["display_name"].as_str().unwrap_or("");
+                let content = m["text"].as_str().unwrap_or("").replace('\n', "\n> ");
                 let sender_md = if !sender.is_empty() {
                     format!("**{}**: ", sender)
                 } else {

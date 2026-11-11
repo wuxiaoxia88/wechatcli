@@ -83,7 +83,11 @@ pub fn cmd_watch(interval_ms: u64, limit: usize, opts: OutputOpts) -> Result<()>
             with_meta: false,
             debug_source: false,
         })?;
-        if let Some(obj) = resp.data.get("new_state").and_then(|v| v.as_object()) {
+        if let Some(obj) = resp
+            .data
+            .pointer("/meta/context/new_state")
+            .and_then(|v| v.as_object())
+        {
             state = obj
                 .iter()
                 .filter_map(|(k, v)| v.as_i64().map(|t| (k.clone(), t)))
@@ -108,11 +112,18 @@ pub fn cmd_watch(interval_ms: u64, limit: usize, opts: OutputOpts) -> Result<()>
             debug_source: false,
         })?;
         if !resp.ok {
-            eprintln!("watch error: {}", resp.error.unwrap_or_default());
+            eprintln!(
+                "watch error: {}",
+                resp.error.map(|e| e.to_string()).unwrap_or_default()
+            );
             continue;
         }
 
-        if let Some(obj) = resp.data.get("new_state").and_then(|v| v.as_object()) {
+        if let Some(obj) = resp
+            .data
+            .pointer("/meta/context/new_state")
+            .and_then(|v| v.as_object())
+        {
             state = obj
                 .iter()
                 .filter_map(|(k, v)| v.as_i64().map(|t| (k.clone(), t)))
@@ -122,7 +133,7 @@ pub fn cmd_watch(interval_ms: u64, limit: usize, opts: OutputOpts) -> Result<()>
 
         let messages = resp
             .data
-            .get("messages")
+            .get("data")
             .cloned()
             .unwrap_or(serde_json::Value::Array(vec![]));
         let n = messages.as_array().map(|a| a.len()).unwrap_or(0);
@@ -131,15 +142,21 @@ pub fn cmd_watch(interval_ms: u64, limit: usize, opts: OutputOpts) -> Result<()>
         }
 
         if opts.json {
-            let _ = print_value(&messages, &super::output::resolve(true));
+            print_value(&resp.data, &super::output::resolve(true))?;
         } else {
             // 逐条打印一行摘要
             if let Some(arr) = messages.as_array() {
                 for m in arr {
                     let time = m.get("time").and_then(|v| v.as_str()).unwrap_or("");
-                    let chat = m.get("chat").and_then(|v| v.as_str()).unwrap_or("");
-                    let sender = m.get("sender").and_then(|v| v.as_str()).unwrap_or("");
-                    let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                    let chat = m
+                        .pointer("/chat/display_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let sender = m
+                        .pointer("/sender/display_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let content = m.get("text").and_then(|v| v.as_str()).unwrap_or("");
                     let one_line: String = content.chars().take(80).collect();
                     if sender.is_empty() {
                         println!("{time} [{chat}] {one_line}");

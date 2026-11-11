@@ -85,11 +85,13 @@ pub fn cmd_key_list(json: bool, show_secrets: bool) -> Result<()> {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
-                "count": rows.len(),
-                "keys": rows,
+                "data": rows,
+                "next_cursor":null,
+                "meta": {"complete":true,"warnings":[],"sources":{},"context":{
                 "missing": miss_json,
                 "critical_missing": critical.len(),
                 "optional_missing": optional.len(),
+                }}
             }))?
         );
     } else {
@@ -166,7 +168,7 @@ pub fn cmd_key_set(db_name: &str, enc_key: &str) -> Result<()> {
         Ok(resp) => {
             eprintln!(
                 "daemon 热重载失败: {}；请执行 wx daemon restart",
-                resp.error.unwrap_or_default()
+                resp.error.map(|e| e.to_string()).unwrap_or_default()
             );
         }
         Err(e) => {

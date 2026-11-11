@@ -5,6 +5,7 @@ use anyhow::Result;
 
 pub fn cmd_history(
     chat: String,
+    cursor: Option<String>,
     limit: usize,
     offset: usize,
     since: Option<String>,
@@ -26,6 +27,7 @@ pub fn cmd_history(
 
     let req = Request::History {
         chat,
+        cursor,
         limit,
         offset,
         since: since_ts,

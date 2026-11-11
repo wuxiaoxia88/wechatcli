@@ -42,8 +42,16 @@ impl Drop for Lease {
 }
 impl Database {
     pub fn open(&self) -> Result<Lease> {
-        let metadata =
-            std::fs::metadata(&self.path).map_err(|e| anyhow::anyhow!("source_{:?}", e.kind()))?;
+        let metadata = std::fs::metadata(&self.path).map_err(|e| {
+            crate::Error::new(
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    "permission_denied"
+                } else {
+                    "db_open_failed"
+                },
+                "源数据库不可读",
+            )
+        })?;
         #[cfg(unix)]
         let inode = {
             use std::os::unix::fs::MetadataExt;
@@ -55,7 +63,7 @@ impl Database {
         let conn = match cached {
             Some((i, c)) if i == inode => c,
             _ => sqlcipher::open_encrypted_readonly(&self.path, &self.key)
-                .map_err(|_| anyhow::anyhow!("key_or_cipher_invalid"))?,
+                .map_err(|_| crate::Error::new("db_open_failed", "数据库密钥或格式无效"))?,
         };
         Ok(Lease {
             conn: Some(conn),
@@ -93,9 +101,12 @@ impl DbCache {
     }
     pub async fn get(&self, rel: &str) -> Result<Option<Database>> {
         let mut databases = self.databases.lock().unwrap();
-        let key = self
-            .key_hex(rel)
-            .with_context(|| format!("{rel}: missing_key"))?;
+        let key = self.key_hex(rel).ok_or_else(|| {
+            let mut e = crate::Error::new("missing_key", "分片缺少密钥");
+            e.details = serde_json::json!({"source":rel});
+            e.hint = Some("请重新提取密钥".into());
+            e
+        })?;
         let db = databases
             .entry(rel.to_owned())
             .or_insert_with(|| Database {
@@ -105,7 +116,7 @@ impl DbCache {
             })
             .clone();
         db.open()
-            .map_err(|e| anyhow::anyhow!("{rel}: online_open_failed ({e})"))?;
+            .with_context(|| format!("{rel}: online_open_failed"))?;
         Ok(Some(db))
     }
     pub async fn open_query_conn(&self, rel: &str) -> Result<Option<(Lease, CacheMode)>> {

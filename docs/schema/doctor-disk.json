@@ -1,0 +1,243 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "ListResponse_for_Audit",
+  "type": "object",
+  "required": [
+    "data",
+    "meta"
+  ],
+  "properties": {
+    "data": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/Audit"
+      }
+    },
+    "meta": {
+      "$ref": "#/definitions/Meta"
+    },
+    "next_cursor": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "definitions": {
+    "Audit": {
+      "type": "object",
+      "required": [
+        "data_over_quota",
+        "items",
+        "logs_over_quota",
+        "total_bytes",
+        "unexpected"
+      ],
+      "properties": {
+        "data_over_quota": {
+          "type": "boolean"
+        },
+        "items": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0.0
+          }
+        },
+        "logs_over_quota": {
+          "type": "boolean"
+        },
+        "total_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "unexpected": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "Meta": {
+      "type": "object",
+      "required": [
+        "complete",
+        "sources",
+        "warnings"
+      ],
+      "properties": {
+        "complete": {
+          "type": "boolean"
+        },
+        "context": true,
+        "freshness": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Meta2"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sources": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Warning"
+          }
+        }
+      }
+    },
+    "Meta2": {
+      "description": "每条 q_* 响应附带的\"新鲜度元数据\"。\n\n序列化为 JSON 时，所有 `Option` 字段在 `None` 时省略，让最常见的命令调用 输出尽量短；重负载字段（per_shard_*、shard_paths）默认不填，由 CLI 层 通过 `--debug-source` 等开关显式请求时才放进来。",
+      "type": "object",
+      "required": [
+        "shards_hit",
+        "shards_scanned",
+        "status",
+        "unknown_shards"
+      ],
+      "properties": {
+        "cache_mode_per_shard": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "chat_latest_db": {
+          "description": "上面那条最新消息所在的分片 rel_key（`message/message_3.db`）。 让 agent 一眼看出\"当前命中的最新数据来自哪个分片\"。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "chat_latest_timestamp": {
+          "description": "命中数据中最新一条的 create_time（unix 秒）。 `q_history` / `q_search` / `q_new_messages` 等基于 Msg_ 表的查询都应填。 `q_sessions` / `q_unread` 这类基于 SessionTable 的查询填会话维度的最新 ts。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "per_shard_latest": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "session_last_timestamp": {
+          "description": "该 chat 在 `session.db.SessionTable.last_timestamp` 里的值（如果可读）。 这是 WeChat 自己写的\"最近一条消息时间\"，与上面 `chat_latest_timestamp` 比较 即可发现\"session 说有更新但 history 没读到\" → 漏分片。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "shard_paths": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "shards_hit": {
+          "description": "本次查询里至少返回了 1 行的分片数。",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "shards_scanned": {
+          "description": "本次查询实际遍历的分片数（即 `names.msg_db_keys.len()` 的子集；包括命中 0 行的）。",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "status": {
+          "description": "由上述字段派生出的总体状态，CLI / agent 主要看这一个。",
+          "allOf": [
+            {
+              "$ref": "#/definitions/MetaStatus"
+            }
+          ]
+        },
+        "unknown_shards": {
+          "description": "磁盘上存在但 daemon 没有 enc_key 的分片 rel_key 列表。 非空 ⇒ `wx init` 之后 WeChat 又分裂了新分片 → 必须重跑 `wx init`。",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "MetaStatus": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "ok"
+          ]
+        },
+        {
+          "description": "`session.db` 的最新时间明显领先于本次消息查询结果，说明数据可能过期或不完整。",
+          "type": "string",
+          "enum": [
+            "possibly_stale"
+          ]
+        },
+        {
+          "description": "最强信号：磁盘上出现 daemon 不认识的新分片，通常必须重跑 key extract（见 `RECOMMENDED_KEY_EXTRACT`）。",
+          "type": "string",
+          "enum": [
+            "possibly_stale_unknown_shards"
+          ]
+        },
+        {
+          "description": "调用方主动传了 `since` / `until` / `offset` 等窗口条件，结果天然是局部视图。",
+          "type": "string",
+          "enum": [
+            "windowed"
+          ]
+        }
+      ]
+    },
+    "Warning": {
+      "type": "object",
+      "required": [
+        "code",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "source": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    }
+  }
+}

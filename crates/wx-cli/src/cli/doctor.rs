@@ -20,10 +20,19 @@ pub fn cmd_doctor(json: bool, fix: bool, disk: bool) -> Result<()> {
     if disk {
         let audit = crate::disk::audit(&config::cli_dir())?;
         let ok = audit.unexpected.is_empty() && !audit.logs_over_quota && !audit.data_over_quota;
-        println!("{}", serde_json::to_string_pretty(&audit)?);
+
         if !ok {
             anyhow::bail!("磁盘审计失败；移走白名单外文件，清理旧日志后重试 wx doctor --disk");
         }
+        let response = wx_core::model::ListResponse {
+            data: vec![audit],
+            meta: Default::default(),
+            next_cursor: None,
+        };
+        super::output::print_value(
+            &serde_json::to_value(response)?,
+            &super::output::resolve(json),
+        )?;
         return Ok(());
     }
     let checks = run_checks();
@@ -41,7 +50,9 @@ pub fn cmd_doctor(json: bool, fix: bool, disk: bool) -> Result<()> {
             .collect();
         println!(
             "{}",
-            serde_json::to_string_pretty(&json!({ "checks": arr }))?
+            serde_json::to_string_pretty(&wx_core::query::contract::envelope(
+                json!({ "checks": arr })
+            )?)?
         );
     } else {
         for c in &checks {

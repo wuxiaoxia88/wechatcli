@@ -219,8 +219,8 @@ fn ping_unix() -> Result<bool> {
         return Ok(false);
     }
     let mut stream = UnixStream::connect(&sock_path)?;
-    stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
-    stream.set_write_timeout(Some(Duration::from_secs(2))).ok();
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
 
     let req = serde_json::to_string(&Request::Ping)? + "\n";
     stream.write_all(req.as_bytes())?;
@@ -402,15 +402,17 @@ fn terminate_pid_windows(pid: u32) -> Result<()> {
 
 /// 向 daemon 发送请求并返回响应
 pub fn send(req: Request) -> Result<Response> {
-    ensure_daemon()?;
+    ensure_daemon().map_err(|_| {
+        wx_core::Error::new("daemon_unavailable", "后台服务不可用，请检查 daemon 日志")
+    })?;
 
     #[cfg(unix)]
     {
-        send_unix(req)
+        send_unix(req).map_err(transport_error)
     }
     #[cfg(windows)]
     {
-        send_windows(req)
+        send_windows(req).map_err(transport_error)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -423,10 +425,8 @@ fn send_unix(req: Request) -> Result<Response> {
     use std::os::unix::net::UnixStream;
     let sock_path = config::sock_path();
     let mut stream = UnixStream::connect(&sock_path).context("连接 daemon socket 失败")?;
-    stream.set_read_timeout(Some(Duration::from_secs(120))).ok();
-    stream
-        .set_write_timeout(Some(Duration::from_secs(120)))
-        .ok();
+    stream.set_read_timeout(Some(Duration::from_secs(120)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(120)))?;
 
     let req_str = serde_json::to_string(&req)? + "\n";
     stream.write_all(req_str.as_bytes())?;
@@ -438,7 +438,10 @@ fn send_unix(req: Request) -> Result<Response> {
     let resp: Response = serde_json::from_str(&line).context("解析 daemon 响应失败")?;
 
     if !resp.ok {
-        bail!("{}", resp.error.as_deref().unwrap_or("未知错误"));
+        return Err(resp
+            .error
+            .unwrap_or_else(|| wx_core::Error::new("internal", "后台服务返回无效错误"))
+            .into());
     }
 
     Ok(resp)
@@ -465,8 +468,19 @@ fn send_windows(req: Request) -> Result<Response> {
     let resp: Response = serde_json::from_str(&line).context("解析 daemon 响应失败")?;
 
     if !resp.ok {
-        bail!("{}", resp.error.as_deref().unwrap_or("未知错误"));
+        return Err(resp
+            .error
+            .unwrap_or_else(|| wx_core::Error::new("internal", "后台服务返回无效错误"))
+            .into());
     }
 
     Ok(resp)
+}
+
+fn transport_error(error: anyhow::Error) -> anyhow::Error {
+    if error.downcast_ref::<wx_core::Error>().is_some() {
+        error
+    } else {
+        wx_core::Error::new("daemon_unavailable", "后台服务通信失败").into()
+    }
 }

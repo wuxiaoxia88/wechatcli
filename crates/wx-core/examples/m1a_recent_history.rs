@@ -27,11 +27,7 @@ fn run() -> Result<()> {
         .output()?;
     let count = serde_json::from_slice::<Value>(&out.stdout)
         .ok()
-        .and_then(|v| {
-            v.get("messages")
-                .and_then(|v| v.as_array())
-                .map(|v| v.len())
-        })
+        .and_then(|v| v.get("data").and_then(|v| v.as_array()).map(|v| v.len()))
         .unwrap_or(0);
     println!(
         "{}",

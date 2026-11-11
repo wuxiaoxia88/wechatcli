@@ -2,7 +2,7 @@ use chrono::{Local, TimeZone};
 
 /// 输出格式
 pub enum Fmt {
-    Yaml,
+    Text,
     Json,
 }
 
@@ -19,21 +19,62 @@ impl OutputOpts {
     }
 }
 
-/// 默认 YAML，--json 时输出 JSON
+/// 默认列表文本，--json 时输出协议 JSON
 pub fn resolve(json: bool) -> Fmt {
     if json {
         Fmt::Json
     } else {
-        Fmt::Yaml
+        Fmt::Text
     }
 }
 
 pub fn print_value(value: &serde_json::Value, fmt: &Fmt) -> anyhow::Result<()> {
     match fmt {
         Fmt::Json => println!("{}", serde_json::to_string_pretty(value)?),
-        Fmt::Yaml => print!("{}", serde_yaml::to_string(value)?),
+        Fmt::Text => print_text(value),
     }
     Ok(())
+}
+
+fn print_text(value: &serde_json::Value) {
+    if let Some(rows) = value
+        .get("data")
+        .and_then(|v| v.as_array())
+        .or_else(|| value.as_array())
+    {
+        for row in rows {
+            if row.get("key").is_some() || row.get("message").is_some() {
+                let m = row.get("message").unwrap_or(row);
+                println!(
+                    "{}  {}  {}",
+                    m["time"].as_str().unwrap_or(""),
+                    m["sender"]["display_name"].as_str().unwrap_or(""),
+                    m["text"].as_str().unwrap_or("")
+                );
+            } else {
+                let fields: Vec<_> = row
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|o| o.iter())
+                    .filter_map(|(k, v)| {
+                        if let Some(s) = v.as_str() {
+                            Some(format!("{k}: {s}"))
+                        } else if v.is_number() || v.is_boolean() {
+                            Some(format!("{k}: {v}"))
+                        } else if k == "chat" {
+                            v["display_name"].as_str().map(|s| format!("会话: {s}"))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                println!("{}", fields.join("  "));
+            }
+        }
+        println!("共 {} 条", rows.len());
+    } else {
+        println!("{value}");
+    }
 }
 
 pub fn print_response(data: &serde_json::Value, opts: &OutputOpts) -> anyhow::Result<()> {
@@ -48,6 +89,13 @@ pub fn emit_warnings(data: &serde_json::Value) {
 
 pub fn warning_lines(data: &serde_json::Value) -> Vec<String> {
     let mut lines = Vec::new();
+    if let Some(warnings) = data.pointer("/meta/warnings").and_then(|v| v.as_array()) {
+        for warning in warnings {
+            if let Some(message) = warning["message"].as_str() {
+                lines.push(message.into());
+            }
+        }
+    }
     let meta = match data.get("meta") {
         Some(v) if v.is_object() => v,
         _ => return lines,

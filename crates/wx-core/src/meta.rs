@@ -10,7 +10,7 @@
 //!    `message/message_*.db` 文件，diff 出 daemon 未持有 enc_key 的"未知分片"列表。
 //! 3. 集中 `MetaStatus` 的判定规则，避免 8 个 q_* 各自判，规则漂移。
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -19,7 +19,7 @@ use std::path::Path;
 /// 序列化为 JSON 时，所有 `Option` 字段在 `None` 时省略，让最常见的命令调用
 /// 输出尽量短；重负载字段（per_shard_*、shard_paths）默认不填，由 CLI 层
 /// 通过 `--debug-source` 等开关显式请求时才放进来。
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, Default)]
 pub struct Meta {
     /// 命中数据中最新一条的 create_time（unix 秒）。
     /// `q_history` / `q_search` / `q_new_messages` 等基于 Msg_ 表的查询都应填。
@@ -60,7 +60,9 @@ pub struct Meta {
     pub shard_paths: Option<HashMap<String, String>>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, Default)]
+#[derive(
+    Debug, Clone, Copy, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum MetaStatus {
     #[default]
@@ -116,11 +118,21 @@ pub fn discover_unknown_shards(db_dir: &Path, known: &[String]) -> Vec<String> {
     let msg_dir = db_dir.join("message");
     let entries = match std::fs::read_dir(&msg_dir) {
         Ok(it) => it,
-        Err(_) => return Vec::new(),
+        Err(_) => {
+            crate::query::observe::warn();
+            return Vec::new();
+        }
     };
 
     let mut unknown: Vec<String> = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => {
+                crate::query::observe::warn();
+                continue;
+            }
+        };
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;

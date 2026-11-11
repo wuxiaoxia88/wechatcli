@@ -1,0 +1,106 @@
+use super::*;
+pub async fn q_sessions(
+    db: &DbCache,
+    names: &Names,
+    limit: usize,
+    with_meta: bool,
+    debug_source: bool,
+) -> Result<Value> {
+    let (result, warnings) = observe::capture(async {
+        let path = db
+            .get("session/session.db")
+            .await?
+            .context("无法解密 session.db")?;
+
+        let path2 = path.clone();
+        let limit_val = limit;
+        let rows: Vec<(String, i64, Vec<u8>, i64, i64, String, String)> =
+            observe::spawn_blocking(move || {
+                let conn = path2.open()?;
+                let mut stmt = conn.prepare(
+                    "SELECT username, unread_count, summary, last_timestamp,
+                    last_msg_type, last_msg_sender, last_sender_display_name
+             FROM SessionTable
+             WHERE last_timestamp > 0
+             ORDER BY last_timestamp DESC LIMIT ?",
+                )?;
+                let rows = stmt
+                    .query_map([limit_val as i64], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1).warn_or(0),
+                            get_content_bytes(row, 2),
+                            row.get::<_, i64>(3).warn_or(0),
+                            row.get::<_, i64>(4).warn_or(0),
+                            row.get::<_, Option<String>>(5)
+                                .warn_default()
+                                .unwrap_or_default(),
+                            row.get::<_, Option<String>>(6)
+                                .warn_default()
+                                .unwrap_or_default(),
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok::<_, anyhow::Error>(rows)
+            })
+            .await??;
+
+        let mut results: Vec<crate::model::Session> = Vec::new();
+        let mut group_nickname_cache: HashMap<String, HashMap<String, String>> = HashMap::new();
+        for (username, unread, summary_bytes, ts, _msg_type, sender, sender_name) in rows {
+            let chat_type = chat_type_of(&username, names);
+            let is_group = chat_type == "group";
+
+            // 尝试 zstd 解压 summary
+            let summary = decompress_or_str(&summary_bytes);
+            let summary = strip_group_prefix(&summary);
+
+            let sender_display = if is_group && !sender.is_empty() {
+                if !group_nickname_cache.contains_key(&username) {
+                    let nicknames = load_group_nicknames(db, &username).await.warn_default();
+                    group_nickname_cache.insert(username.clone(), nicknames);
+                }
+                let empty = HashMap::new();
+                let group_nicknames = group_nickname_cache.get(&username).unwrap_or(&empty);
+                sender_display(&sender, &sender_name, &names.map, group_nicknames)
+            } else {
+                String::new()
+            };
+
+            results.push(crate::model::Session {
+                chat: page::chat_ref(&username, names),
+                unread,
+                create_time: ts,
+                summary,
+                sender: crate::model::SenderRef {
+                    username: sender,
+                    display_name: sender_display,
+                },
+            });
+        }
+        let latest_ts = results.first().map(|v| v.create_time);
+        let unknown_shards = current_unknown_shards(db, names);
+        let meta = Meta {
+            chat_latest_timestamp: latest_ts,
+            chat_latest_db: latest_ts.map(|_| "session/session.db".to_string()),
+            session_last_timestamp: None,
+            shards_scanned: 0,
+            shards_hit: 0,
+            unknown_shards: unknown_shards.clone(),
+            status: derive_status(latest_ts, None, &unknown_shards, false),
+            per_shard_latest: if with_meta || debug_source {
+                Some(HashMap::new())
+            } else {
+                None
+            },
+            cache_mode_per_shard: None,
+            shard_paths: None,
+        };
+        contract::typed_list(results, meta)
+    })
+    .await;
+    let result: Result<Value> = result;
+    let mut value = result?;
+    observe::attach(&mut value, warnings);
+    Ok(value)
+}

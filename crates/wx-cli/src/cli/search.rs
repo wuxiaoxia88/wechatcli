@@ -6,6 +6,7 @@ use anyhow::Result;
 
 pub fn cmd_search(
     keyword: String,
+    cursor: Option<String>,
     chats: Vec<String>,
     limit: usize,
     since: Option<String>,
@@ -24,6 +25,7 @@ pub fn cmd_search(
 
     let req = Request::Search {
         keyword,
+        cursor,
         chats: chats_opt,
         limit,
         since: since_ts,

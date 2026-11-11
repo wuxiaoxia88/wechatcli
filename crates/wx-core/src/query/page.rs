@@ -1,0 +1,823 @@
+use super::*;
+use crate::model::{self, ListResponse, Message, Meta as ResponseMeta};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SortKey(pub i64, pub i64, pub String, pub i64, pub String);
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cursor {
+    version: u8,
+    direction: String,
+    scope: String,
+    key: SortKey,
+}
+fn invalid_cursor() -> crate::Error {
+    crate::Error::new("invalid_cursor", "游标无效或与当前查询不匹配")
+}
+fn decode_cursor(s: &str, scope: &str) -> Result<SortKey> {
+    if s.len() > 4096 {
+        return Err(invalid_cursor().into());
+    }
+    let bytes = URL_SAFE_NO_PAD.decode(s).map_err(|_| invalid_cursor())?;
+    let c: Cursor = serde_json::from_slice(&bytes).map_err(|_| invalid_cursor())?;
+    if c.version != 1 || c.direction != "older" || c.scope != scope {
+        return Err(invalid_cursor().into());
+    }
+    Ok(c.key)
+}
+fn encode_cursor(key: SortKey, scope: String) -> Result<String> {
+    Ok(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&Cursor {
+        version: 1,
+        direction: "older".into(),
+        scope,
+        key,
+    })?))
+}
+fn sort_key(m: &Message) -> SortKey {
+    SortKey(
+        m.create_time,
+        m.sort_seq,
+        m.key.shard.clone(),
+        m.key.local_id,
+        m.key.table.clone(),
+    )
+}
+pub(crate) fn chat_ref(username: &str, names: &Names) -> model::ChatRef {
+    model::ChatRef {
+        username: username.into(),
+        display_name: names.display(username),
+        kind: match chat_type_of(username, names) {
+            "group" => model::ChatKind::Group,
+            "official_account" => model::ChatKind::Official,
+            "folded" => model::ChatKind::Folded,
+            _ => model::ChatKind::Private,
+        },
+    }
+}
+#[derive(Default)]
+pub struct PageOptions<'a> {
+    pub limit: usize,
+    pub offset: usize,
+    pub since: Option<i64>,
+    pub until: Option<i64>,
+    pub msg_type: Option<i64>,
+    pub cursor: Option<&'a str>,
+}
+
+pub async fn messages_page(
+    db: &DbCache,
+    names: &Names,
+    chats: Option<Vec<String>>,
+    keyword: Option<&str>,
+    opts: PageOptions<'_>,
+) -> Result<ListResponse<Message>> {
+    let (response, warnings) =
+        observe::capture(messages_page_inner(db, names, chats, keyword, opts)).await;
+    let mut response = response?;
+    for warning in warnings {
+        response.meta.complete = false;
+        response.meta.warnings.push(warning);
+    }
+    Ok(response)
+}
+async fn messages_page_inner(
+    db: &DbCache,
+    names: &Names,
+    chats: Option<Vec<String>>,
+    keyword: Option<&str>,
+    opts: PageOptions<'_>,
+) -> Result<ListResponse<Message>> {
+    if opts.limit == 0 || opts.limit > 10000 {
+        return Err(crate::Error::new("invalid_argument", "limit 必须在 1 到 10000 之间").into());
+    }
+    if opts.offset > 0 && opts.cursor.is_some() {
+        return Err(crate::Error::new("invalid_argument", "不能同时使用 offset 和 cursor").into());
+    }
+    let chats_were_specified = chats.is_some();
+    let mut usernames = Vec::new();
+    if let Some(chats) = chats {
+        for chat in chats {
+            let u = resolve_username(db, &chat, names)
+                .await?
+                .ok_or_else(|| crate::Error::new("chat_not_found", "找不到会话"))?;
+            if !usernames.contains(&u) {
+                usernames.push(u);
+            }
+        }
+    }
+    if usernames.is_empty() && chats_were_specified {
+        return Ok(ListResponse {
+            data: vec![],
+            meta: ResponseMeta::default(),
+            next_cursor: None,
+        });
+    }
+    usernames.sort();
+    let scope = format!(
+        "{:x}",
+        md5::compute(serde_json::to_vec(&(
+            db.db_dir(),
+            &usernames,
+            keyword,
+            opts.since,
+            opts.until,
+            opts.msg_type
+        ))?)
+    );
+    let cursor = opts.cursor.map(|s| decode_cursor(s, &scope)).transpose()?;
+    let mut meta = ResponseMeta::default();
+    if std::fs::read_dir(db.db_dir().join("message")).is_err() {
+        meta.warn("source_discovery_failed", None, "消息分片目录不可读");
+    }
+    for source in current_unknown_shards(db, names) {
+        meta.warn(
+            "missing_key",
+            Some(source),
+            "新分片缺少密钥，请重新提取密钥",
+        );
+    }
+    let mut messages = Vec::new();
+    let cap = opts.offset.saturating_add(opts.limit).saturating_add(1);
+    for rel in &names.msg_db_keys {
+        let conn = match db.open_query_conn(rel).await {
+            Ok(Some((c, _))) => c,
+            Ok(None) => {
+                meta.warn("missing_key", Some(rel.clone()), "分片不可用");
+                continue;
+            }
+            Err(e) => {
+                let e = crate::Error::from_anyhow(&e);
+                meta.warn(&e.code, Some(rel.clone()), &e.message);
+                continue;
+            }
+        };
+        meta.sources.insert(rel.clone(), "online".into());
+        let tables: Vec<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'",
+            )?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let shard = std::path::Path::new(rel)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| crate::Error::new("internal", "分片名无效"))?
+            .to_owned();
+        for table in tables {
+            if !msg_table_re().is_match(&table) {
+                continue;
+            }
+            let username = names
+                .md5_to_uname
+                .get(&table[4..])
+                .cloned()
+                .or_else(|| {
+                    usernames
+                        .iter()
+                        .find(|u| format!("Msg_{:x}", md5::compute(u.as_bytes())) == table)
+                        .cloned()
+                })
+                .unwrap_or_default();
+            if !usernames.is_empty() && !usernames.contains(&username) {
+                continue;
+            }
+            let result = read_table(
+                &conn,
+                &shard,
+                &table,
+                &username,
+                names,
+                keyword,
+                &opts,
+                cursor.as_ref(),
+                cap,
+                &mut meta,
+            );
+            match result {
+                Ok(rows) => messages.extend(rows),
+                Err(_) => meta.warn(
+                    "table_read_failed",
+                    Some(format!("{shard}:{table}")),
+                    "消息表读取失败",
+                ),
+            }
+        }
+    }
+    messages.sort_by_key(|m| std::cmp::Reverse(sort_key(m)));
+    let mut data: Vec<_> = messages
+        .into_iter()
+        .skip(opts.offset)
+        .take(opts.limit + 1)
+        .collect();
+    let more = data.len() > opts.limit;
+    data.truncate(opts.limit);
+    let next_cursor = if more {
+        data.last()
+            .map(|m| encode_cursor(sort_key(m), scope))
+            .transpose()?
+    } else {
+        None
+    };
+    let mut nickname_cache = HashMap::new();
+    for m in &mut data {
+        if matches!(m.chat.kind, model::ChatKind::Group) {
+            if !nickname_cache.contains_key(&m.chat.username) {
+                match load_group_nicknames(db, &m.chat.username).await {
+                    Ok(map) => {
+                        nickname_cache.insert(m.chat.username.clone(), map);
+                    }
+                    Err(_) => meta.warn("member_names_unavailable", None, "群昵称不可读"),
+                }
+            }
+            if let Some(nick) = nickname_cache
+                .get(&m.chat.username)
+                .and_then(|map| map.get(&m.sender.username))
+            {
+                m.sender.display_name = nick.clone();
+            }
+            let sender = &m.sender.username;
+            if !sender.is_empty() {
+                m.is_self = db
+                    .db_dir()
+                    .ancestors()
+                    .filter_map(|p| p.file_name())
+                    .filter_map(|s| s.to_str())
+                    .any(|s| {
+                        s == sender
+                            || s.strip_prefix(sender)
+                                .is_some_and(|suffix| suffix.starts_with('_'))
+                    });
+            }
+        }
+        if m.voice.is_some() {
+            let available = voice_available(db, m.server_id, &mut meta).await;
+            if let Some(v) = m.voice.as_mut() {
+                v.available = available;
+            }
+            if !available {
+                meta.warn(
+                    "voice_not_found",
+                    Some(m.key.to_string()),
+                    "语音未匹配到媒体数据",
+                );
+            }
+        }
+    }
+    Ok(ListResponse {
+        data,
+        meta,
+        next_cursor,
+    })
+}
+
+fn read_table(
+    conn: &Connection,
+    shard: &str,
+    table: &str,
+    username: &str,
+    names: &Names,
+    keyword: Option<&str>,
+    opts: &PageOptions<'_>,
+    cursor: Option<&SortKey>,
+    cap: usize,
+    meta: &mut ResponseMeta,
+) -> Result<Vec<Message>> {
+    let mut clauses = vec!["1=1".to_owned()];
+    let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
+    if let Some(s) = opts.since {
+        clauses.push("create_time>=?".into());
+        params.push(Box::new(s));
+    }
+    if let Some(s) = opts.until {
+        clauses.push("create_time<=?".into());
+        params.push(Box::new(s));
+    }
+    if let Some(t) = opts.msg_type {
+        clauses.push("(local_type & 4294967295)=?".into());
+        params.push(Box::new(t));
+    }
+    if let Some(c) = cursor {
+        clauses.push("(create_time,sort_seq,?,local_id,?)<(?,?,?,?,?)".into());
+        params.extend([
+            Box::new(shard.to_owned()) as Box<dyn rusqlite::types::ToSql>,
+            Box::new(table.to_owned()),
+            Box::new(c.0),
+            Box::new(c.1),
+            Box::new(c.2.clone()),
+            Box::new(c.3),
+            Box::new(c.4.clone()),
+        ]);
+    }
+    let sql=format!("SELECT local_id,server_id,sort_seq,create_time,local_type,real_sender_id,message_content,WCDB_CT_message_content FROM [{table}] WHERE {} ORDER BY create_time DESC,sort_seq DESC,local_id DESC",clauses.join(" AND "));
+    let values: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(|p| p.as_ref()).collect();
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(values.as_slice())?;
+    let mut out = Vec::new();
+    let id2u = load_id2u(conn);
+    while let Some(row) = rows.next()? {
+        let local_id: i64 = row.get(0)?;
+        let server_id: i64 = row.get(1)?;
+        let sort_seq: i64 = row.get(2)?;
+        let ts: i64 = row.get(3)?;
+        let local_type: i64 = row.get(4)?;
+        let real_sender: i64 = row.get(5)?;
+        let bytes = match row.get_ref(6)? {
+            rusqlite::types::ValueRef::Text(b) | rusqlite::types::ValueRef::Blob(b) => b,
+            rusqlite::types::ValueRef::Null => b"",
+            _ => anyhow::bail!("invalid content type"),
+        };
+        let ct: Option<i64> = row.get(7)?;
+        let raw = match crate::parse::typed::decode_message(bytes, ct.unwrap_or(0)) {
+            Ok(raw) => raw,
+            Err(e) => {
+                meta.warn(
+                    &e.code,
+                    Some(format!("{shard}:{table}:{local_id}")),
+                    &e.message,
+                );
+                format!("base64:{}", URL_SAFE_NO_PAD.encode(bytes))
+            }
+        };
+        let text = fmt_content(local_id, local_type, &raw, username.contains("@chatroom"));
+        if let Some(kw) = keyword {
+            if !contains_search_text(&raw, kw, &kw.to_lowercase())
+                && !contains_search_text(&text, kw, &kw.to_lowercase())
+            {
+                continue;
+            }
+        }
+        out.push(make_message(
+            shard,
+            table,
+            username,
+            names,
+            RawMessage {
+                local_id,
+                server_id,
+                sort_seq,
+                ts,
+                local_type,
+                real_sender,
+                raw,
+            },
+            &id2u,
+            meta,
+        )?);
+        if out.len() >= cap {
+            break;
+        }
+    }
+    Ok(out)
+}
+pub(crate) struct RawMessage {
+    pub local_id: i64,
+    pub server_id: i64,
+    pub sort_seq: i64,
+    pub ts: i64,
+    pub local_type: i64,
+    pub real_sender: i64,
+    pub raw: String,
+}
+pub(crate) fn make_message(
+    shard: &str,
+    table: &str,
+    username: &str,
+    names: &Names,
+    row: RawMessage,
+    id2u: &HashMap<i64, String>,
+    meta: &mut ResponseMeta,
+) -> Result<Message> {
+    let RawMessage {
+        local_id,
+        server_id,
+        sort_seq,
+        ts,
+        local_type,
+        real_sender,
+        raw,
+    } = row;
+    let is_group = username.contains("@chatroom");
+    let sender = if is_group {
+        sender_username(real_sender, &raw, true, username, id2u)
+    } else {
+        id2u.get(&real_sender).cloned().unwrap_or_default()
+    };
+    if sender.is_empty() {
+        meta.warn(
+            "sender_unknown",
+            Some(format!("{shard}:{table}:{local_id}")),
+            "无法确认消息发送人",
+        );
+    }
+    let raw = if is_group {
+        strip_group_prefix(&raw)
+    } else {
+        raw
+    };
+    let text = fmt_content(local_id, local_type, &raw, is_group);
+    let (kind, sub_type, content) = crate::parse::typed::message_content(local_type, &raw, meta);
+    let duration = if let model::MessageContent::Voice { duration_ms, .. } = &content {
+        *duration_ms
+    } else {
+        None
+    };
+    let voice = (kind == model::MessageKind::Voice).then_some(model::VoiceRef {
+        server_id,
+        duration_ms: duration,
+        available: false,
+    });
+    let time = Local
+        .timestamp_opt(ts, 0)
+        .single()
+        .ok_or_else(|| crate::Error::new("invalid_timestamp", "消息时间无效"))?
+        .to_rfc3339();
+    let attachment_id = if kind == model::MessageKind::Image {
+        Some(
+            crate::attachment::attachment_id::AttachmentId {
+                v: 1,
+                chat: username.into(),
+                local_id,
+                create_time: ts,
+                kind: crate::attachment::attachment_id::AttachmentKind::Image,
+                db: shard.strip_prefix("message_").and_then(|n| n.parse().ok()),
+            }
+            .encode()?,
+        )
+    } else {
+        None
+    };
+    let is_self = !is_group && !sender.is_empty() && sender != username;
+    Ok(Message {
+        key: model::MsgKey {
+            shard: shard.into(),
+            table: table.into(),
+            local_id,
+        },
+        server_id,
+        sort_seq,
+        create_time: ts,
+        time,
+        chat: chat_ref(username, names),
+        sender: model::SenderRef {
+            display_name: names.display(&sender),
+            username: sender,
+        },
+        is_self,
+        kind,
+        type_code: type_code(local_type),
+        sub_type,
+        text: Some(text),
+        content,
+        voice,
+        attachment_id,
+    })
+}
+pub(crate) async fn voice_available(db: &DbCache, id: i64, meta: &mut ResponseMeta) -> bool {
+    let dir = db.db_dir().join("message");
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => {
+            meta.warn("media_read_failed", None, "无法枚举媒体分片");
+            return false;
+        }
+    };
+    let mut found = false;
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => {
+                meta.warn("media_read_failed", None, "媒体目录读取失败");
+                continue;
+            }
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name
+            .strip_prefix("media_")
+            .and_then(|s| s.strip_suffix(".db"))
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+        {
+            continue;
+        }
+        let rel = format!("message/{name}");
+        match db.open_query_conn(&rel).await {
+            Ok(Some((c, _))) => match c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM VoiceInfo WHERE svr_id=? AND length(voice_data)>0)",
+                [id],
+                |r| r.get::<_, bool>(0),
+            ) {
+                Ok(true) => found = true,
+                Ok(false) => {}
+                Err(_) => meta.warn("media_read_failed", Some(rel), "语音索引读取失败"),
+            },
+            _ => meta.warn("media_read_failed", Some(rel), "媒体分片不可用"),
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{Fixture, KEY};
+    fn names() -> Names {
+        let username = "synthetic_peer".to_owned();
+        Names {
+            aliases: HashMap::new(),
+            map: HashMap::from([(username.clone(), "合成会话".into())]),
+            md5_to_uname: HashMap::from([(format!("{:x}", md5::compute(&username)), username)]),
+            msg_db_keys: vec!["message/message_0.db".into(), "message/message_1.db".into()],
+            biz_msg_db_keys: vec![],
+            verify_flags: HashMap::new(),
+        }
+    }
+    fn writer(root: &std::path::Path, name: &str) -> Connection {
+        let c = Connection::open(root.join("message").join(name)).unwrap();
+        c.execute_batch(&format!("PRAGMA key=\"x'{KEY}'\"; PRAGMA cipher_page_size=4096; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+        CREATE TABLE Name2Id(user_name TEXT); INSERT INTO Name2Id VALUES('synthetic_peer');
+        CREATE TABLE Msg_{:x}(local_id INTEGER PRIMARY KEY AUTOINCREMENT,server_id INTEGER,sort_seq INTEGER,create_time INTEGER,local_type INTEGER,real_sender_id INTEGER,message_content BLOB,WCDB_CT_message_content INTEGER);",md5::compute("synthetic_peer"))).unwrap();
+        c
+    }
+    async fn setup() -> (Fixture, Vec<Connection>, DbCache, Names) {
+        let f = Fixture::new();
+        std::fs::create_dir(f.root.join("message")).unwrap();
+        let n = names();
+        let writers = vec![
+            writer(&f.root, "message_0.db"),
+            writer(&f.root, "message_1.db"),
+        ];
+        let db = DbCache::new(
+            f.root.clone(),
+            n.msg_db_keys
+                .iter()
+                .map(|s| (s.clone(), KEY.into()))
+                .collect(),
+        )
+        .await
+        .unwrap();
+        (f, writers, db, n)
+    }
+    fn insert(c: &Connection, seq: i64, kind: i64, raw: &[u8], ct: i64) {
+        c.execute(&format!("INSERT INTO Msg_{:x}(server_id,sort_seq,create_time,local_type,real_sender_id,message_content,WCDB_CT_message_content) VALUES (?1,?2,1700000000,?3,1,?4,?5)",md5::compute("synthetic_peer")),rusqlite::params![100+seq,seq,kind,raw,ct]).unwrap();
+    }
+    #[tokio::test]
+    async fn same_second_interleaved_shards_history_and_search_page_without_loss() {
+        let (_f, w, db, n) = setup().await;
+        for seq in 0..12 {
+            insert(&w[(seq % 2) as usize], seq / 2, 1, b"synthetic needle", 0);
+        }
+        for keyword in [None, Some("needle")] {
+            let mut cursor = None;
+            let mut keys = Vec::new();
+            let mut order = Vec::new();
+            loop {
+                let page = messages_page(
+                    &db,
+                    &n,
+                    Some(vec!["synthetic_peer".into()]),
+                    keyword,
+                    PageOptions {
+                        limit: 3,
+                        cursor: cursor.as_deref(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+                assert!(page.meta.complete, "{:?}", page.meta.warnings);
+                for m in page.data {
+                    keys.push(m.key.to_string());
+                    order.push(sort_key(&m));
+                    assert_eq!(m.create_time, 1700000000);
+                    assert!(m.time.contains('T'));
+                }
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(keys.len(), 12);
+            assert_eq!(keys.iter().collect::<HashSet<_>>().len(), 12);
+            assert!(order.windows(2).all(|p| p[0] > p[1]));
+        }
+    }
+    #[tokio::test]
+    async fn global_search_equal_sort_keys_in_different_tables_are_not_skipped() {
+        let (_f, w, db, mut n) = setup().await;
+        insert(&w[0], 1, 1, b"synthetic needle", 0);
+        let other = format!("{:x}", md5::compute("synthetic_other"));
+        w[0].execute_batch(&format!(
+            "CREATE TABLE Msg_{other} AS SELECT * FROM Msg_{:x};",
+            md5::compute("synthetic_peer")
+        ))
+        .unwrap();
+        n.map.insert("synthetic_other".into(), "合成会话二".into());
+        n.md5_to_uname.insert(other, "synthetic_other".into());
+        let first = messages_page(
+            &db,
+            &n,
+            None,
+            Some("needle"),
+            PageOptions {
+                limit: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let second = messages_page(
+            &db,
+            &n,
+            None,
+            Some("needle"),
+            PageOptions {
+                limit: 1,
+                cursor: first.next_cursor.as_deref(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.data.len(), 1);
+        assert_eq!(second.data.len(), 1);
+        assert_ne!(first.data[0].key, second.data[0].key);
+        assert!(second.next_cursor.is_none());
+    }
+    #[tokio::test]
+    async fn cursor_rejects_invalid_and_different_query() {
+        let (_f, w, db, n) = setup().await;
+        for i in 0..3 {
+            insert(&w[0], i, 1, b"synthetic", 0);
+        }
+        let p = messages_page(
+            &db,
+            &n,
+            None,
+            None,
+            PageOptions {
+                limit: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        for c in ["bad", p.next_cursor.as_deref().unwrap()] {
+            let e = messages_page(
+                &db,
+                &n,
+                None,
+                Some("different"),
+                PageOptions {
+                    limit: 1,
+                    cursor: Some(c),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(crate::Error::from_anyhow(&e).code, "invalid_cursor");
+        }
+    }
+    #[tokio::test]
+    async fn missing_key_bad_table_xml_and_zstd_never_complete_empty_success() {
+        let (f, w, db, n) = setup().await;
+        std::fs::write(f.root.join("message/message_2.db"), b"synthetic").unwrap();
+        w[1].execute_batch(&format!(
+            "DROP TABLE Msg_{:x}; CREATE TABLE Msg_{:x}(local_id INTEGER);",
+            md5::compute("synthetic_peer"),
+            md5::compute("synthetic_peer")
+        ))
+        .unwrap();
+        insert(&w[0], 1, 49, b"<broken", 0);
+        insert(&w[0], 2, 1, b"broken zstd", 4);
+        let p = messages_page(
+            &db,
+            &n,
+            None,
+            None,
+            PageOptions {
+                limit: 20,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!p.meta.complete);
+        assert_eq!(p.data.len(), 2);
+        for code in [
+            "missing_key",
+            "table_read_failed",
+            "xml_parse_failed",
+            "zstd_decode_failed",
+        ] {
+            assert!(
+                p.meta.warnings.iter().any(|w| w.code == code),
+                "missing {code}"
+            );
+        }
+        assert!(matches!(&p.data[1].content,model::MessageContent::Unknown{raw} if raw=="<broken"));
+    }
+    #[tokio::test]
+    async fn compressed_search_and_dynamic_voice_media() {
+        let (f, w, db, n) = setup().await;
+        let compressed = zstd::encode_all(&b"synthetic compressed needle"[..], 1).unwrap();
+        insert(&w[0], 1, 1, &compressed, 4);
+        let p = messages_page(
+            &db,
+            &n,
+            None,
+            Some("needle"),
+            PageOptions {
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(p.data.len(), 1);
+        assert!(p.meta.complete);
+        insert(
+            &w[0],
+            2,
+            34,
+            b"<msg><voicemsg voicelength=\"2500\"/></msg>",
+            0,
+        );
+        let media = Connection::open(f.root.join("message/media_17.db")).unwrap();
+        media.execute_batch(&format!("PRAGMA key=\"x'{KEY}'\"; PRAGMA cipher_page_size=4096; CREATE TABLE VoiceInfo(svr_id INTEGER,voice_data BLOB); INSERT INTO VoiceInfo VALUES(102,x'01');")).unwrap();
+        let mut keys = n
+            .msg_db_keys
+            .iter()
+            .map(|s| (s.clone(), KEY.into()))
+            .collect::<HashMap<_, _>>();
+        keys.insert("message/media_17.db".into(), KEY.into());
+        db.replace_keys(keys).await;
+        let p = messages_page(
+            &db,
+            &n,
+            None,
+            None,
+            PageOptions {
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let v = p.data[0].voice.as_ref().unwrap();
+        assert!(v.available);
+        assert_eq!(v.duration_ms, Some(2500));
+        assert!(p.meta.complete);
+    }
+    #[tokio::test]
+    async fn sessions_contacts_and_members_serialize_their_typed_contracts() {
+        let (f, _w, db, _n) = setup().await;
+        std::fs::create_dir(f.root.join("contact")).unwrap();
+        std::fs::create_dir(f.root.join("session")).unwrap();
+        let contact = Connection::open(f.root.join("contact/contact.db")).unwrap();
+        contact.execute_batch(&format!("PRAGMA key=\"x'{KEY}'\";PRAGMA cipher_page_size=4096;
+            CREATE TABLE contact(id INTEGER,username TEXT,nick_name TEXT,remark TEXT,verify_flag INTEGER);
+            INSERT INTO contact VALUES(1,'synthetic_peer','合成联系人',NULL,0),(2,'synthetic@chatroom','合成群',NULL,0);
+            CREATE TABLE chat_room(id INTEGER,chat_room_name TEXT,owner TEXT,ext_buffer BLOB);
+            INSERT INTO chat_room VALUES(7,'synthetic@chatroom','synthetic_peer',NULL);
+            CREATE TABLE chatroom_member(room_id INTEGER,member_id INTEGER);INSERT INTO chatroom_member VALUES(7,1);")).unwrap();
+        let session = Connection::open(f.root.join("session/session.db")).unwrap();
+        session.execute_batch(&format!("PRAGMA key=\"x'{KEY}'\";PRAGMA cipher_page_size=4096;CREATE TABLE SessionTable(username TEXT,unread_count INTEGER,summary BLOB,last_timestamp INTEGER,last_msg_type INTEGER,last_msg_sender TEXT,last_sender_display_name TEXT);
+            INSERT INTO SessionTable VALUES('synthetic_peer',1,'synthetic summary',1700000000,1,NULL,NULL);")).unwrap();
+        db.replace_keys(HashMap::from([
+            ("contact/contact.db".into(), KEY.into()),
+            ("session/session.db".into(), KEY.into()),
+        ]))
+        .await;
+        let mut n = load_names(&db).await.unwrap();
+        n.msg_db_keys = names().msg_db_keys;
+        let sessions = q_sessions(&db, &n, 5, false, false).await.unwrap();
+        assert_eq!(sessions["data"][0]["chat"]["username"], "synthetic_peer");
+        assert_eq!(sessions["meta"]["complete"], true);
+        let contacts = q_contacts(&n, None, 5).await.unwrap();
+        assert_eq!(contacts["data"].as_array().unwrap().len(), 1);
+        assert_eq!(contacts["meta"]["complete"], true);
+        let members = q_members(&db, &n, "synthetic@chatroom").await.unwrap();
+        assert_eq!(members["data"][0]["username"], "synthetic_peer");
+        assert_eq!(members["data"][0]["is_owner"], true);
+        assert_eq!(members["meta"]["complete"], true);
+    }
+    #[test]
+    fn key_string_contract() {
+        let key = "message_2:Msg_0123456789abcdef0123456789abcdef:61";
+        let k: key_type::Key = key.parse().unwrap();
+        assert_eq!(serde_json::to_string(&k).unwrap(), format!("\"{key}\""));
+        for bad in [
+            "message_2:Msg_bad:61",
+            "../../:Msg_bad:1",
+            "message_0:Msg_0123456789abcdef0123456789abcdef:-1",
+        ] {
+            assert!(bad.parse::<model::MsgKey>().is_err());
+        }
+    }
+    mod key_type {
+        pub type Key = crate::model::MsgKey;
+    }
+}

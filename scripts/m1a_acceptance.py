@@ -20,7 +20,7 @@ def count(value, field=None):
     if isinstance(value, dict):
         if field and isinstance(value.get(field), list):
             return len(value[field])
-        for key in ('sessions', 'contacts', 'messages', 'results', 'checks'):
+        for key in ('data', 'sessions', 'contacts', 'messages', 'results', 'checks'):
             if isinstance(value.get(key), list):
                 return len(value[key])
     return 0
@@ -40,8 +40,10 @@ def main():
     # Avoid persisting an identifier even in the generated command label.
     binary = str(Path('target/release/wx').resolve())
     rows = []
+    contract_failures = 0
 
     def run(label, args, field=None):
+        nonlocal contract_failures
         start = time.monotonic()
         try:
             proc = subprocess.run([binary] + args, stdout=subprocess.PIPE,
@@ -53,6 +55,15 @@ def main():
                 value = None
         except subprocess.TimeoutExpired:
             code, value = 124, None
+        if '--json' in args and code == 0:
+            valid = isinstance(value, dict) and isinstance(value.get('data'), list) and isinstance(value.get('meta'), dict)
+            valid = valid and isinstance(value['meta'].get('complete'), bool) and isinstance(value['meta'].get('warnings'), list) and isinstance(value['meta'].get('sources'), dict) and 'next_cursor' in value
+            if valid:
+                for item in value['data']:
+                    message = item.get('message', item)
+                    if args[0] in ('history', 'search', 'timeline', 'new-messages'):
+                        valid = valid and isinstance(message.get('key'), str) and isinstance(message.get('server_id'), int) and isinstance(message.get('create_time'), int)
+            contract_failures += int(not valid)
         rows.append({'command': label, 'exit_code': code, 'count': count(value, field),
                      'seconds': round(time.monotonic() - start, 3)})
         return value
@@ -61,10 +72,16 @@ def main():
     run('doctor --disk --json', ['doctor', '--disk', '--json'])
     sessions = run('sessions --json -n 5', ['sessions', '--json', '-n', '5'])
     run('contacts --json -n 5', ['contacts', '--json', '-n', '5'])
-    session_list = sessions if isinstance(sessions, list) else (sessions or {}).get('sessions', [])
-    chat = session_list[0].get('username') if session_list else None
+    session_list = sessions if isinstance(sessions, list) else (sessions or {}).get('data', [])
+    chat = session_list[0].get('chat', {}).get('username') if session_list else None
     if chat:
-        run('history <recent> --json -n 5', ['history', chat, '--json', '-n', '5'])
+        page = run('history <recent> --json -n 5', ['history', chat, '--json', '-n', '5'])
+        if page and page.get('next_cursor'):
+            second = run('history <cursor> --json -n 5', ['history', chat, '--json', '-n', '5', '--cursor', page['next_cursor']])
+            if second:
+                first_keys = {m.get('key') for m in page.get('data', [])}
+                second_keys = {m.get('key') for m in second.get('data', [])}
+                contract_failures += int(bool(first_keys & second_keys))
     else:
         # SQLCipher helper selects the identifier in memory if daemon startup failed.
         helper = Path(os.environ.get('CARGO_TARGET_DIR', '/tmp/wechatcli-target')) / 'debug/examples/m1a_recent_history'
@@ -92,13 +109,14 @@ def main():
                'watch_state.json', 'shard-meta.json'}
     unexpected = [p for p in after_data if Path(p).parts[0] not in allowed]
     # Only counts for source-directory changes; never expose account paths or identifiers.
-    result = {'commands': rows, 'before_files': before_data, 'after_files': after_data,
+    result = {'commands': rows, 'before_file_count': len(before_data), 'after_file_count': len(after_data),
+              'contract_failure_count': contract_failures,
               'unexpected_file_count': len(unexpected),
               'cache_directory_count': sum(p.exists() for p in (old / 'cache', data / 'cache')),
               'source_changed_file_count': sum(before_source.get(p) != after_source.get(p)
                                                for p in before_source.keys() | after_source.keys())}
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    return int(bool(unexpected) or result['cache_directory_count'] > 0 or
+    return int(bool(contract_failures) or bool(unexpected) or result['cache_directory_count'] > 0 or
                result['source_changed_file_count'] > 0 or any(r['exit_code'] for r in rows))
 
 

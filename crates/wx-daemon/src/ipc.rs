@@ -37,6 +37,8 @@ pub enum Request {
         with_meta: bool,
         #[serde(default, skip_serializing_if = "is_false")]
         debug_source: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
     },
     Search {
         keyword: String,
@@ -54,6 +56,8 @@ pub enum Request {
         with_meta: bool,
         #[serde(default, skip_serializing_if = "is_false")]
         debug_source: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
     },
     Contacts {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -217,7 +221,7 @@ pub enum Request {
 pub struct Response {
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+    pub error: Option<wx_core::Error>,
     #[serde(flatten)]
     pub data: Value,
 }
@@ -234,7 +238,15 @@ impl Response {
     pub fn err(msg: impl Into<String>) -> Self {
         Self {
             ok: false,
-            error: Some(msg.into()),
+            error: Some(wx_core::Error::new("internal", &msg.into())),
+            data: Value::Null,
+        }
+    }
+
+    pub fn from_error(e: &anyhow::Error) -> Self {
+        Self {
+            ok: false,
+            error: Some(wx_core::Error::from_anyhow(e)),
             data: Value::Null,
         }
     }
@@ -256,4 +268,21 @@ fn default_limit_200() -> usize {
 }
 fn is_false(v: &bool) -> bool {
     !*v
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+    #[test]
+    fn structured_error_survives_ipc_roundtrip() {
+        let mut e = wx_core::Error::new("ambiguous_chat", "多个会话匹配");
+        e.details = serde_json::json!({"candidates":[{"username":"synthetic"}]});
+        let r = Response::from_error(&anyhow::Error::new(e));
+        let line = r.to_json_line().unwrap();
+        let out: Response = serde_json::from_str(&line).unwrap();
+        assert!(!out.ok);
+        let e = out.error.unwrap();
+        assert_eq!(e.code, "ambiguous_chat");
+        assert_eq!(e.details["candidates"][0]["username"], "synthetic");
+    }
 }

@@ -18,7 +18,7 @@ const ALLOWED: &[&str] = &[
     "watch_state.json",
     "shard-meta.json",
 ];
-#[derive(Serialize)]
+#[derive(Serialize, schemars::JsonSchema)]
 pub struct Audit {
     pub total_bytes: u64,
     pub items: std::collections::BTreeMap<String, u64>,

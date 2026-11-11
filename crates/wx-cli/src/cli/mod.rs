@@ -69,7 +69,7 @@ enum Commands {
         /// 会话数量
         #[arg(short = 'n', long, default_value = "20")]
         limit: usize,
-        /// 输出 JSON（默认 YAML）
+        /// 输出 JSON（默认列表文本）
         #[arg(long)]
         json: bool,
     },
@@ -80,7 +80,7 @@ enum Commands {
         /// 消息数量
         #[arg(short = 'n', long, default_value = "50")]
         limit: usize,
-        /// 分页偏移（深 offset 慢；优先用 --after 游标）
+        /// 分页偏移（deprecated；优先用 --cursor）
         #[arg(long, default_value = "0")]
         offset: usize,
         /// 起始时间 YYYY-MM-DD
@@ -97,9 +97,12 @@ enum Commands {
         before: Option<String>,
         #[arg(long = "type", value_name = "TYPE", help = MSG_TYPE_HELP, value_parser = clap_parse_msg_type)]
         msg_type: Option<String>,
-        /// 输出 JSON（默认 YAML）
+        /// 输出 JSON（默认列表文本）
         #[arg(long)]
         json: bool,
+        /// 不透明分页游标（上一页 next_cursor）
+        #[arg(long)]
+        cursor: Option<String>,
     },
     /// 搜索消息
     Search {
@@ -119,9 +122,12 @@ enum Commands {
         until: Option<String>,
         #[arg(long = "type", value_name = "TYPE", help = MSG_TYPE_HELP, value_parser = clap_parse_msg_type)]
         msg_type: Option<String>,
-        /// 输出 JSON（默认 YAML）
+        /// 输出 JSON（默认列表文本）
         #[arg(long)]
         json: bool,
+        /// 不透明分页游标（上一页 next_cursor）
+        #[arg(long)]
+        cursor: Option<String>,
     },
     /// 查看联系人
     Contacts {
@@ -131,7 +137,7 @@ enum Commands {
         /// 显示数量
         #[arg(short = 'n', long, default_value = "50")]
         limit: usize,
-        /// 输出 JSON（默认 YAML）
+        /// 输出 JSON（默认列表文本）
         #[arg(long)]
         json: bool,
     },
@@ -164,7 +170,7 @@ enum Commands {
         #[arg(long, value_name = "TYPES", value_delimiter = ',',
               value_parser = ["all", "private", "group", "official", "folded"])]
         filter: Vec<String>,
-        /// 输出 JSON（默认 YAML）
+        /// 输出 JSON（默认列表文本）
         #[arg(long)]
         json: bool,
     },
@@ -172,7 +178,7 @@ enum Commands {
     Members {
         /// 群聊名称（支持模糊匹配）
         chat: String,
-        /// 输出 JSON（默认 YAML）
+        /// 输出 JSON（默认列表文本）
         #[arg(long)]
         json: bool,
     },
@@ -181,7 +187,7 @@ enum Commands {
         /// 显示数量上限
         #[arg(short = 'n', long, default_value = "200")]
         limit: usize,
-        /// 输出 JSON（默认 YAML）
+        /// 输出 JSON（默认列表文本）
         #[arg(long)]
         json: bool,
     },
@@ -195,7 +201,7 @@ enum Commands {
         /// 结束时间 YYYY-MM-DD
         #[arg(long)]
         until: Option<String>,
-        /// 输出 JSON（默认 YAML）
+        /// 输出 JSON（默认列表文本）
         #[arg(long)]
         json: bool,
     },
@@ -211,7 +217,7 @@ enum Commands {
         /// 内容关键词搜索
         #[arg(short = 'q', long)]
         query: Option<String>,
-        /// 输出 JSON（默认 YAML）
+        /// 输出 JSON（默认列表文本）
         #[arg(long)]
         json: bool,
     },
@@ -229,7 +235,7 @@ enum Commands {
         /// 包含已读通知（默认仅未读）
         #[arg(long)]
         include_read: bool,
-        /// 输出 JSON（默认 YAML）
+        /// 输出 JSON（默认列表文本）
         #[arg(long)]
         json: bool,
     },
@@ -247,7 +253,7 @@ enum Commands {
         /// 只看指定作者（昵称 / 备注名 / 微信 ID，模糊匹配）
         #[arg(long)]
         user: Option<String>,
-        /// 输出 JSON（默认 YAML）
+        /// 输出 JSON（默认列表文本）
         #[arg(long)]
         json: bool,
     },
@@ -268,7 +274,7 @@ enum Commands {
         /// 只看有未读的公众号，每个公众号取最新 1 篇
         #[arg(long)]
         unread: bool,
-        /// 输出 JSON（默认 YAML）
+        /// 输出 JSON（默认列表文本）
         #[arg(long)]
         json: bool,
     },
@@ -288,7 +294,7 @@ enum Commands {
         /// 限定作者（昵称 / 备注名 / 微信 ID）
         #[arg(long)]
         user: Option<String>,
-        /// 输出 JSON（默认 YAML）
+        /// 输出 JSON（默认列表文本）
         #[arg(long)]
         json: bool,
     },
@@ -312,7 +318,7 @@ enum Commands {
         /// 结束时间 YYYY-MM-DD
         #[arg(long)]
         until: Option<String>,
-        /// 输出 JSON（默认 YAML）
+        /// 输出 JSON（默认列表文本）
         #[arg(long)]
         json: bool,
     },
@@ -326,7 +332,7 @@ enum Commands {
         /// 目标已存在时覆盖
         #[arg(long)]
         overwrite: bool,
-        /// 输出 JSON（默认 YAML）
+        /// 输出 JSON（默认列表文本）
         #[arg(long)]
         json: bool,
     },
@@ -444,9 +450,27 @@ pub enum DaemonCommands {
 }
 
 pub fn run() {
-    let cli = Cli::parse();
+    let json = std::env::args().any(|a| a == "--json");
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(e) => {
+            if json && e.use_stderr() {
+                println!(
+                    "{}",
+                    serde_json::json!({"error":wx_core::Error::new("invalid_argument","命令参数无效")})
+                );
+                std::process::exit(2);
+            }
+            e.exit()
+        }
+    };
     if let Err(e) = dispatch(cli) {
-        eprintln!("错误: {}", e);
+        let error = wx_core::Error::from_anyhow(&e);
+        if json {
+            println!("{}", serde_json::json!({"error":error}));
+        } else {
+            eprintln!("错误: {}", error);
+        }
         std::process::exit(1);
     }
 }
@@ -469,6 +493,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         ),
         Commands::History {
             chat,
+            cursor,
             limit,
             offset,
             since,
@@ -479,6 +504,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             json,
         } => history::cmd_history(
             chat,
+            cursor,
             limit,
             offset,
             since,
@@ -494,6 +520,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         ),
         Commands::Search {
             keyword,
+            cursor,
             chats,
             limit,
             since,
@@ -502,6 +529,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             json,
         } => search::cmd_search(
             keyword,
+            cursor,
             chats,
             limit,
             since,

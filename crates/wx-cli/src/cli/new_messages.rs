@@ -49,7 +49,11 @@ pub fn cmd_new_messages(limit: usize, opts: OutputOpts) -> Result<()> {
     })?;
 
     // 保存 daemon 返回的 new_state
-    if let Some(obj) = resp.data.get("new_state").and_then(|v| v.as_object()) {
+    if let Some(obj) = resp
+        .data
+        .pointer("/meta/context/new_state")
+        .and_then(|v| v.as_object())
+    {
         let map: HashMap<String, i64> = obj
             .iter()
             .filter_map(|(k, v)| v.as_i64().map(|ts| (k.clone(), ts)))

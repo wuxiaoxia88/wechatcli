@@ -153,7 +153,7 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
             debug_source,
         } => match query::q_sessions(db, &names_arc, limit, with_meta, debug_source).await {
             Ok(v) => Response::ok(v),
-            Err(e) => Response::err(e.to_string()),
+            Err(e) => Response::from_error(&e),
         },
         History {
             chat,
@@ -164,27 +164,38 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
             after_ts,
             before_ts,
             msg_type,
-            with_meta,
-            debug_source,
+            cursor,
+            ..
         } => {
-            match query::q_history(
+            let since = match (since, before_ts) {
+                (Some(s), Some(b)) => Some(s.max(b.saturating_add(1))),
+                (s, None) => s,
+                (None, Some(b)) => Some(b.saturating_add(1)),
+            };
+            let until = match (until, after_ts) {
+                (Some(u), Some(a)) => Some(u.min(a.saturating_sub(1))),
+                (u, None) => u,
+                (None, Some(a)) => Some(a.saturating_sub(1)),
+            };
+            match query::page::messages_page(
                 db,
                 &names_arc,
-                &chat,
-                limit,
-                offset,
-                since,
-                until,
-                after_ts,
-                before_ts,
-                msg_type,
-                with_meta,
-                debug_source,
+                Some(vec![chat]),
+                None,
+                query::page::PageOptions {
+                    limit,
+                    offset,
+                    since,
+                    until,
+                    msg_type,
+                    cursor: cursor.as_deref(),
+                },
             )
             .await
+            .and_then(|v| Ok(serde_json::to_value(v)?))
             {
                 Ok(v) => Response::ok(v),
-                Err(e) => Response::err(e.to_string()),
+                Err(e) => Response::from_error(&e),
             }
         }
         Search {
@@ -194,31 +205,44 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
             since,
             until,
             msg_type,
-            with_meta,
-            debug_source,
+            cursor,
+            ..
         } => {
-            match query::q_search(
+            match query::page::messages_page(
                 db,
                 &names_arc,
-                &keyword,
                 chats,
-                limit,
-                since,
-                until,
-                msg_type,
-                with_meta,
-                debug_source,
+                Some(&keyword),
+                query::page::PageOptions {
+                    limit,
+                    offset: 0,
+                    since,
+                    until,
+                    msg_type,
+                    cursor: cursor.as_deref(),
+                },
             )
             .await
-            {
+            .and_then(|v| {
+                let out = wx_core::model::ListResponse {
+                    data: v
+                        .data
+                        .into_iter()
+                        .map(|message| wx_core::model::SearchHit { message })
+                        .collect::<Vec<_>>(),
+                    meta: v.meta,
+                    next_cursor: v.next_cursor,
+                };
+                Ok(serde_json::to_value(out)?)
+            }) {
                 Ok(v) => Response::ok(v),
-                Err(e) => Response::err(e.to_string()),
+                Err(e) => Response::from_error(&e),
             }
         }
         Contacts { query, limit } => {
             match query::q_contacts(&names_arc, query.as_deref(), limit).await {
                 Ok(v) => Response::ok(v),
-                Err(e) => Response::err(e.to_string()),
+                Err(e) => Response::from_error(&e),
             }
         }
         Unread {
@@ -228,11 +252,11 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
             debug_source,
         } => match query::q_unread(db, &names_arc, limit, filter, with_meta, debug_source).await {
             Ok(v) => Response::ok(v),
-            Err(e) => Response::err(e.to_string()),
+            Err(e) => Response::from_error(&e),
         },
         Members { chat } => match query::q_members(db, &names_arc, &chat).await {
             Ok(v) => Response::ok(v),
-            Err(e) => Response::err(e.to_string()),
+            Err(e) => Response::from_error(&e),
         },
         NewMessages {
             state,
@@ -243,7 +267,7 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
             match query::q_new_messages(db, &names_arc, state, limit, with_meta, debug_source).await
             {
                 Ok(v) => Response::ok(v),
-                Err(e) => Response::err(e.to_string()),
+                Err(e) => Response::from_error(&e),
             }
         }
         Favorites {
@@ -252,7 +276,7 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
             query,
         } => match query::q_favorites(db, limit, fav_type, query).await {
             Ok(v) => Response::ok(v),
-            Err(e) => Response::err(e.to_string()),
+            Err(e) => Response::from_error(&e),
         },
         Stats {
             chat,
@@ -264,7 +288,7 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
             match query::q_stats(db, &names_arc, &chat, since, until, with_meta, debug_source).await
             {
                 Ok(v) => Response::ok(v),
-                Err(e) => Response::err(e.to_string()),
+                Err(e) => Response::from_error(&e),
             }
         }
         SnsNotifications {
@@ -277,7 +301,7 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
                 .await
             {
                 Ok(v) => Response::ok(v),
-                Err(e) => Response::err(e.to_string()),
+                Err(e) => Response::from_error(&e),
             }
         }
         SnsFeed {
@@ -287,7 +311,7 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
             user,
         } => match query::q_sns_feed(db, &names_arc, limit, since, until, user.as_deref()).await {
             Ok(v) => Response::ok(v),
-            Err(e) => Response::err(e.to_string()),
+            Err(e) => Response::from_error(&e),
         },
         SnsSearch {
             keyword,
@@ -308,7 +332,7 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
             .await
             {
                 Ok(v) => Response::ok(v),
-                Err(e) => Response::err(e.to_string()),
+                Err(e) => Response::from_error(&e),
             }
         }
         Timeline {
@@ -336,12 +360,12 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
             .await
             {
                 Ok(v) => Response::ok(v),
-                Err(e) => Response::err(e.to_string()),
+                Err(e) => Response::from_error(&e),
             }
         }
         ReloadConfig => match reload_config(db, names).await {
             Ok(v) => Response::ok(v),
-            Err(e) => Response::err(e.to_string()),
+            Err(e) => Response::from_error(&e),
         },
         BizArticles {
             limit,
@@ -353,7 +377,7 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
             match query::q_biz_articles(db, &names_arc, limit, account, since, until, unread).await
             {
                 Ok(v) => Response::ok(v),
-                Err(e) => Response::err(e.to_string()),
+                Err(e) => Response::from_error(&e),
             }
         }
         Attachments {
@@ -381,7 +405,7 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
             .await
             {
                 Ok(v) => Response::ok(v),
-                Err(e) => Response::err(e.to_string()),
+                Err(e) => Response::from_error(&e),
             }
         }
         Extract {
@@ -390,7 +414,7 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
             overwrite,
         } => match query::q_extract(db, &names_arc, &attachment_id, &output, overwrite).await {
             Ok(v) => Response::ok(v),
-            Err(e) => Response::err(e.to_string()),
+            Err(e) => Response::from_error(&e),
         },
     }
 }
@@ -414,17 +438,7 @@ async fn reload_config(
     let msg_db_keys = collect_db_keys(&all_keys, is_msg_db_key);
     let biz_msg_db_keys = collect_db_keys(&all_keys, is_biz_msg_db_key);
 
-    let names_raw = super::query::load_names(db).await.unwrap_or_else(|e| {
-        crate::event!("[server] reload: 加载联系人失败: {}", e);
-        Names {
-            aliases: Default::default(),
-            map: Default::default(),
-            md5_to_uname: Default::default(),
-            msg_db_keys: Vec::new(),
-            biz_msg_db_keys: Vec::new(),
-            verify_flags: Default::default(),
-        }
-    });
+    let names_raw = super::query::load_names(db).await?;
     let mut new_names = names_raw;
     new_names.msg_db_keys = msg_db_keys.clone();
     new_names.biz_msg_db_keys = biz_msg_db_keys;
