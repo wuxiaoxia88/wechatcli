@@ -17,9 +17,6 @@ pub async fn q_stats(
     let is_group = chat_type == "group";
 
     let (shards, scanned) = find_msg_shards(db, names, &username, None, None).await?;
-    if shards.is_empty() {
-        anyhow::bail!("找不到 {} 的消息记录", display);
-    }
 
     // 跨所有分片 DB 累计统计
     let mut total: i64 = 0;

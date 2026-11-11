@@ -8,6 +8,16 @@ pub async fn q_unread(
     debug_source: bool,
 ) -> Result<Value> {
     let (result, warnings) = observe::capture(async {
+        for rel in message_shards(db, names).await {
+            match db.open_query_conn(&rel).await {
+                Ok(Some(_)) => {}
+                Ok(None) => observe::warn_source("missing_key", &rel, "消息分片缺少密钥"),
+                Err(e) => {
+                    let e = crate::Error::from_anyhow(&e);
+                    observe::warn_source(&e.code, &rel, &e.message);
+                }
+            }
+        }
         let path = db
             .get("session/session.db")
             .await?
@@ -114,6 +124,7 @@ pub async fn q_unread(
                 String::new()
             };
             results.push(crate::model::Session {
+                is_placeholder: is_placeholder(&username),
                 chat: page::chat_ref(&username, names),
                 unread,
                 create_time: ts,

@@ -52,11 +52,26 @@ pub(crate) fn msg_table_re() -> &'static Regex {
 //    以及品牌服务号 `cmb4008205555`、系统号 `qqsafe` / `mphelper` 等
 // 3. username 前缀兜底（`gh_*` / `biz_*` / `@*` 等）—— 在 contact 表未加载或没记录时
 //    仍能给出正确结果
+pub fn is_placeholder(username: &str) -> bool {
+    matches!(
+        username,
+        "brandsessionholder" | "brandservicesessionholder" | "@placeholder_foldgroup"
+    )
+}
+fn reject_placeholder(username: &str) -> Result<()> {
+    if is_placeholder(username) {
+        let mut error = crate::Error::new("folded_session", "这是文件夹占位条目，并非会话");
+        error.hint =
+            Some("运行 wx sessions --include-folded 展开会话，再使用具体 username 查询".into());
+        return Err(error.into());
+    }
+    Ok(())
+}
 pub fn chat_type_of(username: &str, names: &Names) -> &'static str {
     if username.contains("@chatroom") {
         return "group";
     }
-    if username == "brandsessionholder" || username == "@placeholder_foldgroup" {
+    if is_placeholder(username) {
         return "folded";
     }
     if names.is_verified(username) {
@@ -113,8 +128,36 @@ impl Names {
     }
 }
 
+/// Enumerate named shards and detect additional readable databases with message tables.
+pub(crate) async fn message_shards(db: &DbCache, names: &Names) -> Vec<String> {
+    let mut keys = names.msg_db_keys.clone();
+    keys.extend(names.biz_msg_db_keys.clone());
+    if let Ok(entries) = std::fs::read_dir(db.db_dir().join("message")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.ends_with(".db") {
+                continue;
+            }
+            let rel = format!("message/{name}");
+            if crate::meta::is_message_shard(&name) {
+                keys.push(rel);
+            } else if let Ok(Some((conn, _))) = db.open_query_conn(&rel).await {
+                let has_messages = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name GLOB 'Msg_*')", [], |r| r.get::<_, bool>(0)).unwrap_or(false);
+                if has_messages {
+                    keys.push(rel);
+                }
+            }
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    keys
+}
 pub(crate) fn current_unknown_shards(db: &DbCache, names: &Names) -> Vec<String> {
     discover_unknown_shards(db.db_dir(), &names.msg_db_keys)
+        .into_iter()
+        .filter(|rel| db.key_hex(rel).is_none())
+        .collect()
 }
 
 pub(crate) fn meta_for_shards(
@@ -387,16 +430,24 @@ pub(crate) fn matching_usernames(chat: &str, names: &Names) -> Vec<String> {
     if !fuzzy.is_empty() {
         return fuzzy;
     }
-    if chat.contains("@chatroom") || chat.starts_with("wxid_") {
+    if chat.contains("@chatroom")
+        || chat.starts_with("wxid_")
+        || chat.starts_with("gh_")
+        || chat.starts_with("biz_")
+    {
         return vec![chat.into()];
     }
     vec![]
 }
 pub async fn resolve_username(db: &DbCache, chat: &str, names: &Names) -> Result<Option<String>> {
+    reject_placeholder(chat)?;
     let candidates = matching_usernames(chat, names);
     match candidates.len() {
         0 => Err(crate::Error::new("chat_not_found", "找不到会话").into()),
-        1 => Ok(candidates.into_iter().next()),
+        1 => {
+            reject_placeholder(&candidates[0])?;
+            Ok(candidates.into_iter().next())
+        }
         _ => {
             let mut rows = Vec::new();
             for username in candidates {
@@ -431,7 +482,8 @@ pub(crate) async fn find_msg_shards(
     }
 
     let mut meta_file = super::shard_meta::load();
-    let ordered = super::shard_meta::sort_rel_keys_by_mtime(db.db_dir(), &names.msg_db_keys);
+    let keys = message_shards(db, names).await;
+    let ordered = super::shard_meta::sort_rel_keys_by_mtime(db.db_dir(), &keys);
 
     let mut scanned = 0usize;
     let mut results: Vec<MessageShard> = Vec::new();
@@ -457,9 +509,17 @@ pub(crate) async fn find_msg_shards(
             continue;
         }
 
-        let opened = match db.open_query_conn(rel_key).await? {
-            Some(v) => v,
-            None => continue,
+        let opened = match db.open_query_conn(rel_key).await {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                observe::warn_source("missing_key", rel_key, "消息分片缺少密钥");
+                continue;
+            }
+            Err(e) => {
+                let e = crate::Error::from_anyhow(&e);
+                observe::warn_source(&e.code, rel_key, &e.message);
+                continue;
+            }
         };
         scanned += 1;
         let (conn, cache_mode) = opened;

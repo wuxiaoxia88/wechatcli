@@ -68,6 +68,7 @@ pub async fn q_sessions(
             };
 
             results.push(crate::model::Session {
+                is_placeholder: is_placeholder(&username),
                 chat: page::chat_ref(&username, names),
                 unread,
                 create_time: ts,
@@ -102,5 +103,46 @@ pub async fn q_sessions(
     let result: Result<Value> = result;
     let mut value = result?;
     observe::attach(&mut value, warnings);
+    Ok(value)
+}
+
+/// Expand folder candidates from contacts; do not infer folder membership.
+pub async fn q_sessions_expanded(
+    db: &DbCache,
+    names: &Names,
+    limit: usize,
+    with_meta: bool,
+    debug_source: bool,
+    include_folded: bool,
+) -> Result<Value> {
+    let mut value = q_sessions(db, names, limit, with_meta, debug_source).await?;
+    if include_folded {
+        let rows = value["data"].as_array_mut().context("invalid sessions")?;
+        let seen: HashSet<String> = rows
+            .iter()
+            .filter_map(|r| r["chat"]["username"].as_str().map(str::to_owned))
+            .collect();
+        let mut candidates: Vec<_> = names
+            .map
+            .keys()
+            .filter(|u| {
+                !seen.contains(*u) && matches!(chat_type_of(u, names), "group" | "official_account")
+            })
+            .collect();
+        candidates.sort();
+        for u in candidates {
+            rows.push(serde_json::to_value(crate::model::Session {
+                is_placeholder: false,
+                chat: page::chat_ref(u, names),
+                unread: 0,
+                create_time: 0,
+                summary: String::new(),
+                sender: crate::model::SenderRef {
+                    username: String::new(),
+                    display_name: String::new(),
+                },
+            })?);
+        }
+    }
     Ok(value)
 }

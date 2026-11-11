@@ -11,6 +11,7 @@ description: 在 macOS 上通过 wx CLI 只读查询本机微信 4.x 的会话�
 
 ```sh
 wx sessions --json -n 20
+wx sessions --include-folded --json -n 20
 wx contacts --json -n 50
 wx members '<chat>' --json
 wx unread --json
@@ -26,6 +27,8 @@ wx doctor --disk --json
 
 其他数据命令包括 `favorites`、`stats <chat>`、`sns-feed`、`sns-search <keyword>`、`sns-notifications`、`biz-articles`、`extract <attachment_id> -o <path>`。细节以 `wx <command> --help` 为准。默认输出简洁列表，Agent 必须使用 `--json`。
 
+占位文件夹的 `chat.kind=folded`、`is_placeholder=true`；对其查询 history/members 会返回 `folded_session`。使用 `wx sessions --include-folded --json` 补列联系人中的公众号和群，再选择具体 username。补列项没有最近会话数据时，时间和未读数为 0；该选项不推断文件夹归属。
+
 M3 增量同步、M4 转写和 M5 MCP 尚未实现。旧 `new-messages` / `watch` 是秒级时间戳轮询，不提供可靠增量消费保证。
 
 ## JSON 契约
@@ -34,9 +37,9 @@ M3 增量同步、M4 转写和 M5 MCP 尚未实现。旧 `new-messages` / `watch
 
 - 必须检查 `meta.complete`。为 false 时，warnings 会说明分片缺密钥、表读取失败、内容解码失败或语音未匹配等原因；不能把空 data 当成“没有消息”。
 - `sources` 是本次实际打开的数据源及读取方式。辅助命令的新鲜度信息在 `meta.freshness`；旧轮询状态在 `meta.context.new_state`。
-- sessions / unread 的每项包含 `chat`、`unread`、`create_time`、`summary`、`sender`。联系人使用 `username`、`display_name`、`kind`；成员还含 `nickname`、`is_owner`、`contact_display_name`。
+- sessions / unread 的每项包含 `is_placeholder`、`chat`、`unread`、`create_time`、`summary`、`sender`。联系人使用 `username`、`display_name`、`kind`；成员还含 `nickname`、`is_owner`、`contact_display_name`。
 - history / timeline / new-messages 的每项是 Message；search 的每项是 `{"message": Message}`。
-- Message 稳定键 `key` 是 `message_N:Msg_<32位哈希>:local_id` 字符串。不能只用 local_id 去重；它会跨分片、跨表重复。
+- Message 稳定键 `key` 是 `<分片名>:Msg_<32位哈希>:local_id` 字符串。不能只用 local_id 去重；它会跨分片、跨表重复。
 - Message 始终有 `server_id`、`sort_seq`、`create_time`（Unix 秒）、`time`（本地时区 RFC3339）、`chat`、`sender`、`is_self`、`kind`、`type_code`、`sub_type`、`text`、`content`、`voice`、`attachment_id`。可空字段输出 null。
 - `content` 是带 kind 标签的结构化对象。引用有被引用消息的 server_id；合并转发有 items；无法解析的 XML 保留在 raw。解压失败的原字节以 `base64:` 形式保留，并标记不完整。
 - `voice.available` 表示动态枚举的 media 分片中是否找到语音数据，不表示已转写。`duration_ms` 可能为 null。

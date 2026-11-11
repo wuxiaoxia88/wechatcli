@@ -230,6 +230,7 @@
       "required": [
         "chat",
         "create_time",
+        "is_placeholder",
         "sender",
         "summary",
         "unread"
@@ -241,6 +242,9 @@
         "create_time": {
           "type": "integer",
           "format": "int64"
+        },
+        "is_placeholder": {
+          "type": "boolean"
         },
         "sender": {
           "$ref": "#/definitions/SenderRef"

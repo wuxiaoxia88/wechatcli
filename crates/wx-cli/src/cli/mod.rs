@@ -66,6 +66,9 @@ enum Commands {
     },
     /// 列出最近会话
     Sessions {
+        /// 展开联系人中未出现在最近会话列表中的公众号和群
+        #[arg(long)]
+        include_folded: bool,
         /// 会话数量
         #[arg(short = 'n', long, default_value = "20")]
         limit: usize,
@@ -492,8 +495,13 @@ fn dispatch(cli: Cli) -> Result<()> {
             force,
             hook_seconds,
         } => init::cmd_init(force, hook_seconds),
-        Commands::Sessions { limit, json } => sessions::cmd_sessions(
+        Commands::Sessions {
             limit,
+            json,
+            include_folded,
+        } => sessions::cmd_sessions(
+            limit,
+            include_folded,
             OutputOpts {
                 json,
                 with_meta: base_with_meta,

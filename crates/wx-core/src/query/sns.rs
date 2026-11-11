@@ -314,6 +314,22 @@ pub(crate) fn post_to_value(p: ParsedPost, names: &Names) -> Value {
     })
 }
 
+fn validate_timeline(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(SnsTimeLine)")?;
+    let columns = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !["tid", "user_name", "content"]
+        .iter()
+        .all(|name| columns.iter().any(|c| c.eq_ignore_ascii_case(name)))
+    {
+        return Err(
+            crate::Error::new("schema_mismatch", "sns.db 的 SnsTimeLine 表结构不匹配").into(),
+        );
+    }
+    Ok(())
+}
+
 pub async fn q_sns_feed(
     db: &DbCache,
     names: &Names,
@@ -342,6 +358,7 @@ pub async fn q_sns_feed(
     let path2 = path.clone();
     let parsed: Vec<ParsedPost> = observe::spawn_blocking(move || {
         let conn = path2.open()?;
+        validate_timeline(&conn)?;
         let sql = "SELECT tid, user_name, content FROM SnsTimeLine ORDER BY tid DESC";
         let mut stmt = conn.prepare(sql).inspect_err(|_|observe::warn())?;
         let rows = stmt.query_map([], |row| Ok((
@@ -355,6 +372,7 @@ pub async fn q_sns_feed(
         for row in rows {
             scanned += 1;
             if scanned > SNS_MAX_SCAN {
+                observe::warn();
                 crate::event!(
                     "[sns_feed] scan 超过硬上限 {}，结果可能不完整。建议加 --user / --since 缩小范围。",
                     SNS_MAX_SCAN
@@ -423,6 +441,7 @@ pub async fn q_sns_search(
     let path2 = path.clone();
     let parsed: Vec<ParsedPost> = observe::spawn_blocking(move || {
         let conn = path2.open()?;
+        validate_timeline(&conn)?;
         let sql = "SELECT tid, user_name, content FROM SnsTimeLine \
                    WHERE content LIKE ? ESCAPE '\\' ORDER BY tid DESC";
         let mut stmt = conn.prepare(sql).inspect_err(|_|observe::warn())?;
@@ -438,6 +457,7 @@ pub async fn q_sns_search(
         for row in rows {
             scanned += 1;
             if scanned > SNS_MAX_SCAN {
+                observe::warn();
                 crate::event!(
                     "[sns_search] scan 超过硬上限 {}，结果可能不完整。建议缩小 keyword 或加 --user / --since。",
                     SNS_MAX_SCAN
@@ -471,4 +491,39 @@ pub async fn q_sns_search(
     let mut value = result?;
     observe::attach(&mut value, warnings);
     contract::envelope(value)
+}
+
+#[cfg(test)]
+mod feed_tests {
+    use super::*;
+    use crate::testutil::{Fixture, KEY};
+    #[tokio::test]
+    async fn synthetic_feed_and_schema_mismatch() {
+        let f = Fixture::new();
+        std::fs::create_dir(f.root.join("sns")).unwrap();
+        let conn = Connection::open(f.root.join("sns/sns.db")).unwrap();
+        conn.execute_batch(&format!("PRAGMA key=\"x'{KEY}'\"; CREATE TABLE SnsTimeLine(tid INTEGER,user_name TEXT,content TEXT); INSERT INTO SnsTimeLine VALUES(1,'synthetic_author','<TimelineObject><createTime>1700000000</createTime><contentDesc>synthetic</contentDesc></TimelineObject>');")).unwrap();
+        let db = DbCache::new(
+            f.root.clone(),
+            HashMap::from([("sns/sns.db".into(), KEY.into())]),
+        )
+        .await
+        .unwrap();
+        let names = Names {
+            aliases: HashMap::new(),
+            map: HashMap::new(),
+            md5_to_uname: HashMap::new(),
+            msg_db_keys: vec![],
+            biz_msg_db_keys: vec![],
+            verify_flags: HashMap::new(),
+        };
+        let page = q_sns_feed(&db, &names, 5, None, None, None).await.unwrap();
+        assert_eq!(page["data"].as_array().unwrap().len(), 1);
+        conn.execute_batch("DROP TABLE SnsTimeLine; CREATE TABLE SnsTimeLine(unexpected TEXT);")
+            .unwrap();
+        let err = q_sns_feed(&db, &names, 5, None, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(crate::Error::from_anyhow(&err).code, "schema_mismatch");
+    }
 }

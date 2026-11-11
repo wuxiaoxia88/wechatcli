@@ -108,9 +108,16 @@ async fn messages_page_inner(
         }
     }
     if usernames.is_empty() && chats_were_specified {
+        let mut meta = ResponseMeta::default();
+        for rel in message_shards(db, names).await {
+            if let Err(e) = db.open_query_conn(&rel).await {
+                let e = crate::Error::from_anyhow(&e);
+                meta.warn(&e.code, Some(rel), &e.message);
+            }
+        }
         return Ok(ListResponse {
             data: vec![],
-            meta: ResponseMeta::default(),
+            meta,
             next_cursor: None,
         });
     }
@@ -140,7 +147,7 @@ async fn messages_page_inner(
     }
     let mut messages = Vec::new();
     let cap = opts.offset.saturating_add(opts.limit).saturating_add(1);
-    for rel in &names.msg_db_keys {
+    for rel in &message_shards(db, names).await {
         let conn = match db.open_query_conn(rel).await {
             Ok(Some((c, _))) => c,
             Ok(None) => {
@@ -558,6 +565,170 @@ mod tests {
         .await
         .unwrap();
         (f, writers, db, n)
+    }
+    #[tokio::test]
+    async fn business_shards_merge_and_missing_keys_are_partial() {
+        let (f, w, db, n) = setup().await;
+        insert(&w[0], 1, 1, b"synthetic", 0);
+        let biz = writer(&f.root, "biz_message_7.db");
+        insert(&biz, 2, 1, b"synthetic", 0);
+        let opts = || PageOptions {
+            limit: 10,
+            ..Default::default()
+        };
+        let partial = messages_page(&db, &n, Some(vec!["synthetic_peer".into()]), None, opts())
+            .await
+            .unwrap();
+        assert!(!partial.meta.complete);
+        assert!(partial
+            .meta
+            .warnings
+            .iter()
+            .any(|w| w.code == "missing_key"
+                && w.source.as_deref() == Some("message/biz_message_7.db")));
+        db.replace_keys(
+            n.msg_db_keys
+                .iter()
+                .cloned()
+                .chain(["message/biz_message_7.db".into()])
+                .map(|k| (k, KEY.into()))
+                .collect(),
+        )
+        .await;
+        let merged = messages_page(&db, &n, Some(vec!["synthetic_peer".into()]), None, opts())
+            .await
+            .unwrap();
+        assert!(merged.meta.complete, "{:?}", merged.meta.warnings);
+        assert_eq!(merged.data.len(), 2);
+        assert_eq!(merged.data[0].key.shard, "biz_message_7");
+        let roundtrip: ListResponse<Message> =
+            serde_json::from_value(serde_json::to_value(&merged).unwrap()).unwrap();
+        assert_eq!(roundtrip.data[0].key, merged.data[0].key);
+        for query in [None, Some("synthetic")] {
+            let page = messages_page(&db, &n, None, query, opts()).await.unwrap();
+            assert_eq!(page.data.len(), 2);
+        }
+        drop(biz);
+    }
+    #[tokio::test]
+    async fn unread_timeline_and_stats_report_unreadable_business_shards() {
+        let (f, w, db, n) = setup().await;
+        insert(&w[0], 1, 1, b"synthetic", 0);
+        std::fs::create_dir(f.root.join("session")).unwrap();
+        let session = Connection::open(f.root.join("session/session.db")).unwrap();
+        session.execute_batch(&format!(r#"PRAGMA key="x'{KEY}'"; CREATE TABLE SessionTable(username TEXT,unread_count INTEGER,summary BLOB,last_timestamp INTEGER,last_msg_type INTEGER,last_msg_sender TEXT,last_sender_display_name TEXT);
+        INSERT INTO SessionTable VALUES('synthetic_peer',1,x'',1700000000,1,'','');
+        INSERT INTO SessionTable VALUES('brandsessionholder',1,x'',1700000001,1,'','');"#)).unwrap();
+        std::fs::write(
+            f.root.join("message/biz_message_9.db"),
+            b"synthetic invalid database",
+        )
+        .unwrap();
+        let mut keys: HashMap<_, _> = n
+            .msg_db_keys
+            .iter()
+            .map(|k| (k.clone(), KEY.into()))
+            .collect();
+        keys.insert("session/session.db".into(), KEY.into());
+        keys.insert("message/biz_message_9.db".into(), KEY.into());
+        db.replace_keys(keys).await;
+        for page in [
+            q_unread(&db, &n, 5, None, false, false).await.unwrap(),
+            q_timeline(&db, &n, 5, 0, None, None, None, None, false, false)
+                .await
+                .unwrap(),
+            q_stats(&db, &n, "synthetic_peer", None, None, false, false)
+                .await
+                .unwrap(),
+        ] {
+            assert_eq!(page["meta"]["complete"], false);
+            assert!(page["meta"]["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(
+                    |w| w["source"] == "message/biz_message_9.db" && w["code"] == "db_open_failed"
+                ));
+        }
+    }
+    #[tokio::test]
+    async fn detects_other_message_table_shards() {
+        let (f, _w, db, n) = setup().await;
+        let writer = writer(&f.root, "additional_messages.db");
+        insert(&writer, 1, 1, b"synthetic", 0);
+        let keys = n
+            .msg_db_keys
+            .iter()
+            .cloned()
+            .chain(["message/additional_messages.db".into()])
+            .map(|k| (k, KEY.into()))
+            .collect();
+        db.replace_keys(keys).await;
+        let page = messages_page(
+            &db,
+            &n,
+            Some(vec!["synthetic_peer".into()]),
+            None,
+            PageOptions {
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(page.meta.complete);
+        assert_eq!(page.data.len(), 1);
+        assert_eq!(page.data[0].key.shard, "additional_messages");
+    }
+    #[tokio::test]
+    async fn placeholder_errors_and_expansion() {
+        let (f, _w, db, mut n) = setup().await;
+        for u in [
+            "brandsessionholder",
+            "brandservicesessionholder",
+            "@placeholder_foldgroup",
+        ] {
+            assert_eq!(chat_type_of(u, &n), "folded");
+            let err = messages_page(
+                &db,
+                &n,
+                Some(vec![u.into()]),
+                None,
+                PageOptions {
+                    limit: 5,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(crate::Error::from_anyhow(&err).code, "folded_session");
+            assert_eq!(
+                crate::Error::from_anyhow(&q_members(&db, &n, u).await.unwrap_err()).code,
+                "folded_session"
+            );
+        }
+        std::fs::create_dir(f.root.join("session")).unwrap();
+        let c = Connection::open(f.root.join("session/session.db")).unwrap();
+        c.execute_batch(&format!("PRAGMA key=\"x'{KEY}'\"; CREATE TABLE SessionTable(username TEXT,unread_count INTEGER,summary BLOB,last_timestamp INTEGER,last_msg_type INTEGER,last_msg_sender TEXT,last_sender_display_name TEXT);
+        INSERT INTO SessionTable VALUES('brandservicesessionholder',0,x'',1,0,'','');")).unwrap();
+        let mut keys: HashMap<_, _> = n
+            .msg_db_keys
+            .iter()
+            .map(|k| (k.clone(), KEY.into()))
+            .collect();
+        keys.insert("session/session.db".into(), KEY.into());
+        db.replace_keys(keys).await;
+        n.map.insert("gh_synthetic".into(), "合成公众号".into());
+        let page = q_sessions_expanded(&db, &n, 10, false, false, true)
+            .await
+            .unwrap();
+        assert_eq!(page["data"][0]["is_placeholder"], true);
+        assert_eq!(page["data"][0]["chat"]["kind"], "folded");
+        assert!(page["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["chat"]["username"] == "gh_synthetic" && r["is_placeholder"] == false));
     }
     fn insert(c: &Connection, seq: i64, kind: i64, raw: &[u8], ct: i64) {
         c.execute(&format!("INSERT INTO Msg_{:x}(server_id,sort_seq,create_time,local_type,real_sender_id,message_content,WCDB_CT_message_content) VALUES (?1,?2,1700000000,?3,1,?4,?5)",md5::compute("synthetic_peer")),rusqlite::params![100+seq,seq,kind,raw,ct]).unwrap();

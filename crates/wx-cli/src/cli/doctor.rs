@@ -271,7 +271,10 @@ fn run_checks() -> Vec<Check> {
                 fix: None,
             });
         } else {
-            let preview = format_missing_preview(&critical, 6);
+            let preview = format!(
+                "{}；公众号分片缺失时公众号消息不可读",
+                format_missing_preview(&critical, critical.len())
+            );
             let total_mb: f64 =
                 critical.iter().map(|m| m.size as f64).sum::<f64>() / (1024.0 * 1024.0);
             out.push(Check {

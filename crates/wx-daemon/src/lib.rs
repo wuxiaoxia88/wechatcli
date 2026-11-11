@@ -16,11 +16,7 @@ fn normalized_rel_key(rel_key: &str) -> String {
 }
 
 pub fn is_msg_db_key(rel_key: &str) -> bool {
-    let rel_key = normalized_rel_key(rel_key);
-    rel_key.starts_with("message/message_")
-        && rel_key.ends_with(".db")
-        && !rel_key.contains("_fts")
-        && !rel_key.contains("_resource")
+    wx_core::scanner::is_chat_message_shard(rel_key)
 }
 
 pub fn is_biz_msg_db_key(rel_key: &str) -> bool {
@@ -179,10 +175,10 @@ mod tests {
     use super::{is_biz_msg_db_key, is_msg_db_key};
 
     #[test]
-    fn message_db_key_filter_ignores_biz_and_auxiliary_files() {
+    fn message_db_key_filter_includes_biz_excludes_auxiliary_files() {
         assert!(is_msg_db_key("message/message_0.db"));
         assert!(is_msg_db_key("message\\message_12.db"));
-        assert!(!is_msg_db_key("message/biz_message_0.db"));
+        assert!(is_msg_db_key("message/biz_message_0.db"));
         assert!(!is_msg_db_key("message/message_0.db-wal"));
         assert!(!is_msg_db_key("message/message_0_fts.db"));
         assert!(!is_msg_db_key("message/message_0_resource.db"));

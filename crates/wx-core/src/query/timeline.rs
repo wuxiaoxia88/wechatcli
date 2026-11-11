@@ -19,6 +19,7 @@ pub async fn q_timeline(
         .as_array()
         .context("invalid sessions response")?
         .iter()
+        .filter(|s| s["is_placeholder"] != true)
         .filter_map(|s| s["chat"]["username"].as_str().map(str::to_owned))
         .collect();
     let until = match (until, after_ts) {

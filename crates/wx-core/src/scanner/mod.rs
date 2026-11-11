@@ -223,13 +223,7 @@ pub fn is_chat_message_shard(rel: &str) -> bool {
     let Some(name) = n.strip_prefix("message/") else {
         return false;
     };
-    let Some(rest) = name.strip_prefix("message_") else {
-        return false;
-    };
-    let Some(num) = rest.strip_suffix(".db") else {
-        return false;
-    };
-    !num.is_empty() && num.chars().all(|c| c.is_ascii_digit())
+    crate::meta::is_message_shard(name)
 }
 
 /// 缺失时是否应判定为「健康检查失败」（聊天分片 / 核心库）。
@@ -672,7 +666,7 @@ mod tests {
         assert!(is_chat_message_shard(r"message\message_1.db"));
         assert!(!is_chat_message_shard("message/message_fts.db"));
         assert!(!is_chat_message_shard("message/message_resource.db"));
-        assert!(!is_chat_message_shard("message/biz_message_0.db"));
+        assert!(is_chat_message_shard("message/biz_message_0.db"));
         assert!(!is_chat_message_shard("migrate/unspportmsg.db"));
         assert!(!is_chat_message_shard("session/session.db"));
     }

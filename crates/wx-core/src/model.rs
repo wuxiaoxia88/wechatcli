@@ -16,7 +16,7 @@ impl JsonSchema for MsgKey {
     fn json_schema(generator: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
         let mut schema = generator.subschema_for::<String>().into_object();
         schema.string = Some(Box::new(schemars::schema::StringValidation {
-            pattern: Some("^message_[0-9]+:Msg_[0-9a-fA-F]{32}:[1-9][0-9]*$".into()),
+            pattern: Some("^[A-Za-z0-9_]+:Msg_[0-9a-fA-F]{32}:[1-9][0-9]*$".into()),
             ..Default::default()
         }));
         schema.into()
@@ -34,8 +34,9 @@ impl FromStr for MsgKey {
         let invalid = || crate::Error::new("invalid_message_key", "消息键无效");
         if parts.len() != 3
             || !parts[0]
-                .strip_prefix("message_")
-                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || parts[0].is_empty()
             || !parts[1]
                 .strip_prefix("Msg_")
                 .is_some_and(|h| h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -224,6 +225,7 @@ pub struct Message {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct Session {
+    pub is_placeholder: bool,
     pub chat: ChatRef,
     pub unread: i64,
     pub create_time: i64,

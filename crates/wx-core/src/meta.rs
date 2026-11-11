@@ -149,15 +149,12 @@ pub fn discover_unknown_shards(db_dir: &Path, known: &[String]) -> Vec<String> {
     unknown
 }
 
-fn is_message_shard(file_name: &str) -> bool {
-    if !file_name.starts_with("message_") || !file_name.ends_with(".db") {
-        return false;
-    }
-    if file_name.contains("_fts") || file_name.contains("_resource") {
-        return false;
-    }
-    let stem = &file_name["message_".len()..file_name.len() - ".db".len()];
-    !stem.is_empty() && stem.chars().all(|c| c.is_ascii_digit())
+pub fn is_message_shard(file_name: &str) -> bool {
+    file_name
+        .strip_prefix("message_")
+        .or_else(|| file_name.strip_prefix("biz_message_"))
+        .and_then(|s| s.strip_suffix(".db"))
+        .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
 }
 
 #[cfg(test)]
@@ -168,6 +165,8 @@ mod tests {
     fn is_message_shard_accepts_normal_shards() {
         assert!(is_message_shard("message_0.db"));
         assert!(is_message_shard("message_12.db"));
+        assert!(is_message_shard("biz_message_12.db"));
+        assert!(!is_message_shard("biz_message_fts.db"));
     }
 
     #[test]

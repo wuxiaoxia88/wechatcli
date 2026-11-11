@@ -8,6 +8,8 @@ use std::collections::HashMap;
 pub enum Request {
     Ping,
     Sessions {
+        #[serde(default)]
+        include_folded: bool,
         #[serde(default = "default_limit_20")]
         limit: usize,
         #[serde(default, skip_serializing_if = "is_false")]

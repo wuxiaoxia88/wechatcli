@@ -55,6 +55,7 @@ pub fn envelope(mut value: Value) -> Result<Value> {
                 .into_iter()
                 .map(|v| {
                     serde_json::to_value(Session {
+                        is_placeholder: super::is_placeholder(&string(&v, "username")),
                         chat: chat(&v),
                         unread: v["unread"].as_i64().unwrap_or(0),
                         create_time: v["timestamp"].as_i64().unwrap_or(0),

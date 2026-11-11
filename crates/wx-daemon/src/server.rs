@@ -148,10 +148,20 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
     match req {
         Ping => Response::ok(serde_json::json!({ "pong": true })),
         Sessions {
+            include_folded,
             limit,
             with_meta,
             debug_source,
-        } => match query::q_sessions(db, &names_arc, limit, with_meta, debug_source).await {
+        } => match query::q_sessions_expanded(
+            db,
+            &names_arc,
+            limit,
+            with_meta,
+            debug_source,
+            include_folded,
+        )
+        .await
+        {
             Ok(v) => Response::ok(v),
             Err(e) => Response::from_error(&e),
         },

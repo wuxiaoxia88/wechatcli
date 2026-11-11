@@ -25,6 +25,15 @@ pub fn warn() {
         }
     }
 }
+pub fn warn_source(code: &str, source: &str, message: &str) {
+    if let Some(s) = sink() {
+        s.lock().unwrap().push(Warning {
+            code: code.into(),
+            source: Some(source.into()),
+            message: message.into(),
+        });
+    }
+}
 pub async fn capture<T>(future: impl Future<Output = T>) -> (T, Vec<Warning>) {
     let s = sink().unwrap_or_default();
     let value = TASK.scope(s.clone(), future).await;

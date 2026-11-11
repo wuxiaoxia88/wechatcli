@@ -916,7 +916,7 @@
     },
     "MsgKey": {
       "type": "string",
-      "pattern": "^message_[0-9]+:Msg_[0-9a-fA-F]{32}:[1-9][0-9]*$"
+      "pattern": "^[A-Za-z0-9_]+:Msg_[0-9a-fA-F]{32}:[1-9][0-9]*$"
     },
     "SearchHit": {
       "type": "object",

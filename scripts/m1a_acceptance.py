@@ -4,7 +4,6 @@ Run after release build: python3 scripts/m1a_acceptance.py
 Only counts, exit codes, durations and allowed data-directory file lists are emitted.
 """
 import json
-import os
 from pathlib import Path
 import subprocess
 import time
@@ -41,6 +40,8 @@ def main():
     binary = str(Path('target/release/wx').resolve())
     rows = []
     contract_failures = 0
+    known_key_gaps = []
+    key_gap_commands = set()
 
     def run(label, args, field=None):
         nonlocal contract_failures
@@ -63,7 +64,21 @@ def main():
                     message = item.get('message', item) if isinstance(item, dict) else None
                     if args[0] in ('history', 'search', 'timeline', 'new-messages'):
                         valid = valid and isinstance(message, dict) and isinstance(message.get('key'), str) and isinstance(message.get('server_id'), int) and isinstance(message.get('create_time'), int)
-            contract_failures += int(not valid)
+            structured_error = (isinstance(value, dict) and isinstance(value.get('error'), dict)
+                                and isinstance(value['error'].get('code'), str)
+                                and isinstance(value['error'].get('message'), str))
+            contract_failures += int(not (valid or structured_error))
+            gaps = []
+            if valid:
+                gaps = [w.get('source') for w in value['meta']['warnings']
+                        if isinstance(w, dict) and w.get('code') == 'missing_key']
+            elif structured_error and value['error']['code'] == 'missing_key':
+                details = value['error'].get('details') or {}
+                gaps = [details.get('source')]
+            for rel in gaps:
+                if isinstance(rel, str) and not Path(rel).is_absolute() and '..' not in Path(rel).parts and rel.endswith('.db'):
+                    known_key_gaps.append({'command': label, 'database': rel})
+                    key_gap_commands.add(label)
         rows.append({'command': label, 'exit_code': code, 'count': count(value, field),
                      'seconds': round(time.monotonic() - start, 3)})
         return value
@@ -74,7 +89,7 @@ def main():
     run('contacts --json -n 5', ['contacts', '--json', '-n', '5'])
     run('favorites --json -n 5', ['favorites', '--json', '-n', '5'])
     run('sns-feed --json -n 5', ['sns-feed', '--json', '-n', '5'])
-    group_sessions = run('sessions <group-scan> --json', ['sessions', '--json', '-n', '10000'])
+    group_sessions = run('sessions <group-scan> --json', ['sessions', '--include-folded', '--json', '-n', '10000'])
     groups = (group_sessions or {}).get('data', []) if isinstance(group_sessions, dict) else []
     group = next((s.get('chat', {}).get('username') for s in groups
                   if s.get('chat', {}).get('kind') == 'group'), None)
@@ -83,8 +98,20 @@ def main():
     else:
         rows.append({'command': 'members <recent-group> --json', 'exit_code': 125,
                      'count': 0, 'seconds': 0})
-    session_list = sessions if isinstance(sessions, list) else (sessions or {}).get('data', [])
-    chat = session_list[0].get('chat', {}).get('username') if session_list else None
+    session_list = (sessions or {}).get('data', []) if isinstance(sessions, dict) else []
+    session_list = session_list + groups
+    chat = next((s.get('chat', {}).get('username') for s in session_list
+                 if s.get('chat', {}).get('kind') in ('private', 'group')
+                 and not s.get('is_placeholder', False)), None)
+    official = next((s.get('chat', {}).get('username') for s in groups
+                     if s.get('chat', {}).get('kind') == 'official' and not s.get('is_placeholder', False)), None)
+    if official:
+        result = run('history <official> --json -n 5', ['history', official, '--json', '-n', '5'])
+        envelope = isinstance(result, dict) and isinstance(result.get('data'), list)
+        contract_failures += int(not (envelope and (result['data'] or
+            (result.get('meta', {}).get('complete') is False and result['meta'].get('warnings')))))
+    else:
+        rows.append({'command': 'history <official> --json -n 5', 'exit_code': 125, 'count': 0, 'seconds': 0})
     if chat:
         page = run('history <recent> --json -n 5', ['history', chat, '--json', '-n', '5'])
         if page and page.get('next_cursor'):
@@ -94,17 +121,8 @@ def main():
                 second_keys = {m.get('key') for m in second.get('data', [])}
                 contract_failures += int(bool(first_keys & second_keys))
     else:
-        # SQLCipher helper selects the identifier in memory if daemon startup failed.
-        helper = Path(os.environ.get('CARGO_TARGET_DIR', '/tmp/wechatcli-target')) / 'debug/examples/m1a_recent_history'
-        if helper.exists():
-            proc = subprocess.run([str(helper)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=180)
-            summary = json.loads(proc.stdout)
-            rows.append({'command': 'history <recent> --json -n 5',
-                         'exit_code': summary.get('exit_code', 1), 'count': summary.get('count', 0),
-                         'seconds': round(summary.get('seconds', 0), 3)})
-        else:
-            rows.append({'command': 'history <recent> --json -n 5', 'exit_code': 125,
-                         'count': 0, 'seconds': 0})
+        rows.append({'command': 'history <recent> --json -n 5', 'exit_code': 125,
+                     'count': 0, 'seconds': 0})
     run('search <common-character> --json -n 5', ['search', '的', '--json', '-n', '5'])
     run('new-messages --json', ['new-messages', '--json'])
     run('daemon stop', ['daemon', 'stop'])
@@ -122,14 +140,14 @@ def main():
     unexpected = [p for p in after_data if Path(p).parts[0] not in allowed]
     # Only counts for source-directory changes; never expose account paths or identifiers.
     result = {'commands': rows, 'before_file_count': len(before_data), 'after_file_count': len(after_data),
-              'contract_failure_count': contract_failures,
+              'contract_failure_count': contract_failures, 'known_key_gaps': known_key_gaps,
               'unexpected_file_count': len(unexpected),
               'cache_directory_count': sum(p.exists() for p in (old / 'cache', data / 'cache')),
               'source_changed_file_count': sum(before_source.get(p) != after_source.get(p)
                                                for p in before_source.keys() | after_source.keys())}
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return int(bool(contract_failures) or bool(unexpected) or result['cache_directory_count'] > 0 or
-               result['source_changed_file_count'] > 0 or any(r['exit_code'] for r in rows))
+               result['source_changed_file_count'] > 0 or any(r['exit_code'] for r in rows if r['command'] not in key_gap_commands))
 
 
 if __name__ == '__main__':
