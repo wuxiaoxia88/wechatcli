@@ -88,6 +88,7 @@ pub fn cmd_doctor(json: bool, fix: bool, disk: bool) -> Result<()> {
 
 fn run_checks() -> Vec<Check> {
     let mut out = Vec::new();
+    let _ = wx_core::keystore::configure_interaction(false);
 
     let access = config::check_container();
     out.push(Check { name:"完全磁盘访问权限".into(), ok:access.is_ok(), detail:access.err().map(|e|e.to_string()).unwrap_or_else(||"容器可读".into()), fix:Some("系统设置 → 隐私与安全性 → 完全磁盘访问权限：授权运行 wx 的终端并重启；Claude 应用的终端面板通常无权限，sudo 子进程继承发起应用权限".into()) });
@@ -184,6 +185,26 @@ fn run_checks() -> Vec<Check> {
         fix: Some("wx init".into()),
     });
 
+    if let Some(c) = &cfg {
+        let access = wx_core::keystore::load_keys(&c.db_dir);
+        let (ok, detail) = match access {
+            Ok(keys) if keys.is_empty() => (false, "条目不存在".into()),
+            Ok(_) => (true, "ok".into()),
+            Err(e) => {
+                let error = wx_core::Error::from_anyhow(&e);
+                (false, format!("{}: {}", error.code, error.message))
+            }
+        };
+        out.push(Check {
+            name: "钥匙串访问".into(),
+            ok,
+            detail,
+            fix: Some(wx_core::keystore::AUTH_HINT.into()),
+        });
+        if !ok {
+            return out;
+        }
+    }
     // keys + missing shards
     if let Some(ref c) = cfg {
         let current = config::wechat_version();

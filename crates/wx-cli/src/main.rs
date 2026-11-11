@@ -11,19 +11,34 @@ use wx_core::{config, crypto, disk, scanner};
 use wx_daemon::{self as daemon, ipc};
 
 fn main() {
+    if std::env::var("WX_DAEMON_MODE").is_ok() {
+        daemon::run();
+        return;
+    }
     if disk::startup().is_err() {
         startup_error("permission_denied", "数据目录初始化失败（迁移或权限错误）");
         std::process::exit(1);
     }
-    if wx_core::keystore::startup().is_err() {
-        startup_error("internal", "密钥迁移失败");
+    use std::io::IsTerminal;
+    if let Err(e) = wx_core::keystore::configure_interaction(
+        std::io::stdin().is_terminal() || std::io::stdout().is_terminal(),
+    ) {
+        startup_error("internal", &e.to_string());
         std::process::exit(1);
     }
-    if std::env::var("WX_DAEMON_MODE").is_ok() {
-        daemon::run();
-    } else {
-        cli::run();
+    let doctor = std::env::args().any(|a| a == "doctor");
+    if !doctor {
+        if let Err(e) = wx_core::keystore::startup() {
+            let error = wx_core::Error::from_anyhow(&e);
+            if std::env::args().any(|a| a == "--json") {
+                println!("{}", serde_json::json!({"error":error}));
+            } else {
+                eprintln!("{error}\n{}", error.hint.as_deref().unwrap_or(""));
+            }
+            std::process::exit(1);
+        }
     }
+    cli::run();
 }
 
 fn startup_error(code: &str, message: &str) {

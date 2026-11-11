@@ -44,19 +44,36 @@ pub fn collect_db_keys(
 ///
 /// 当 WX_DAEMON_MODE 环境变量设置时，main() 调用此函数
 pub fn run() {
+    let _lock = match wx_core::daemon_start::Lock::from_environment() {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return,
+        Err(e) => {
+            let _ = wx_core::daemon_start::failure(&e);
+            return;
+        }
+    };
+    let _ = std::fs::remove_file(wx_core::daemon_start::status_path());
     let rt = tokio::runtime::Runtime::new().expect("无法创建 tokio runtime");
     if let Err(e) = rt.block_on(async_run()) {
-        crate::event!("[daemon] 启动失败: {}", e);
+        let _ = wx_core::daemon_start::failure(&e);
+        cleanup_ipc_files();
+        crate::event!("[daemon] 启动失败: {}", wx_core::Error::from_anyhow(&e));
         std::process::exit(1);
     }
 }
 
 async fn async_run() -> Result<()> {
+    wx_core::disk::startup()?;
+    wx_core::keystore::configure_interaction(false)?;
     // 确保工作目录存在
     let cli_dir = config::cli_dir();
     tokio::fs::create_dir_all(&cli_dir).await?;
 
     let pid = std::process::id();
+    wx_core::disk::atomic_write(
+        &config::pid_path(),
+        serde_json::to_vec(&serde_json::json!({"pid":pid,"exe":std::env::current_exe()?}))?,
+    )?;
 
     // 注册 SIGTERM / SIGINT 处理
     setup_signal_handler().await;
@@ -65,8 +82,8 @@ async fn async_run() -> Result<()> {
 
     // 加载配置
     let cfg = config::load_config()?;
-    crate::event!("[daemon] DB_DIR: {}", cfg.db_dir.display());
 
+    wx_core::keystore::startup()?;
     // 加载密钥
     let all_keys: HashMap<String, String> = wx_core::keystore::load_keys(&cfg.db_dir)?
         .into_iter()

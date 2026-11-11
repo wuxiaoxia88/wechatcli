@@ -13,6 +13,8 @@ const ALLOWED: &[&str] = &[
     "logs",
     "models",
     "daemon.pid",
+    "daemon.lock",
+    "daemon.status",
     "daemon.sock",
     "last_check.json",
     "watch_state.json",

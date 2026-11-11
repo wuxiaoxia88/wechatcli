@@ -353,6 +353,10 @@ enum Commands {
         fix: bool,
     },
     /// 密钥管理
+    Keychain {
+        #[command(subcommand)]
+        action: KeychainAction,
+    },
     Key {
         #[command(subcommand)]
         action: KeyAction,
@@ -391,6 +395,11 @@ enum Commands {
         #[command(subcommand)]
         action: MediaAction,
     },
+}
+
+#[derive(Subcommand)]
+enum KeychainAction {
+    Authorize,
 }
 
 #[derive(Subcommand)]
@@ -667,6 +676,9 @@ fn dispatch(cli: Cli) -> Result<()> {
         } => extract::cmd_extract(attachment_id, output, overwrite, json),
         Commands::Daemon { cmd } => daemon_cmd::cmd_daemon(cmd),
         Commands::Doctor { json, fix, disk } => doctor::cmd_doctor(json, fix, disk),
+        Commands::Keychain {
+            action: KeychainAction::Authorize,
+        } => wx_core::keystore::authorize(),
         Commands::Key { action } => match action {
             KeyAction::Extract { hook_seconds } => key_cmd::cmd_key_extract(hook_seconds),
             KeyAction::List { json, show_secrets } => key_cmd::cmd_key_list(json, show_secrets),

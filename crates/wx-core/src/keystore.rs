@@ -6,25 +6,49 @@ pub const SERVICE: &str = "wechatcli";
 pub trait KeyStore {
     fn get(&self, account: &str) -> Result<Option<Vec<u8>>>;
     fn set(&self, account: &str, value: &[u8]) -> Result<()>;
+    fn delete(&self, account: &str) -> Result<()>;
 }
 pub struct Keychain;
 #[cfg(target_os = "macos")]
 impl KeyStore for Keychain {
+    fn delete(&self, account: &str) -> Result<()> {
+        prepare_access()?;
+        let account = account.to_owned();
+        bounded(access_timeout(), move || {
+            match security_framework::passwords::delete_generic_password(SERVICE, &account) {
+                Ok(()) => Ok(()),
+                Err(e) if e.code() == -25300 => Ok(()),
+                Err(e) => Err(keychain_error(e.code())),
+            }
+        })
+    }
     fn get(&self, account: &str) -> Result<Option<Vec<u8>>> {
-        use security_framework::passwords::{generic_password, PasswordOptions};
-        match generic_password(PasswordOptions::new_generic_password(SERVICE, account)) {
-            Ok(v) => Ok(Some(v)),
-            Err(e) if e.code() == -25300 => Ok(None),
-            Err(_) => bail!("Keychain 读取失败；请解锁登录钥匙串后重试"),
-        }
+        prepare_access()?;
+        let account = account.to_owned();
+        bounded(access_timeout(), move || {
+            use security_framework::passwords::{generic_password, PasswordOptions};
+            match generic_password(PasswordOptions::new_generic_password(SERVICE, &account)) {
+                Ok(v) => Ok(Some(v)),
+                Err(e) if e.code() == -25300 => Ok(None),
+                Err(e) => Err(keychain_error(e.code())),
+            }
+        })
     }
     fn set(&self, account: &str, value: &[u8]) -> Result<()> {
-        security_framework::passwords::set_generic_password(SERVICE, account, value)
-            .map_err(|_| anyhow::anyhow!("Keychain 写入失败；请解锁登录钥匙串后重试"))
+        prepare_access()?;
+        let account = account.to_owned();
+        let value = value.to_vec();
+        bounded(access_timeout(), move || {
+            security_framework::passwords::set_generic_password(SERVICE, &account, &value)
+                .map_err(|e| keychain_error(e.code()))
+        })
     }
 }
 #[cfg(not(target_os = "macos"))]
 impl KeyStore for Keychain {
+    fn delete(&self, _: &str) -> Result<()> {
+        bail!("需要 macOS Keychain")
+    }
     fn get(&self, _: &str) -> Result<Option<Vec<u8>>> {
         bail!("需要 macOS Keychain")
     }
@@ -58,19 +82,62 @@ fn account(db_dir: &Path, rel: &str) -> Result<String> {
 fn index(db_dir: &Path) -> String {
     format!("{}/__index__", account_hash(db_dir))
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Bundle {
+    version: u32,
+    wechat_version: String,
+    keys: BTreeMap<String, String>,
+}
+fn save(store: &impl KeyStore, db_dir: &Path, keys: BTreeMap<String, String>) -> Result<()> {
+    let bytes = serde_json::to_vec(&Bundle {
+        version: 1,
+        wechat_version: crate::config::wechat_version(),
+        keys,
+    })?;
+    let name = account_hash(db_dir);
+    store.set(&name, &bytes)?;
+    if store.get(&name)?.as_deref() != Some(bytes.as_slice()) {
+        bail!("Keychain 读回校验失败")
+    }
+    Ok(())
+}
 pub fn read_all(store: &impl KeyStore, db_dir: &Path) -> Result<BTreeMap<String, String>> {
-    let paths: Vec<String> = match store.get(&index(db_dir))? {
-        Some(v) => serde_json::from_slice(&v).context("Keychain 索引格式错误")?,
-        None => vec![],
+    let existing = store.get(&account_hash(db_dir))?;
+    let mut keys = if let Some(bytes) = existing.as_ref() {
+        let bundle: Bundle = serde_json::from_slice(bytes).context("Keychain 条目格式错误")?;
+        if bundle.version != 1 {
+            bail!("Keychain 条目版本不支持")
+        }
+        bundle.keys
+    } else {
+        BTreeMap::new()
     };
-    let mut keys = BTreeMap::new();
-    for rel in paths {
-        let bytes = store
-            .get(&account(db_dir, &rel)?)?
-            .context("Keychain 索引对应密钥缺失")?;
-        let key = String::from_utf8(bytes).context("Keychain 密钥格式错误")?;
-        validate(&key)?;
-        keys.insert(rel, key);
+    use std::io::IsTerminal;
+    if existing.is_none() && (std::io::stdin().is_terminal() || std::io::stdout().is_terminal()) {
+        eprintln!("即将迁移，可能出现多次钥匙串授权，请选择‘始终允许’");
+    }
+    if let Some(bytes) = store.get(&index(db_dir))? {
+        let paths: Vec<String> = serde_json::from_slice(&bytes).context("Keychain 索引格式错误")?;
+        for rel in &paths {
+            let Some(bytes) = store.get(&account(db_dir, rel)?)? else {
+                if existing.is_some() && keys.contains_key(rel) {
+                    continue;
+                }
+                bail!("Keychain 索引对应密钥缺失");
+            };
+            let key = String::from_utf8(bytes).context("Keychain 密钥格式错误")?;
+            validate(&key)?;
+            keys.entry(rel.replace('\\', "/")).or_insert(key);
+        }
+        save(store, db_dir, keys.clone())?;
+        for rel in paths {
+            store.delete(&account(db_dir, &rel)?)?;
+        }
+        store.delete(&index(db_dir))?;
+    }
+    for (rel, key) in &keys {
+        account(db_dir, rel)?;
+        validate(key)?;
     }
     Ok(keys)
 }
@@ -85,31 +152,13 @@ pub fn write_all(
     db_dir: &Path,
     keys: &BTreeMap<String, String>,
 ) -> Result<()> {
-    // Validate everything before the first mutation.
     for (rel, key) in keys {
         account(db_dir, rel)?;
         validate(key)?;
     }
-    let mut paths: Vec<String> = match store.get(&index(db_dir))? {
-        Some(v) => serde_json::from_slice(&v).context("Keychain 索引格式错误")?,
-        None => vec![],
-    };
-    for (rel, key) in keys {
-        let name = account(db_dir, rel)?;
-        store.set(&name, key.as_bytes())?;
-        if store.get(&name)?.as_deref() != Some(key.as_bytes()) {
-            bail!("Keychain 密钥读回校验失败")
-        }
-        paths.push(rel.replace('\\', "/"));
-    }
-    paths.sort();
-    paths.dedup();
-    let bytes = serde_json::to_vec(&paths)?;
-    store.set(&index(db_dir), &bytes)?;
-    if store.get(&index(db_dir))?.as_deref() != Some(bytes.as_slice()) {
-        bail!("Keychain 索引读回校验失败")
-    }
-    Ok(())
+    let mut merged = read_all(store, db_dir)?;
+    merged.extend(keys.iter().map(|(p, k)| (p.replace('\\', "/"), k.clone())));
+    save(store, db_dir, merged)
 }
 pub fn parse_keys(value: &serde_json::Value) -> Result<BTreeMap<String, String>> {
     let obj = value.as_object().context("密钥文件格式错误")?;
@@ -199,8 +248,84 @@ pub fn load_keys(db_dir: &Path) -> Result<BTreeMap<String, String>> {
     if is_root() {
         bail!("请以普通用户运行以访问登录钥匙串")
     }
-    read_all(&Keychain, db_dir)
+    let db_dir = db_dir.to_owned();
+    bounded(access_timeout(), move || {
+        read_all(&Keychain, &db_dir)
+    })
 }
+pub const AUTH_HINT: &str = "在终端运行 wx keychain authorize，并在弹框中选择“始终允许”";
+pub fn auth_required() -> crate::Error {
+    let mut e = crate::Error::new("keychain_auth_required", "钥匙串需要授权");
+    e.hint = Some(AUTH_HINT.into());
+    e
+}
+pub fn configure_interaction(allow: bool) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if !allow {
+        let guard =
+            security_framework::os::macos::keychain::SecKeychain::disable_user_interaction()
+                .map_err(|_| anyhow::anyhow!("无法关闭钥匙串交互"))?;
+        // Process-wide policy: never restore interaction in a background process.
+        std::mem::forget(guard);
+    }
+    Ok(())
+}
+/// 非交互进程 10 秒兜底；交互终端里用户可能要逐个点授权弹框
+/// （迁移旧条目时多达十几次），放宽到 5 分钟。
+fn access_timeout() -> std::time::Duration {
+    use std::io::IsTerminal;
+    let interactive = std::env::var_os("WX_DAEMON_MODE").is_none()
+        && (std::io::stdin().is_terminal() || std::io::stdout().is_terminal());
+    std::time::Duration::from_secs(if interactive { 300 } else { 10 })
+}
+fn bounded<T: Send + 'static>(
+    timeout: std::time::Duration,
+    f: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(timeout)
+        .map_err(|_| crate::Error::new("keychain_timeout", "钥匙串访问超时"))?
+}
+pub fn authorize() -> Result<()> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() && !std::io::stdout().is_terminal() {
+        return Err(auth_required().into());
+    }
+    let cfg = crate::config::load_config()?;
+    if load_keys(&cfg.db_dir)?.is_empty() {
+        return Err(crate::Error::new("missing_key", "钥匙串条目不存在").into());
+    }
+    println!("已授权\n程序重新编译或升级后可能需要再次授权");
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn prepare_access() -> Result<()> {
+    use std::io::IsTerminal;
+    configure_interaction(
+        std::env::var_os("WX_DAEMON_MODE").is_none()
+            && (std::io::stdin().is_terminal() || std::io::stdout().is_terminal()),
+    )
+}
+#[cfg(target_os = "macos")]
+fn keychain_error(code: i32) -> anyhow::Error {
+    // -25308 errSecInteractionNotAllowed；-25293 errSecAuthFailed：
+    // 真机验证（2026-11-12）：禁用交互且签名不匹配 ACL 时返回后者。
+    if code == -25308 || code == -25293 {
+        auth_required().into()
+    } else {
+        let mut err = crate::Error::new(
+            "keychain_unavailable",
+            "钥匙串操作失败；请确认登录钥匙串已解锁后重试",
+        );
+        err.details = serde_json::json!({ "os_status": code });
+        err.into()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,10 +335,15 @@ mod tests {
         values: RefCell<BTreeMap<String, Vec<u8>>>,
         fail: bool,
         corrupt: bool,
+        corrupt_bundle: bool,
     }
     impl KeyStore for Memory {
+        fn delete(&self, a: &str) -> Result<()> {
+            self.values.borrow_mut().remove(a);
+            Ok(())
+        }
         fn get(&self, a: &str) -> Result<Option<Vec<u8>>> {
-            if self.corrupt {
+            if self.corrupt || (self.corrupt_bundle && !a.contains('/')) {
                 return Ok(None);
             }
             Ok(self.values.borrow().get(a).cloned())
@@ -243,6 +373,7 @@ mod tests {
         assert!(read_all(&s, Path::new("/synthetic/other/db_storage"))
             .unwrap()
             .is_empty());
+        assert_eq!(s.values.borrow().len(), 1);
         assert!(s.values.borrow().keys().all(|a| !a.contains("account")));
         assert!(account(p, "../bad").is_err());
     }
@@ -313,6 +444,83 @@ mod tests {
         .is_err());
         store.set(&index(db), br#"["test.db"]"#).unwrap();
         assert!(read_all(&store, db).is_err());
+    }
+    #[test]
+    fn failed_legacy_migration_keeps_every_old_entry() {
+        let db = Path::new("/synthetic/migration-failure/db_storage");
+        for store in [
+            Memory {
+                fail: true,
+                ..Default::default()
+            },
+            Memory {
+                corrupt_bundle: true,
+                ..Default::default()
+            },
+        ] {
+            store
+                .values
+                .borrow_mut()
+                .insert(index(db), br#"["one.db"]"#.to_vec());
+            store
+                .values
+                .borrow_mut()
+                .insert(account(db, "one.db").unwrap(), "ab".repeat(32).into_bytes());
+            assert!(read_all(&store, db).is_err());
+            assert!(store.values.borrow().contains_key(&index(db)));
+            assert!(store
+                .values
+                .borrow()
+                .contains_key(&account(db, "one.db").unwrap()));
+        }
+        let store = Memory::default();
+        store.set(&index(db), br#"["one.db"]"#).unwrap();
+        store
+            .set(&account(db, "one.db").unwrap(), "ab".repeat(32).as_bytes())
+            .unwrap();
+        assert_eq!(read_all(&store, db).unwrap().len(), 1);
+        assert_eq!(store.values.borrow().len(), 1);
+    }
+    #[test]
+    fn legacy_migration_verifies_before_deletion_and_retries_partial_cleanup() {
+        let store = Memory::default();
+        let db = Path::new("/synthetic/migration/db_storage");
+        let keys: BTreeMap<String, String> = BTreeMap::from([
+            ("one.db".into(), "ab".repeat(32)),
+            ("two.db".into(), "cd".repeat(32)),
+        ]);
+        for (rel, key) in &keys {
+            store
+                .set(&account(db, rel).unwrap(), key.as_bytes())
+                .unwrap();
+        }
+        store.set(&index(db), br#"["one.db","two.db"]"#).unwrap();
+        // Simulate a previous successful bundle verification and interrupted cleanup.
+        save(&store, db, keys.clone()).unwrap();
+        store.delete(&account(db, "one.db").unwrap()).unwrap();
+        assert_eq!(read_all(&store, db).unwrap(), keys);
+        assert_eq!(store.values.borrow().len(), 1);
+        write_all(
+            &store,
+            db,
+            &BTreeMap::from([("one.db".into(), "ef".repeat(32))]),
+        )
+        .unwrap();
+        let merged = read_all(&store, db).unwrap();
+        assert_eq!(merged["one.db"], "ef".repeat(32));
+        assert_eq!(merged["two.db"], keys["two.db"]);
+    }
+    #[test]
+    fn timeout_is_bounded_and_has_specific_error() {
+        let start = std::time::Instant::now();
+        let error = bounded(std::time::Duration::from_millis(5), || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(crate::Error::from_anyhow(&error).code, "keychain_timeout");
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(auth_required().hint.as_deref(), Some(AUTH_HINT));
     }
     #[cfg(target_os = "macos")]
     #[test]

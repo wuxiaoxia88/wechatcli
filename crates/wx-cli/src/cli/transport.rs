@@ -113,7 +113,15 @@ fn preflight_cli_dir_writable() -> Result<()> {
 /// 启动 daemon 进程（自身二进制，设置 WX_DAEMON_MODE=1）
 fn start_daemon() -> Result<()> {
     let exe = std::env::current_exe().context("无法获取当前可执行文件路径")?;
-    let child_pid: u32;
+    let reservation = wx_core::daemon_start::Lock::acquire(&config::cli_dir())?;
+    if reservation.is_none() {
+        return wait_for_startup();
+    }
+    if is_alive() {
+        return Ok(());
+    }
+    let reservation = reservation.unwrap();
+    let _ = std::fs::remove_file(wx_core::daemon_start::status_path());
 
     // 预检：当前用户是否能写 ~/.wx-cli/。如果不能，给出可操作的错误信息，
     // 而不是 spawn 一个注定失败的 daemon 然后超时 15s。
@@ -125,19 +133,26 @@ fn start_daemon() -> Result<()> {
         let stdout_stdio = std::process::Stdio::null();
         let stderr_stdio = std::process::Stdio::null();
         let mut cmd = std::process::Command::new(&exe);
-        cmd.env("WX_DAEMON_MODE", "1")
+        let lock_fd = reservation.inherited_fd()?;
+        cmd.env("WX_DAEMON_LOCK_FD", lock_fd.to_string())
+            .env("WX_DAEMON_MODE", "1")
             .stdin(std::process::Stdio::null())
             .stdout(stdout_stdio)
             .stderr(stderr_stdio);
         // SAFETY: setsid() 在 fork 后的子进程中调用，使 daemon 脱离控制终端
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
+                if libc::fcntl(lock_fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
                 libc::setsid();
                 Ok(())
             });
         }
-        let child = cmd.spawn().context("无法启动 daemon 进程")?;
-        child_pid = child.id();
+        let mut child = cmd.spawn().context("无法启动 daemon 进程")?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
     }
 
     #[cfg(windows)]
@@ -156,36 +171,28 @@ fn start_daemon() -> Result<()> {
         child_pid = child.id();
     }
 
-    // 等待 daemon 就绪（最多 STARTUP_TIMEOUT_SECS 秒）
-    let deadline = std::time::Instant::now() + Duration::from_secs(STARTUP_TIMEOUT_SECS);
-    while std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(300));
-        if is_alive() {
-            write_pid_file(child_pid, &exe)?;
-            return Ok(());
-        }
-    }
-
-    bail!(
-        "wx-daemon 启动超时（>{}s）\n请查看日志: {}",
-        STARTUP_TIMEOUT_SECS,
-        config::log_path().display()
-    )
+    drop(reservation);
+    wait_for_startup()
 }
 
-fn write_pid_file(pid: u32, exe: &Path) -> Result<()> {
-    if let Some(parent) = config::pid_path().parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("创建 {} 失败", parent.display()))?;
+fn wait_for_startup() -> Result<()> {
+    wait_for_startup_with(wx_core::daemon_start::read_failure, is_alive)
+}
+fn wait_for_startup_with(
+    mut failure: impl FnMut() -> Result<Option<wx_core::Error>>,
+    mut alive: impl FnMut() -> bool,
+) -> Result<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(STARTUP_TIMEOUT_SECS);
+    while std::time::Instant::now() < deadline {
+        if let Some(error) = failure()? {
+            return Err(error.into());
+        }
+        if alive() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
-    let pid_file = PidFile {
-        pid,
-        exe: Some(exe.to_path_buf()),
-    };
-    let content = serde_json::to_string(&pid_file)?;
-    crate::disk::atomic_write(&config::pid_path(), content)
-        .with_context(|| format!("写入 {} 失败", config::pid_path().display()))?;
-    Ok(())
+    Err(wx_core::Error::new("daemon_unavailable", "后台服务启动超时，请检查 daemon 日志").into())
 }
 
 fn read_pid_file(path: &Path) -> Result<Option<PidFile>> {
@@ -402,9 +409,7 @@ fn terminate_pid_windows(pid: u32) -> Result<()> {
 
 /// 向 daemon 发送请求并返回响应
 pub fn send(req: Request) -> Result<Response> {
-    ensure_daemon().map_err(|_| {
-        wx_core::Error::new("daemon_unavailable", "后台服务不可用，请检查 daemon 日志")
-    })?;
+    ensure_daemon().map_err(transport_error)?;
 
     #[cfg(unix)]
     {
@@ -482,5 +487,47 @@ fn transport_error(error: anyhow::Error) -> anyhow::Error {
         error
     } else {
         wx_core::Error::new("daemon_unavailable", "后台服务通信失败").into()
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    #[test]
+    fn initialization_failure_reaches_client_with_specific_code_within_two_seconds() {
+        let start = std::time::Instant::now();
+        let expected = wx_core::keystore::auth_required();
+        let bytes = serde_json::to_vec(&expected).unwrap();
+        let mut attempts = 0;
+        let error = wait_for_startup_with(
+            || {
+                attempts += 1;
+                if attempts < 2 {
+                    Ok(None)
+                } else {
+                    Ok(Some(serde_json::from_slice(&bytes)?))
+                }
+            },
+            || false,
+        )
+        .unwrap_err();
+        let error = transport_error(error);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let error = wx_core::Error::from_anyhow(&error);
+        assert_eq!(error.code, "keychain_auth_required");
+        assert_eq!(error.hint, expected.hint);
+    }
+    #[test]
+    fn waiting_client_uses_existing_startup() {
+        let mut probes = 0;
+        wait_for_startup_with(
+            || Ok(None),
+            || {
+                probes += 1;
+                probes == 2
+            },
+        )
+        .unwrap();
+        assert_eq!(probes, 2);
     }
 }
