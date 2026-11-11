@@ -11,8 +11,13 @@
 5. 不要执行 `sudo`，不要修改系统设置，不要对微信应用做重签名。需要这些步骤时，在报告里给出需要用户执行的确切命令。
 6. 测试夹具用代码生成的合成 SQLCipher 库，不依赖真实数据；依赖真实数据的测试标 `#[ignore]` 并说明运行方式。
 
+## 构建环境
+
+- 仓库路径含空格，vendored OpenSSL 在默认 `target/` 下会构建失败。所有 cargo 命令前先 `export CARGO_TARGET_DIR=/tmp/wechatcli-target`，需要时把产物复制到 `target/release/wx`。
+- 沙箱内无法写 `.git`：不要尝试提交，把建议的提交信息写在报告里，由 Claude 验收后提交。
+
 ## 完成标准
 
 - `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test` 全部通过，并在报告中贴出命令和结果摘要。
 - 在 `docs/reports/Mx.md` 写报告：做了什么、如何验证、未完成项、遗留问题、需要用户操作的步骤。未验证的内容明确写“未验证”。
-- 每个里程碑一个或多个提交，提交信息说明意图。不要 push。
+- 不要 push。
