@@ -395,20 +395,19 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
     }
 }
 
-/// 重新加载 all_keys.json，并刷新 Names（msg_db_keys / contact 显示名）。
+/// 重新加载 Keychain，并刷新 Names（msg_db_keys / contact 显示名）。
 async fn reload_config(
     db: &DbCache,
     names: &tokio::sync::RwLock<Arc<Names>>,
 ) -> Result<serde_json::Value> {
-    use super::{collect_db_keys, extract_keys, is_biz_msg_db_key, is_msg_db_key};
+    use super::{collect_db_keys, is_biz_msg_db_key, is_msg_db_key};
     use crate::config;
 
     let cfg = config::load_config()?;
-    let keys_content = tokio::fs::read_to_string(&cfg.keys_file)
-        .await
-        .map_err(|e| anyhow::anyhow!("读取密钥文件 {:?} 失败: {}", cfg.keys_file, e))?;
-    let keys_raw: serde_json::Value = serde_json::from_str(&keys_content)?;
-    let all_keys = extract_keys(&keys_raw);
+    let all_keys: std::collections::HashMap<String, String> =
+        wx_core::keystore::load_keys(&cfg.db_dir)?
+            .into_iter()
+            .collect();
     let key_count = all_keys.len();
     db.replace_keys(all_keys.clone()).await;
 
@@ -418,6 +417,7 @@ async fn reload_config(
     let names_raw = super::query::load_names(db).await.unwrap_or_else(|e| {
         crate::event!("[server] reload: 加载联系人失败: {}", e);
         Names {
+            aliases: Default::default(),
             map: Default::default(),
             md5_to_uname: Default::default(),
             msg_db_keys: Vec::new(),

@@ -13,7 +13,8 @@
 
 ## 构建环境
 
-- 仓库路径含空格，vendored OpenSSL 在默认 `target/` 下会构建失败。所有 cargo 命令前先 `export CARGO_TARGET_DIR=/tmp/wechatcli-target`，需要时把产物复制到 `target/release/wx`。
+- 仓库路径含空格，vendored OpenSSL 在默认 `target/` 下会构建失败。所有 cargo 命令前先 `export CARGO_TARGET_DIR=/tmp/wechatcli-target`，需要时把产物复制到 `target/release/wx`（必须先 `rm -f target/release/wx` 再复制；直接覆盖会被 macOS 以 SIGKILL 终止）。
+- 沙箱内无法创建 Unix socket、访问登录钥匙串：真实库查询和真实 Keychain 验收由 Claude 在本机执行，报告里写明即可，不要绕过。
 - 沙箱内无法写 `.git`：不要尝试提交，把建议的提交信息写在报告里，由 Claude 验收后提交。
 
 ## 完成标准

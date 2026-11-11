@@ -69,10 +69,7 @@ pub fn default_provider() -> Option<Box<dyn ImageKeyProvider + Send + Sync>> {
     }
 }
 
-pub(crate) fn configured_db_dir_for_wxid(
-    configured_db_dir: &Path,
-    requested_wxid: &str,
-) -> PathBuf {
+pub fn configured_db_dir_for_wxid(configured_db_dir: &Path, requested_wxid: &str) -> PathBuf {
     if requested_wxid.trim().is_empty() {
         return configured_db_dir.to_path_buf();
     }
@@ -89,7 +86,7 @@ pub(crate) fn configured_db_dir_for_wxid(
         .unwrap_or_else(|| configured_db_dir.to_path_buf())
 }
 
-pub(crate) fn wxid_from_db_dir(db_dir: &Path) -> Option<String> {
+pub fn wxid_from_db_dir(db_dir: &Path) -> Option<String> {
     let mut components = db_dir
         .components()
         .map(|component| component.as_os_str().to_string_lossy().into_owned());
@@ -101,7 +98,7 @@ pub(crate) fn wxid_from_db_dir(db_dir: &Path) -> Option<String> {
     None
 }
 
-pub(crate) fn xwechat_files_root(db_dir: &Path) -> Option<PathBuf> {
+pub fn xwechat_files_root(db_dir: &Path) -> Option<PathBuf> {
     let parts: Vec<_> = db_dir
         .components()
         .map(|component| component.as_os_str().to_string_lossy().into_owned())
@@ -110,7 +107,7 @@ pub(crate) fn xwechat_files_root(db_dir: &Path) -> Option<PathBuf> {
     Some(join_components(&parts[..=idx]))
 }
 
-pub(crate) fn normalize_wxid(raw: &str) -> String {
+pub fn normalize_wxid(raw: &str) -> String {
     let raw = raw.trim();
     if raw.is_empty() {
         return String::new();
@@ -127,11 +124,11 @@ pub(crate) fn normalize_wxid(raw: &str) -> String {
     raw.to_string()
 }
 
-pub(crate) fn same_wxid(a: &str, b: &str) -> bool {
+pub fn same_wxid(a: &str, b: &str) -> bool {
     a == b || normalize_wxid(a) == normalize_wxid(b)
 }
 
-pub(crate) fn join_components(parts: &[String]) -> PathBuf {
+pub fn join_components(parts: &[String]) -> PathBuf {
     let mut out = if parts.first().map(|part| part.is_empty()).unwrap_or(false) {
         PathBuf::from("/")
     } else {
@@ -146,14 +143,14 @@ pub(crate) fn join_components(parts: &[String]) -> PathBuf {
     out
 }
 
-pub(crate) fn attach_root_for_db_dir(db_dir: &Path) -> PathBuf {
+pub fn attach_root_for_db_dir(db_dir: &Path) -> PathBuf {
     db_dir
         .parent()
         .map(|base| base.join("msg").join("attach"))
         .unwrap_or_else(|| PathBuf::from("msg/attach"))
 }
 
-pub(crate) fn find_v2_template_ciphertexts(
+pub fn find_v2_template_ciphertexts(
     attach_dir: &Path,
     max_templates: usize,
     max_files: usize,
@@ -169,7 +166,7 @@ pub(crate) fn find_v2_template_ciphertexts(
     Ok(out)
 }
 
-pub(crate) fn derive_xor_key_from_v2_dat(
+pub fn derive_xor_key_from_v2_dat(
     attach_dir: &Path,
     sample: usize,
     min_samples: usize,
@@ -219,14 +216,14 @@ pub(crate) fn derive_xor_key_from_v2_dat(
     Ok(Some((xor_key, top_votes, votes.len())))
 }
 
-pub(crate) fn verify_aes_key(aes_key: &[u8; 16], templates: &[[u8; 16]]) -> bool {
+pub fn verify_aes_key(aes_key: &[u8; 16], templates: &[[u8; 16]]) -> bool {
     !templates.is_empty()
         && templates
             .iter()
             .all(|template| decrypt_template_block(aes_key, template).is_some())
 }
 
-pub(crate) fn ascii_alnum_candidates(buf: &[u8], len: usize) -> Vec<&[u8]> {
+pub fn ascii_alnum_candidates(buf: &[u8], len: usize) -> Vec<&[u8]> {
     let re = match len {
         16 => regex16(),
         32 => regex32(),

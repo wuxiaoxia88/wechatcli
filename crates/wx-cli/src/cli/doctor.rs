@@ -176,10 +176,10 @@ fn run_checks() -> Vec<Check> {
     // keys + missing shards
     if let Some(ref c) = cfg {
         let current = config::wechat_version();
-        out.push(Check { name:"微信版本变化".into(), ok:!c.wechat_version.is_empty() && c.wechat_version==current, detail:if c.wechat_version.is_empty(){"取钥版本未记录".into()}else if current==c.wechat_version{"版本一致".into()}else{"版本已变化或无法读取".into()}, fix:Some("微信升级可能需重新签名：sudo codesign --force --deep --sign - /Applications/WeChat.app；重启微信后 sudo wx key extract --hook-seconds 90".into()) });
-        let keys_ok = c.keys_file.exists();
+        out.push(Check { name:"微信版本变化".into(), ok:version_matches(&c.wechat_version, &current), detail:if c.wechat_version.is_empty(){"未记录，下次取钥时写入".into()}else if current==c.wechat_version{"版本一致".into()}else{"版本已变化或无法读取".into()}, fix:Some("微信升级可能需重新签名：sudo codesign --force --deep --sign - /Applications/WeChat.app；重启微信后 sudo wx key extract --hook-seconds 90".into()) });
+        let keys_ok = true;
         let (n_keys, known) = if keys_ok {
-            load_known_entries(&c.keys_file)
+            load_known_entries(&c.db_dir)
         } else {
             (0, Vec::new())
         };
@@ -280,7 +280,7 @@ fn run_checks() -> Vec<Check> {
         }
 
         // SQLCipher online probe
-        if let Some(session_key) = read_key_for(&c.keys_file, "session/session.db") {
+        if let Some(session_key) = read_key_for(&c.db_dir, "session/session.db") {
             let session_path = c.db_dir.join("session/session.db");
             let online =
                 crate::crypto::sqlcipher::open_encrypted_readonly(&session_path, &session_key);
@@ -300,7 +300,7 @@ fn run_checks() -> Vec<Check> {
         }
 
         // FTS key
-        let fts = read_key_for(&c.keys_file, "message/message_fts.db");
+        let fts = read_key_for(&c.db_dir, "message/message_fts.db");
         out.push(Check {
             name: "message_fts 密钥".into(),
             ok: fts.is_some(),
@@ -329,33 +329,16 @@ fn run_checks() -> Vec<Check> {
     out
 }
 
-fn load_known_entries(keys_path: &Path) -> (usize, Vec<KeyEntry>) {
-    let content = std::fs::read_to_string(keys_path).unwrap_or_default();
-    let v: serde_json::Value = serde_json::from_str(&content).unwrap_or(json!({}));
-    let mut known = Vec::new();
-    if let Some(obj) = v.as_object() {
-        for (k, val) in obj {
-            if k.starts_with('_') {
-                continue;
-            }
-            let enc = val
-                .as_str()
-                .map(|s| s.to_string())
-                .or_else(|| {
-                    val.get("enc_key")
-                        .and_then(|e| e.as_str())
-                        .map(|s| s.to_string())
-                })
-                .unwrap_or_default();
-            if enc.len() == 64 {
-                known.push(KeyEntry {
-                    db_name: k.replace('\\', "/"),
-                    enc_key: enc,
-                    salt: String::new(),
-                });
-            }
-        }
-    }
+fn load_known_entries(db_dir: &Path) -> (usize, Vec<KeyEntry>) {
+    let known: Vec<_> = wx_core::keystore::load_keys(db_dir)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(db_name, enc_key)| KeyEntry {
+            db_name,
+            enc_key,
+            salt: String::new(),
+        })
+        .collect();
     (known.len(), known)
 }
 
@@ -385,15 +368,20 @@ fn find_wechat_pid() -> Option<u32> {
         .ok()
 }
 
-fn read_key_for(keys_path: &Path, rel: &str) -> Option<String> {
-    let content = std::fs::read_to_string(keys_path).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&content).ok()?;
-    let entry = v.get(rel)?;
-    if let Some(s) = entry.as_str() {
-        return Some(s.to_string());
+fn read_key_for(db_dir: &Path, rel: &str) -> Option<String> {
+    wx_core::keystore::load_keys(db_dir).ok()?.remove(rel)
+}
+
+fn version_matches(recorded: &str, current: &str) -> bool {
+    recorded.is_empty() || recorded == current
+}
+#[cfg(test)]
+mod version_tests {
+    #[test]
+    fn missing_record_is_informational_and_changes_fail() {
+        assert!(super::version_matches("", "4.2.0"));
+        assert!(super::version_matches("4.2.0", "4.2.0"));
+        assert!(!super::version_matches("4.2.0", "4.2.1"));
+        assert!(!super::version_matches("4.2.0", ""));
     }
-    entry
-        .get("enc_key")
-        .and_then(|e| e.as_str())
-        .map(|s| s.to_string())
 }

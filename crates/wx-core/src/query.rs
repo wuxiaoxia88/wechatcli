@@ -49,6 +49,8 @@ pub fn chat_type_of(username: &str, names: &Names) -> &'static str {
 /// 联系人名称缓存
 #[derive(Clone)]
 pub struct Names {
+    /// username -> remark and nickname, both eligible for name resolution.
+    pub aliases: HashMap<String, Vec<String>>,
     /// username -> display_name
     pub map: HashMap<String, String>,
     /// md5(username) -> username（用于从 Msg_<md5> 表名反推联系人）
@@ -230,6 +232,7 @@ async fn session_last_timestamp(db: &DbCache, username: &str) -> Option<i64> {
 /// 加载联系人缓存（从 contact/contact.db）
 pub async fn load_names(db: &DbCache) -> Result<Names> {
     let path = db.get("contact/contact.db").await?;
+    let mut aliases = HashMap::new();
     let mut map = HashMap::new();
     let mut verify_flags: HashMap<String, i64> = HashMap::new();
     if let Some(p) = path {
@@ -253,6 +256,7 @@ pub async fn load_names(db: &DbCache) -> Result<Names> {
         .await??;
 
         for (uname, nick, remark, vf) in rows {
+            aliases.insert(uname.clone(), vec![remark.clone(), nick.clone()]);
             let display = if !remark.is_empty() {
                 remark
             } else if !nick.is_empty() {
@@ -271,6 +275,7 @@ pub async fn load_names(db: &DbCache) -> Result<Names> {
         .collect();
 
     Ok(Names {
+        aliases,
         map,
         md5_to_uname,
         msg_db_keys: Vec::new(),
@@ -400,8 +405,9 @@ pub async fn q_history(
     with_meta: bool,
     debug_source: bool,
 ) -> Result<Value> {
-    let username =
-        resolve_username(chat, names).with_context(|| format!("找不到联系人: {}", chat))?;
+    let username = resolve_username(db, chat, names)
+        .await?
+        .with_context(|| format!("找不到联系人: {}", chat))?;
     let display = names.display(&username);
     let chat_type = chat_type_of(&username, names);
     let is_group = chat_type == "group";
@@ -738,7 +744,7 @@ async fn search_via_fts(
     let filter_unames: Option<Vec<String>> = if let Some(list) = chats {
         let mut u = Vec::new();
         for chat in list {
-            if let Some(uname) = resolve_username(chat, names) {
+            if let Some(uname) = resolve_username(db, chat, names).await? {
                 u.push(uname);
             }
         }
@@ -929,6 +935,11 @@ pub async fn q_search(
     with_meta: bool,
     debug_source: bool,
 ) -> Result<Value> {
+    if let Some(chats) = &chats {
+        for chat in chats {
+            resolve_username(db, chat, names).await?;
+        }
+    }
     // 优先走 message_fts.db 的 content 表（LIKE），避免解密/扫描所有 message_N
     // 自定义 tokenizer 的 MATCH 路径需要 MMFtsTokenizer，这里用 content 表兜底。
     if msg_type.is_none() {
@@ -974,7 +985,7 @@ pub async fn q_search(
 
     if let Some(chat_names) = chats {
         for chat_name in &chat_names {
-            if let Some(uname) = resolve_username(chat_name, names) {
+            if let Some(uname) = resolve_username(db, chat_name, names).await? {
                 let (shards, _) = find_msg_shards(db, names, &uname, None, None).await?;
                 for shard in shards {
                     scanned_rel_keys.insert(shard.rel_key.clone());
@@ -1233,36 +1244,65 @@ pub async fn q_contacts(names: &Names, query: Option<&str>, limit: usize) -> Res
 
 // ─── 内部辅助函数 ────────────────────────────────────────────────────────────
 
-fn resolve_username(chat_name: &str, names: &Names) -> Option<String> {
-    if names.map.contains_key(chat_name)
-        || chat_name.contains("@chatroom")
-        || chat_name.starts_with("wxid_")
-    {
-        return Some(chat_name.to_string());
+fn matching_usernames(chat: &str, names: &Names) -> Vec<String> {
+    if names.map.contains_key(chat) {
+        return vec![chat.into()];
     }
-    let low = chat_name.to_lowercase();
-    // 精确匹配显示名：排序后取第一个，保证确定性
-    let mut exact: Vec<&String> = names
-        .map
-        .iter()
-        .filter(|(_, display)| display.to_lowercase() == low)
-        .map(|(uname, _)| uname)
-        .collect();
-    exact.sort();
-    if let Some(u) = exact.into_iter().next() {
-        return Some(u.clone());
+    let low = chat.to_lowercase();
+    let matches = |exact: bool| -> Vec<String> {
+        let mut found: Vec<_> = names
+            .map
+            .iter()
+            .filter(|(u, display)| {
+                let test = |v: &str| {
+                    !v.is_empty()
+                        && if exact {
+                            v.to_lowercase() == low
+                        } else {
+                            v.to_lowercase().contains(&low)
+                        }
+                };
+                test(display)
+                    || names
+                        .aliases
+                        .get(*u)
+                        .is_some_and(|a| a.iter().any(|v| test(v)))
+            })
+            .map(|(u, _)| u.clone())
+            .collect();
+        found.sort();
+        found
+    };
+    let exact = matches(true);
+    if !exact.is_empty() {
+        return exact;
     }
-    // 模糊匹配：取 display name 最短的（最精确），相同长度取字典序最小
-    let mut candidates: Vec<(&String, &String)> = names
-        .map
-        .iter()
-        .filter(|(_, display)| display.to_lowercase().contains(&low))
-        .collect();
-    candidates.sort_by_key(|(uname, display)| (display.len(), uname.as_str()));
-    candidates
-        .into_iter()
-        .next()
-        .map(|(uname, _)| uname.clone())
+    let fuzzy = matches(false);
+    if !fuzzy.is_empty() {
+        return fuzzy;
+    }
+    if chat.contains("@chatroom") || chat.starts_with("wxid_") {
+        return vec![chat.into()];
+    }
+    vec![]
+}
+pub async fn resolve_username(db: &DbCache, chat: &str, names: &Names) -> Result<Option<String>> {
+    let candidates = matching_usernames(chat, names);
+    match candidates.len() {
+        0 => Ok(None),
+        1 => Ok(candidates.into_iter().next()),
+        _ => {
+            let mut rows = Vec::new();
+            for username in candidates {
+                rows.push(json!({"display_name":names.display(&username), "type":chat_type_of(&username,names),
+                    "last_message_time":session_last_timestamp(db,&username).await, "username":username}));
+            }
+            anyhow::bail!(
+                "ambiguous_chat: {}；请用 username 重试",
+                serde_json::to_string(&rows)?
+            );
+        }
+    }
 }
 
 /// 定位 talker 所在消息分片。
@@ -3390,8 +3430,9 @@ pub async fn q_unread(
 /// 查询群成员：优先从 contact.db 的 chatroom_member/chat_room 表获取完整列表，
 /// 若表不存在则退化为从消息记录聚合有发言记录的成员
 pub async fn q_members(db: &DbCache, names: &Names, chat: &str) -> Result<Value> {
-    let username =
-        resolve_username(chat, names).with_context(|| format!("找不到联系人: {}", chat))?;
+    let username = resolve_username(db, chat, names)
+        .await?
+        .with_context(|| format!("找不到联系人: {}", chat))?;
 
     if !username.contains("@chatroom") {
         anyhow::bail!("'{}' 不是群聊，无法查看群成员", names.display(&username));
@@ -3994,8 +4035,9 @@ pub async fn q_stats(
     with_meta: bool,
     debug_source: bool,
 ) -> Result<Value> {
-    let username =
-        resolve_username(chat, names).with_context(|| format!("找不到联系人: {}", chat))?;
+    let username = resolve_username(db, chat, names)
+        .await?
+        .with_context(|| format!("找不到联系人: {}", chat))?;
     let display = names.display(&username);
     let chat_type = chat_type_of(&username, names);
     let is_group = chat_type == "group";
@@ -4557,9 +4599,11 @@ pub async fn q_sns_feed(
 
     let limit = limit.min(SNS_MAX_LIMIT);
     let user_uname = match user {
-        Some(q) => {
-            Some(resolve_username(q, names).with_context(|| format!("找不到联系人: {}", q))?)
-        }
+        Some(q) => Some(
+            resolve_username(db, q, names)
+                .await?
+                .with_context(|| format!("找不到联系人: {}", q))?,
+        ),
         None => None,
     };
 
@@ -4628,9 +4672,11 @@ pub async fn q_sns_search(
 
     let limit = limit.min(SNS_MAX_LIMIT);
     let user_uname = match user {
-        Some(q) => {
-            Some(resolve_username(q, names).with_context(|| format!("找不到联系人: {}", q))?)
-        }
+        Some(q) => Some(
+            resolve_username(db, q, names)
+                .await?
+                .with_context(|| format!("找不到联系人: {}", q))?,
+        ),
         None => None,
     };
 
@@ -5053,8 +5099,9 @@ pub async fn q_attachments(
 ) -> Result<Value> {
     use crate::attachment::{AttachmentId, AttachmentKind};
 
-    let username =
-        resolve_username(chat, names).with_context(|| format!("找不到联系人: {}", chat))?;
+    let username = resolve_username(db, chat, names)
+        .await?
+        .with_context(|| format!("找不到联系人: {}", chat))?;
     let display = names.display(&username);
     let chat_type = chat_type_of(&username, names);
     let is_group = chat_type == "group";
@@ -6070,5 +6117,85 @@ mod sns_tests {
         assert_eq!(item.get("width").and_then(Value::as_i64), Some(640));
         assert_eq!(item.get("height").and_then(Value::as_i64), Some(480));
         assert!(!item.contains_key("total_size"));
+    }
+}
+
+#[cfg(test)]
+mod chat_resolution_tests {
+    use super::*;
+    fn names() -> Names {
+        Names {
+            map: HashMap::from([
+                ("synthetic_a".into(), "同名".into()),
+                ("synthetic_b".into(), "同名".into()),
+                ("同名".into(), "另一名称".into()),
+            ]),
+            aliases: HashMap::from([
+                ("synthetic_a".into(), vec!["备注".into(), "昵称".into()]),
+                (
+                    "synthetic_b".into(),
+                    vec!["另一个备注".into(), "昵称".into()],
+                ),
+            ]),
+            md5_to_uname: Default::default(),
+            msg_db_keys: vec![],
+            biz_msg_db_keys: vec![],
+            verify_flags: Default::default(),
+        }
+    }
+    #[test]
+    fn username_precedes_names_and_aliases_preserve_all_candidates() {
+        let mut n = names();
+        assert_eq!(matching_usernames("同名", &n), vec!["同名"]);
+        n.map.remove("同名");
+        assert_eq!(
+            matching_usernames("同名", &n),
+            vec!["synthetic_a", "synthetic_b"]
+        );
+        assert_eq!(matching_usernames("昵称", &n).len(), 2);
+        assert_eq!(matching_usernames("备注", &n), vec!["synthetic_a"]);
+        assert!(matching_usernames("absent", &n).is_empty());
+    }
+    #[tokio::test]
+    async fn ambiguity_is_an_error_with_retry_candidates() {
+        let mut n = names();
+        n.map.remove("同名");
+        let f = crate::testutil::Fixture::new();
+        std::fs::create_dir(f.root.join("session")).unwrap();
+        let writer = rusqlite::Connection::open(f.root.join("session/session.db")).unwrap();
+        writer
+            .execute_batch(&format!(
+                "PRAGMA key=\"x'{}'\"; PRAGMA cipher_page_size=4096; PRAGMA journal_mode=WAL;
+            CREATE TABLE SessionTable(username TEXT, last_timestamp INTEGER);
+            INSERT INTO SessionTable VALUES('synthetic_a',120),('synthetic_b',240);",
+                crate::testutil::KEY
+            ))
+            .unwrap();
+        let db = DbCache::new(
+            f.root.clone(),
+            HashMap::from([("session/session.db".into(), crate::testutil::KEY.into())]),
+        )
+        .await
+        .unwrap();
+        let error = resolve_username(&db, "同名", &n)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("120") && error.contains("240"));
+        for expected in [
+            "ambiguous_chat",
+            "synthetic_a",
+            "synthetic_b",
+            "display_name",
+            "last_message_time",
+            "type",
+            "username",
+        ] {
+            assert!(error.contains(expected));
+        }
+        assert_eq!(
+            resolve_username(&db, "synthetic_b", &n).await.unwrap(),
+            Some("synthetic_b".into())
+        );
     }
 }

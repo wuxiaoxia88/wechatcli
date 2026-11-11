@@ -1,20 +1,21 @@
-pub mod cache;
-pub mod meta;
-pub mod query;
+#![allow(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::chunks_exact_to_as_chunks
+)]
+pub mod ipc;
 pub mod server;
-pub mod shard_meta;
-
 use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::Arc;
-
-use crate::config;
+pub use wx_core::event;
+pub use wx_core::{cache, config, query};
 
 fn normalized_rel_key(rel_key: &str) -> String {
     rel_key.replace('\\', "/")
 }
 
-pub(crate) fn is_msg_db_key(rel_key: &str) -> bool {
+pub fn is_msg_db_key(rel_key: &str) -> bool {
     let rel_key = normalized_rel_key(rel_key);
     rel_key.starts_with("message/message_")
         && rel_key.ends_with(".db")
@@ -22,7 +23,7 @@ pub(crate) fn is_msg_db_key(rel_key: &str) -> bool {
         && !rel_key.contains("_resource")
 }
 
-pub(crate) fn is_biz_msg_db_key(rel_key: &str) -> bool {
+pub fn is_biz_msg_db_key(rel_key: &str) -> bool {
     let rel_key = normalized_rel_key(rel_key);
     rel_key.starts_with("message/biz_message_")
         && rel_key.ends_with(".db")
@@ -30,7 +31,7 @@ pub(crate) fn is_biz_msg_db_key(rel_key: &str) -> bool {
         && !rel_key.contains("_resource")
 }
 
-pub(crate) fn collect_db_keys(
+pub fn collect_db_keys(
     all_keys: &HashMap<String, String>,
     predicate: fn(&str) -> bool,
 ) -> Vec<String> {
@@ -67,11 +68,9 @@ async fn async_run() -> Result<()> {
     crate::event!("[daemon] DB_DIR: {}", cfg.db_dir.display());
 
     // 加载密钥
-    let keys_content = tokio::fs::read_to_string(&cfg.keys_file)
-        .await
-        .map_err(|e| anyhow::anyhow!("读取密钥文件 {:?} 失败: {}", cfg.keys_file, e))?;
-    let keys_raw: serde_json::Value = serde_json::from_str(&keys_content)?;
-    let all_keys = extract_keys(&keys_raw);
+    let all_keys: HashMap<String, String> = wx_core::keystore::load_keys(&cfg.db_dir)?
+        .into_iter()
+        .collect();
     crate::event!("[daemon] 密钥数量: {}", all_keys.len());
     warn_unknown_shards(&cfg.db_dir, &all_keys);
 
@@ -108,7 +107,7 @@ async fn async_run() -> Result<()> {
 
 /// 磁盘上有加密分片但 all_keys 没有 → 查询结果可能不完整。
 fn warn_unknown_shards(db_dir: &std::path::Path, all_keys: &HashMap<String, String>) {
-    let disk = crate::scanner::collect_db_salts(db_dir);
+    let disk = wx_core::scanner::collect_db_salts(db_dir);
     let mut missing: Vec<String> = disk
         .into_iter()
         .map(|(_, name)| name)
@@ -130,38 +129,6 @@ fn warn_unknown_shards(db_dir: &std::path::Path, all_keys: &HashMap<String, Stri
         missing.join(", "),
         crate::config::RECOMMENDED_KEY_EXTRACT_HINT
     );
-}
-
-/// 从 all_keys.json 提取 rel_key -> enc_key 映射
-///
-/// 兼容两种格式：
-/// - `{ "rel/path.db": { "enc_key": "hex" } }`（Python 版原生格式）
-/// - `{ "rel/path.db": "hex" }`（简化格式）
-pub(crate) fn extract_keys(json: &serde_json::Value) -> HashMap<String, String> {
-    let mut result = HashMap::new();
-    if let Some(obj) = json.as_object() {
-        for (k, v) in obj {
-            if k.starts_with('_') {
-                continue;
-            }
-            let enc_key = if let Some(s) = v.as_str() {
-                s.to_string()
-            } else if let Some(obj2) = v.as_object() {
-                obj2.get("enc_key")
-                    .and_then(|e| e.as_str())
-                    .unwrap_or_default()
-                    .to_string()
-            } else {
-                continue;
-            };
-            if !enc_key.is_empty() {
-                // 统一路径分隔符
-                let rel = k.replace('\\', "/");
-                result.insert(rel, enc_key);
-            }
-        }
-    }
-    result
 }
 
 /// 设置信号处理（Unix: SIGTERM/SIGINT）

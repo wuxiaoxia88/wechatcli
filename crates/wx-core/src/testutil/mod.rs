@@ -38,7 +38,7 @@ async fn online_reads_committed_wal_and_reopens_replaced_inode_without_files() {
     let mut f = Fixture::new();
     let data = f.root.join("data");
     std::fs::create_dir(&data).unwrap();
-    let db = crate::daemon::cache::DbCache::new(
+    let db = crate::cache::DbCache::new(
         f.root.clone(),
         std::collections::HashMap::from([("message_0.db".into(), KEY.into())]),
     )
@@ -127,7 +127,7 @@ async fn online_reads_committed_wal_and_reopens_replaced_inode_without_files() {
 #[tokio::test]
 async fn online_failures_are_errors_and_do_not_create_cache() {
     let f = Fixture::new();
-    let db = crate::daemon::cache::DbCache::new(
+    let db = crate::cache::DbCache::new(
         f.root.clone(),
         std::collections::HashMap::from([("message_0.db".into(), "1".repeat(64))]),
     )
@@ -149,6 +149,11 @@ fn migration_atomic_cleanup_audit_rotation_redaction() {
     assert!(!old.join("cache").exists());
     assert!(!old.join("config.json").exists());
     assert!(!old.join("all_keys.json").exists());
+    assert_eq!(
+        crate::disk::audit(&new).unwrap().unexpected,
+        vec!["all_keys.json"]
+    );
+    std::fs::remove_file(new.join("all_keys.json")).unwrap();
     assert!(crate::disk::audit(&new).unwrap().unexpected.is_empty());
     let log = new.join("logs/daemon.log");
     std::fs::create_dir_all(log.parent().unwrap()).unwrap();

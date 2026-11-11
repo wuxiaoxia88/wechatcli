@@ -4,13 +4,10 @@ use crate::config;
 use crate::scanner::{self, KeyEntry};
 use anyhow::{bail, Context, Result};
 use serde_json::json;
-use std::collections::BTreeMap;
 
 pub fn cmd_key_list(json: bool, show_secrets: bool) -> Result<()> {
     let cfg = config::load_config().context("请先 wx init")?;
-    let content = std::fs::read_to_string(&cfg.keys_file)
-        .with_context(|| format!("读取 {}", cfg.keys_file.display()))?;
-    let v: serde_json::Value = serde_json::from_str(&content)?;
+    let v = serde_json::to_value(wx_core::keystore::load_keys(&cfg.db_dir)?)?;
     let mut known = Vec::new();
     let mut rows = Vec::new();
     if let Some(obj) = v.as_object() {
@@ -30,7 +27,11 @@ pub fn cmd_key_list(json: bool, show_secrets: bool) -> Result<()> {
             if enc.is_empty() {
                 continue;
             }
-            let preview = format!("{}…", &enc[..enc.len().min(12)]);
+            let preview = if show_secrets {
+                enc.clone()
+            } else {
+                "[redacted]".into()
+            };
             known.push(KeyEntry {
                 db_name: k.replace('\\', "/"),
                 enc_key: enc.clone(),
@@ -92,7 +93,7 @@ pub fn cmd_key_list(json: bool, show_secrets: bool) -> Result<()> {
             }))?
         );
     } else {
-        println!("密钥文件: {}", cfg.keys_file.display());
+        println!("密钥存储: macOS Keychain");
         println!("数据目录: {}", cfg.db_dir.display());
         println!("共 {} 个密钥", rows.len());
         for r in &rows {
@@ -136,12 +137,6 @@ pub fn cmd_key_set(db_name: &str, enc_key: &str) -> Result<()> {
         bail!("enc_key 必须是 64 位 hex");
     }
     let cfg = config::load_config().context("请先 wx init")?;
-    let mut map: BTreeMap<String, serde_json::Value> = if cfg.keys_file.exists() {
-        let content = std::fs::read_to_string(&cfg.keys_file)?;
-        serde_json::from_str(&content).unwrap_or_default()
-    } else {
-        BTreeMap::new()
-    };
     let rel = db_name.replace('\\', "/");
     // validate if file exists
     let path = cfg
@@ -154,12 +149,12 @@ pub fn cmd_key_set(db_name: &str, enc_key: &str) -> Result<()> {
             }
         }
     }
-    map.insert(rel.clone(), json!({ "enc_key": key }));
-    if let Some(parent) = cfg.keys_file.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    crate::disk::atomic_write(&cfg.keys_file, serde_json::to_string_pretty(&map)?)?;
-    println!("已写入密钥: {} → {}", rel, cfg.keys_file.display());
+    wx_core::keystore::write_all(
+        &wx_core::keystore::Keychain,
+        &cfg.db_dir,
+        &std::collections::BTreeMap::from([(rel.clone(), key)]),
+    )?;
+    println!("已写入钥匙串: {}", rel);
     // try hot-reload（会 invalidate 解密缓存）
     match super::transport::send(crate::ipc::Request::ReloadConfig) {
         Ok(resp) if resp.ok => {

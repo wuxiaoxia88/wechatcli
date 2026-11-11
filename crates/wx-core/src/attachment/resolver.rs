@@ -235,7 +235,7 @@ pub fn attach_root_for(wxchat_base: &Path) -> PathBuf {
 /// 同步函数 — caller 在 `spawn_blocking` 里跑。
 pub fn resolve_blocking(
     id: &AttachmentId,
-    resource_db_path: &crate::daemon::cache::Database,
+    resource_db_path: &crate::cache::Database,
     attach_root: &Path,
 ) -> Result<ResolvedAttachment> {
     let lo32_type: i64 = match id.kind {

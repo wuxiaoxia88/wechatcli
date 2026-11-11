@@ -10,52 +10,14 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
     // 查找 config.json
     let config_path = find_or_create_config_path();
 
-    // 检查是否已初始化
-    if !force && config_path.exists() {
-        if let Ok(content) = std::fs::read_to_string(&config_path) {
-            if let Ok(cfg) = serde_json::from_str::<serde_json::Value>(&content) {
-                let db_dir = cfg.get("db_dir").and_then(|v| v.as_str()).unwrap_or("");
-                let keys_file = cfg
-                    .get("keys_file")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("all_keys.json");
-                let keys_path = resolve_keys_path(&config_path, keys_file);
-                if !db_dir.is_empty()
-                    && !db_dir.contains("your_wxid")
-                    && Path::new(db_dir).exists()
-                    && keys_path.exists()
-                {
-                    println!("已初始化，数据目录: {}", db_dir);
-                    println!("如需重新扫描密钥，使用 --force");
-                    // 仍检查磁盘上是否有未收录的分片
-                    if let Ok(existing) = load_existing_entries(&keys_path, Path::new(db_dir)) {
-                        let missing = scanner::missing_encrypted_dbs(Path::new(db_dir), &existing);
-                        if !missing.is_empty() {
-                            let critical: Vec<_> = missing
-                                .iter()
-                                .filter(|n| scanner::is_critical_missing_db(n))
-                                .collect();
-                            println!(
-                                "[wx] 警告：磁盘上仍有 {} 个加密 DB 没有密钥（关键 {} 个，例如 {}）。\n\
-                                 运行 {} 重新提取，并在等待期间打开对应聊天以触发冷分片解密。",
-                                missing.len(),
-                                critical.len(),
-                                critical
-                                    .first()
-                                    .copied()
-                                    .or(missing.first())
-                                    .map(|s| s.as_str())
-                                    .unwrap_or(""),
-                                config::RECOMMENDED_KEY_EXTRACT
-                            );
-                        }
-                    }
-                    return Ok(());
-                }
-            }
+    if !force && config_path.exists() && !wx_core::keystore::is_root() {
+        let cfg = config::load_config()?;
+        if cfg.db_dir.exists() && !wx_core::keystore::load_keys(&cfg.db_dir)?.is_empty() {
+            println!("已初始化，如需重新扫描密钥，使用 --force");
+            return Ok(());
         }
     }
-
+    let extracted_as_root = wx_core::keystore::is_root();
     // Step 1: 解析 db_dir —— 已有有效配置时优先沿用，避免多账号下 auto-detect 切错库。
     let db_dir = resolve_db_dir(&config_path)?;
     println!("数据目录: {}", db_dir.display());
@@ -64,8 +26,8 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
     let keys_file_path = config_path
         .parent()
         .unwrap_or(Path::new("."))
-        .join("all_keys.json");
-    let existing_entries = load_existing_entries(&keys_file_path, &db_dir).unwrap_or_default();
+        .join("pending_keys.json");
+    let existing_entries = load_existing_entries(&keys_file_path, &db_dir)?;
     if !existing_entries.is_empty() {
         println!(
             "已有 {} 个仍可解密的密钥，将与新扫描结果合并",
@@ -111,7 +73,7 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
             .with_context(|| format!("创建目录失败: {}", parent.display()))?;
     }
 
-    // Step 3: 保存 all_keys.json（合并后的完整集合）
+    // Step 3: sudo 暂存待迁移密钥；普通用户直接写入 Keychain
     let mut keys_json = serde_json::Map::new();
     for entry in &entries {
         keys_json.insert(
@@ -121,14 +83,19 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
             }),
         );
     }
-    crate::disk::atomic_write(&keys_file_path, serde_json::to_string_pretty(&keys_json)?)
-        .context("写入 all_keys.json 失败")?;
+    if extracted_as_root {
+        let keys = wx_core::keystore::parse_keys(&serde_json::Value::Object(keys_json))?;
+        wx_core::keystore::stage_pending(&db_dir, &keys_file_path, &keys)?;
+        println!("下一次普通运行会把密钥移入钥匙串");
+    } else {
+        let keys = wx_core::keystore::parse_keys(&serde_json::Value::Object(keys_json))?;
+        wx_core::keystore::write_all(&wx_core::keystore::Keychain, &db_dir, &keys)?;
+    }
     println!(
         "成功保存 {} 个数据库密钥（本次新匹配 {}）",
         entries.len(),
         scanned.len()
     );
-    println!("密钥已保存: {}", keys_file_path.display());
 
     let missing = scanner::list_missing_encrypted_dbs(&db_dir, &entries);
     let critical: Vec<_> = missing
@@ -196,17 +163,6 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
     Ok(())
 }
 
-fn resolve_keys_path(config_path: &Path, keys_file: &str) -> PathBuf {
-    if Path::new(keys_file).is_absolute() {
-        PathBuf::from(keys_file)
-    } else {
-        config_path
-            .parent()
-            .unwrap_or(Path::new("."))
-            .join(keys_file)
-    }
-}
-
 /// 优先使用 config 里已配置且仍存在的 `db_dir`；否则再 auto-detect。
 ///
 /// 多账号场景下，`auto_detect` 按 mtime 选最新目录可能切到闲置号，
@@ -249,13 +205,28 @@ fn resolve_db_dir(config_path: &Path) -> Result<PathBuf> {
     config::detect_db_dir_checked()
 }
 
-/// 加载已有 all_keys.json，并丢弃无法再解密对应 DB 的条目。
+/// 普通用户从 Keychain 加载；sudo 仅合并尚未迁移的文件。
 fn load_existing_entries(keys_path: &Path, db_dir: &Path) -> Result<Vec<KeyEntry>> {
-    if !keys_path.exists() {
-        return Ok(Vec::new());
-    }
-    let content = std::fs::read_to_string(keys_path)?;
-    let value: serde_json::Value = serde_json::from_str(&content)?;
+    let value = if wx_core::keystore::is_root() {
+        let legacy = keys_path.with_file_name("all_keys.json");
+        let mut merged = serde_json::Map::new();
+        for path in [legacy, keys_path.to_path_buf()] {
+            if path.exists() {
+                let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+                if let Some(hash) = v.get("_account").and_then(|v| v.as_str()) {
+                    if hash != wx_core::keystore::account_hash(db_dir) {
+                        bail!("待迁移密钥所属账号与配置不同；请先完成原账号迁移");
+                    }
+                }
+                for (k, v) in wx_core::keystore::parse_keys(&v)? {
+                    merged.insert(k, json!(v));
+                }
+            }
+        }
+        serde_json::Value::Object(merged)
+    } else {
+        serde_json::to_value(wx_core::keystore::load_keys(db_dir)?)?
+    };
     let mut out = Vec::new();
     let Some(obj) = value.as_object() else {
         return Ok(out);

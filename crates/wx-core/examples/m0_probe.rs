@@ -1,6 +1,4 @@
 //! Opt-in real-data structural probe. Never prints source paths, identifiers or content.
-#[path = "../src/crypto/sqlcipher.rs"]
-mod sqlcipher;
 use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -9,6 +7,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+use wx_core::crypto::sqlcipher;
 fn files(p: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     for e in fs::read_dir(p)? {
         let e = e?;
@@ -37,7 +36,8 @@ fn run() -> Result<()> {
     let home = dirs::home_dir().unwrap().join(".wechatcli");
     let cfg: Value = serde_json::from_str(&fs::read_to_string(home.join("config.json"))?)?;
     let root = PathBuf::from(cfg["db_dir"].as_str().unwrap());
-    let keys: Value = serde_json::from_str(&fs::read_to_string(home.join("all_keys.json"))?)?;
+    wx_core::keystore::startup()?;
+    let keys = serde_json::to_value(wx_core::keystore::load_keys(&root)?)?;
     let before = snapshot(&root)?;
     let redact = regex::Regex::new(r"(?i)[0-9a-f]{32}")?;
     let mut schemas = BTreeSet::new();
@@ -53,7 +53,7 @@ fn run() -> Result<()> {
     {
         let rel = p.strip_prefix(&root)?.to_string_lossy().replace('\\', "/");
         let name = p.file_name().unwrap().to_string_lossy();
-        let key = keys.get(&rel).and_then(|v| v["enc_key"].as_str());
+        let key = keys.get(&rel).and_then(|v| v.as_str());
         let Some(key) = key else {
             dbs.push(json!({"file":redact.replace_all(&name,"<hash>"),"status":"missing_key"}));
             continue;

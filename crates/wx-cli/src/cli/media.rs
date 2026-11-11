@@ -9,8 +9,26 @@ use crate::crypto::sqlcipher;
 /// 从 message/media_*.db 的 VoiceInfo 表按 svr_id 导出 voice_data。
 pub fn cmd_voice_export(svr_id: i64, chat: Option<String>, output: String) -> Result<()> {
     let cfg = config::load_config().context("请先 wx init")?;
-    let keys: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&cfg.keys_file).context("读取密钥失败")?)?;
+    let keys = serde_json::to_value(wx_core::keystore::load_keys(&cfg.db_dir)?)?;
+
+    let chat = if let Some(chat) = chat {
+        let rt = tokio::runtime::Runtime::new()?;
+        Some(rt.block_on(async {
+            let db = wx_core::cache::DbCache::new(
+                cfg.db_dir.clone(),
+                wx_core::keystore::load_keys(&cfg.db_dir)?
+                    .into_iter()
+                    .collect(),
+            )
+            .await?;
+            let names = wx_core::query::load_names(&db).await?;
+            wx_core::query::resolve_username(&db, &chat, &names)
+                .await?
+                .context("找不到联系人")
+        })?)
+    } else {
+        None
+    };
 
     // 候选 media 库
     let mut candidates: Vec<(PathBuf, String)> = Vec::new();

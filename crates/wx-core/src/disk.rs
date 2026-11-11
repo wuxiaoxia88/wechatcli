@@ -6,7 +6,7 @@ pub const LOG_LIMIT: u64 = 5 * 1024 * 1024;
 pub const DATA_LIMIT: u64 = 200 * 1024 * 1024;
 const ALLOWED: &[&str] = &[
     "config.json",
-    "all_keys.json",
+    "pending_keys.json",
     "state.db",
     "state.db-wal",
     "state.db-shm",
@@ -135,15 +135,20 @@ pub fn rotate(path: &Path, incoming: u64) -> Result<()> {
     }
     Ok(())
 }
-/// Logs contain event locations only; caller-supplied values never reach disk.
-pub fn redact(_message: &str) -> &'static str {
-    "[redacted]"
+/// Dynamic strings (including errors and source paths) are private by default.
+/// Numeric operational counters and timings retain their values.
+pub fn redact<T: std::fmt::Display + ?Sized>(value: &T) -> String {
+    match std::any::type_name::<T>() {
+        "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128"
+        | "isize" | "f32" | "f64" | "bool" => value.to_string(),
+        _ => "[redacted]".into(),
+    }
 }
 pub fn event(location: &str, message: std::fmt::Arguments<'_>) {
     use std::io::Write;
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = LOCK.lock().unwrap();
-    let line = format!("{location}: {}\n", redact(&message.to_string()));
+    let line = format!("{location}: {}\n", message);
     let path = crate::config::log_path();
     let _ = (|| -> Result<()> {
         std::fs::create_dir_all(path.parent().unwrap())?;
@@ -158,7 +163,12 @@ pub fn event(location: &str, message: std::fmt::Arguments<'_>) {
     })();
 }
 #[macro_export]
-macro_rules! event { ($($arg:tt)*) => { $crate::disk::event(concat!(file!(), ":", line!()), format_args!($($arg)*)) }; }
+macro_rules! event {
+    ($template:literal $(, $value:expr)* $(,)?) => {
+        $crate::disk::event(concat!(file!(), ":", line!()),
+            format_args!($template $(, $crate::disk::redact(&$value))*))
+    };
+}
 pub fn migrate(old: &Path, new: &Path) -> Result<()> {
     std::fs::create_dir_all(new)?;
     for name in ["all_keys.json", "config.json"] {
@@ -204,4 +214,31 @@ pub fn startup() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::redact;
+    #[test]
+    fn private_values_are_redacted_but_operational_values_survive() {
+        for value in [
+            "synthetic body",
+            "wxid_synthetic",
+            "/synthetic/account/db_storage",
+            &"ab".repeat(32),
+        ] {
+            assert_eq!(redact(value), "[redacted]");
+        }
+        let event = format!(
+            "daemon 预热完成，{} 个消息分片，耗时 {}ms；路径 {}",
+            redact(&3usize),
+            redact(&120u128),
+            redact("/synthetic/private")
+        );
+        assert_eq!(
+            event,
+            "daemon 预热完成，3 个消息分片，耗时 120ms；路径 [redacted]"
+        );
+        assert_eq!(redact(&anyhow::anyhow!("synthetic secret")), "[redacted]");
+    }
 }

@@ -394,7 +394,7 @@ enum KeyAction {
         #[arg(long)]
         hook_seconds: Option<u64>,
     },
-    /// 列出 all_keys.json 中的密钥
+    /// 列出 Keychain 中的密钥
     List {
         #[arg(long)]
         json: bool,

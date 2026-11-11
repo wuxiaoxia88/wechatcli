@@ -87,7 +87,7 @@ def main():
         time.sleep(.1)
     after_data = snapshot(data)
     after_source = snapshot(source)
-    allowed = {'config.json', 'all_keys.json', 'state.db', 'state.db-wal', 'state.db-shm',
+    allowed = {'config.json', 'pending_keys.json', 'state.db', 'state.db-wal', 'state.db-shm',
                'logs', 'models', 'daemon.pid', 'daemon.sock', 'last_check.json',
                'watch_state.json', 'shard-meta.json'}
     unexpected = [p for p in after_data if Path(p).parts[0] not in allowed]
