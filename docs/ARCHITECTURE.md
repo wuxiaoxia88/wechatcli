@@ -72,13 +72,19 @@ crates/
 
 上游用“每会话秒级时间戳 + 严格大于”，同秒截断和迟到消息会漏。改为：
 
-**消息稳定键** `msg_key = (account_id, shard, table, local_id)`，同时输出 `server_id`、`sort_seq`、`create_time`。（`local_id` 在单个分片的单张表内自增；跨分片会复用，所以必须带 shard。M0 要用真实库验证这一点。）
+**消息稳定键** `msg_key = (account_id, shard, table, local_id)`，同时输出 `server_id`、`sort_seq`、`create_time`。
+
+M0 真实库结论（`docs/research/m0-findings.md`）：
+
+- 全部 807 张 `Msg_*` 表为 `INTEGER PRIMARY KEY AUTOINCREMENT`，`sqlite_sequence` 与每表 `MAX(local_id)` 完全一致。→ 高水位扫描可行且廉价。
+- 同一会话的表会出现在多个分片（154 对），`local_id` 跨分片大量复用。→ 键必须含 shard；`history` 必须跨分片合并。
+- `server_id` 无 0/NULL、表内唯一；`create_time` 与 `sort_seq` 表内都有重复。→ 排序键为 `(create_time, sort_seq, shard, local_id)`。
 
 **Ingest（单写者，在 daemon 内）**
 
 1. 变化检测：轮询各 `message_N.db` 及其 `-wal` 的 mtime/size（默认 1.5s，空闲时只做 stat，不写盘）。同时重新枚举分片目录以发现新库。
-2. 对变化的分片，找出高水位推进的表（优先用 `sqlite_sequence` 一次查询拿到所有表的最大 `local_id`；M0 验证表是否 AUTOINCREMENT，否则退回用 session.db 缩小范围）。
-3. 对每张推进的表取 `local_id > high_water` 的行，把**键**（不存正文）按 `(create_time, sort_seq)` 排序后追加到 `journal`，分配全局单调 `seq`，在同一事务内推进 `high_water`。
+2. 对变化的分片执行一次 `SELECT name, seq FROM sqlite_sequence`，与 state.db 中保存的每表高水位比较，得到推进的表。
+3. 对每张推进的表取 `local_id > high_water` 的行，把**键**（不存正文）按排序键追加到 `journal`，分配全局单调 `seq`，在同一事务内推进 `high_water`。
 
 **消费**
 
@@ -94,7 +100,7 @@ crates/
 ## 6. 语音转写设计
 
 1. 消息查询输出 `voice: {server_id, duration_ms}`；按 `server_id` 在**动态枚举**的所有 `media_*.db` 的 `VoiceInfo` 中取 `voice_data`（上游硬编码了 media_0..3）。
-2. SILK v3 → 16kHz 单声道 PCM（内存）。
+2. SILK v3 → 16kHz 单声道 PCM（内存）。M0 实测全部 1131 条 `voice_data` 均以 `0x02` + `#!SILK_V3` 开头（腾讯变体，解码前需去掉首字节）；语音消息按 `server_id = svr_id` 的匹配率 99.8%，未匹配的必须在响应中标出，不得静默。
 3. ASR 后端 trait；默认实现为 sherpa-onnx + SenseVoice-small（int8）。模型用 `wx asr install` 一次性下载到 `~/.wechatcli/models/`，校验 SHA256。
 4. 结果写入 `state.db.transcripts`，键为 `(account_id, server_id, model_id)`，只存文本和元数据；重复请求直接命中。
 5. 入口：`wx voice transcribe <chat> <local_id|server_id>`、`history/sync pull --transcribe`（把语音消息正文替换为转写文本）、MCP `transcribe_voice`。转写任务走有界队列，可取消。
