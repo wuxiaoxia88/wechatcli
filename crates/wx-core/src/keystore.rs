@@ -249,9 +249,7 @@ pub fn load_keys(db_dir: &Path) -> Result<BTreeMap<String, String>> {
         bail!("请以普通用户运行以访问登录钥匙串")
     }
     let db_dir = db_dir.to_owned();
-    bounded(access_timeout(), move || {
-        read_all(&Keychain, &db_dir)
-    })
+    bounded(access_timeout(), move || read_all(&Keychain, &db_dir))
 }
 pub const AUTH_HINT: &str = "在终端运行 wx keychain authorize，并在弹框中选择“始终允许”";
 pub fn auth_required() -> crate::Error {

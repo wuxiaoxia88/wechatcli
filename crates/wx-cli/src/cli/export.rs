@@ -33,12 +33,15 @@ pub fn cmd_export(
 
     let resp = transport::send(req)?;
     emit_warnings(&resp.data);
-    let messages = resp.data["data"].as_array().cloned().unwrap_or_default();
-    let chat_name = messages
-        .first()
-        .and_then(|m| m["chat"]["display_name"].as_str())
-        .unwrap_or(&chat)
-        .to_owned();
+    let messages = super::output::response_rows(&resp.data)?.clone();
+    if format == "json" && output.is_none() {
+        return super::output::print_response(&resp.data, &OutputOpts { json: true, ..opts });
+    }
+    let chat_name = match messages.first() {
+        Some(message) => super::output::required_string(message, "/chat/display_name")?,
+        None => &chat,
+    }
+    .to_owned();
     let is_group = messages
         .first()
         .is_some_and(|m| m["chat"]["kind"] == "group");
@@ -58,8 +61,8 @@ pub fn cmd_export(
                 lines.push(String::new());
             }
             for m in &messages {
-                let time = m["time"].as_str().unwrap_or("");
-                let sender = m["sender"]["display_name"].as_str().unwrap_or("");
+                let time = super::output::required_string(m, "/time")?;
+                let sender = super::output::required_string(m, "/sender/display_name")?;
                 let content = m["text"].as_str().unwrap_or("");
                 let sender_str = if !sender.is_empty() {
                     format!("{}: ", sender)
@@ -81,8 +84,8 @@ pub fn cmd_export(
                 lines.push(warn);
             }
             for m in &messages {
-                let time = m["time"].as_str().unwrap_or("");
-                let sender = m["sender"]["display_name"].as_str().unwrap_or("");
+                let time = super::output::required_string(m, "/time")?;
+                let sender = super::output::required_string(m, "/sender/display_name")?;
                 let content = m["text"].as_str().unwrap_or("").replace('\n', "\n> ");
                 let sender_md = if !sender.is_empty() {
                     format!("**{}**: ", sender)

@@ -55,14 +55,14 @@ def main():
                 value = None
         except subprocess.TimeoutExpired:
             code, value = 124, None
-        if '--json' in args and code == 0:
+        if '--json' in args:
             valid = isinstance(value, dict) and isinstance(value.get('data'), list) and isinstance(value.get('meta'), dict)
             valid = valid and isinstance(value['meta'].get('complete'), bool) and isinstance(value['meta'].get('warnings'), list) and isinstance(value['meta'].get('sources'), dict) and 'next_cursor' in value
             if valid:
                 for item in value['data']:
-                    message = item.get('message', item)
+                    message = item.get('message', item) if isinstance(item, dict) else None
                     if args[0] in ('history', 'search', 'timeline', 'new-messages'):
-                        valid = valid and isinstance(message.get('key'), str) and isinstance(message.get('server_id'), int) and isinstance(message.get('create_time'), int)
+                        valid = valid and isinstance(message, dict) and isinstance(message.get('key'), str) and isinstance(message.get('server_id'), int) and isinstance(message.get('create_time'), int)
             contract_failures += int(not valid)
         rows.append({'command': label, 'exit_code': code, 'count': count(value, field),
                      'seconds': round(time.monotonic() - start, 3)})
@@ -72,6 +72,17 @@ def main():
     run('doctor --disk --json', ['doctor', '--disk', '--json'])
     sessions = run('sessions --json -n 5', ['sessions', '--json', '-n', '5'])
     run('contacts --json -n 5', ['contacts', '--json', '-n', '5'])
+    run('favorites --json -n 5', ['favorites', '--json', '-n', '5'])
+    run('sns-feed --json -n 5', ['sns-feed', '--json', '-n', '5'])
+    group_sessions = run('sessions <group-scan> --json', ['sessions', '--json', '-n', '10000'])
+    groups = (group_sessions or {}).get('data', []) if isinstance(group_sessions, dict) else []
+    group = next((s.get('chat', {}).get('username') for s in groups
+                  if s.get('chat', {}).get('kind') == 'group'), None)
+    if group:
+        run('members <recent-group> --json', ['members', group, '--json'])
+    else:
+        rows.append({'command': 'members <recent-group> --json', 'exit_code': 125,
+                     'count': 0, 'seconds': 0})
     session_list = sessions if isinstance(sessions, list) else (sessions or {}).get('data', [])
     chat = session_list[0].get('chat', {}).get('username') if session_list else None
     if chat:
@@ -104,8 +115,9 @@ def main():
         time.sleep(.1)
     after_data = snapshot(data)
     after_source = snapshot(source)
+    # Synchronization point: crates/wx-core/src/disk.rs::ALLOWED.
     allowed = {'config.json', 'pending_keys.json', 'state.db', 'state.db-wal', 'state.db-shm',
-               'logs', 'models', 'daemon.pid', 'daemon.sock', 'last_check.json',
+               'logs', 'models', 'daemon.pid', 'daemon.lock', 'daemon.status', 'daemon.sock', 'last_check.json',
                'watch_state.json', 'shard-meta.json'}
     unexpected = [p for p in after_data if Path(p).parts[0] not in allowed]
     # Only counts for source-directory changes; never expose account paths or identifiers.

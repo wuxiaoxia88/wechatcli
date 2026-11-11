@@ -1,6 +1,6 @@
 use anyhow::Result;
 
-use super::output::{print_value, resolve};
+use super::output::{emit_warnings, print_response, OutputOpts};
 use super::transport;
 use crate::ipc::Request;
 
@@ -21,5 +21,13 @@ pub fn cmd_extract(
         overwrite,
     };
     let resp = transport::send(req)?;
-    print_value(&resp.data, &resolve(json))
+    emit_warnings(&resp.data);
+    print_response(
+        &resp.data,
+        &OutputOpts {
+            json,
+            with_meta: false,
+            debug_source: false,
+        },
+    )
 }

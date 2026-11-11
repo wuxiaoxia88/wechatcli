@@ -782,3 +782,6 @@ mod clap_msg_type_wiring_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod contract_tests;

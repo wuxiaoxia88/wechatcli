@@ -1,6 +1,6 @@
 //! `wx watch` — 轮询 session 变更并打印新消息事件
 
-use super::output::{print_value, OutputOpts};
+use super::output::{emit_warnings, print_response, required_field, response_rows, OutputOpts};
 use super::transport;
 use crate::ipc::Request;
 use anyhow::Result;
@@ -83,18 +83,11 @@ pub fn cmd_watch(interval_ms: u64, limit: usize, opts: OutputOpts) -> Result<()>
             with_meta: false,
             debug_source: false,
         })?;
-        if let Some(obj) = resp
-            .data
-            .pointer("/meta/context/new_state")
-            .and_then(|v| v.as_object())
-        {
-            state = obj
-                .iter()
-                .filter_map(|(k, v)| v.as_i64().map(|t| (k.clone(), t)))
-                .collect();
-            save_state(&state);
-            eprintln!("已建立 baseline（{} 会话），等待新消息…", state.len());
-        }
+        emit_warnings(&resp.data);
+        response_rows(&resp.data)?;
+        state = response_state(&resp.data)?;
+        save_state(&state);
+        eprintln!("已建立 baseline（{} 会话），等待新消息…", state.len());
     }
 
     loop {
@@ -111,60 +104,57 @@ pub fn cmd_watch(interval_ms: u64, limit: usize, opts: OutputOpts) -> Result<()>
             with_meta: false,
             debug_source: false,
         })?;
-        if !resp.ok {
-            eprintln!(
-                "watch error: {}",
-                resp.error.map(|e| e.to_string()).unwrap_or_default()
-            );
+        emit_warnings(&resp.data);
+        let messages = response_rows(&resp.data)?;
+        state = response_state(&resp.data)?;
+        save_state(&state);
+        if messages.is_empty() {
             continue;
         }
+        print_event(&resp.data, &opts)?;
+    }
+}
 
-        if let Some(obj) = resp
-            .data
-            .pointer("/meta/context/new_state")
-            .and_then(|v| v.as_object())
-        {
-            state = obj
-                .iter()
-                .filter_map(|(k, v)| v.as_i64().map(|t| (k.clone(), t)))
-                .collect();
-            save_state(&state);
-        }
+pub(super) fn response_state(value: &serde_json::Value) -> Result<HashMap<String, i64>> {
+    let obj = required_field(value, "/meta/context/new_state")?
+        .as_object()
+        .ok_or_else(|| {
+            wx_core::Error::new(
+                "internal",
+                "后台响应字段 /meta/context/new_state 必须是对象",
+            )
+        })?;
+    obj.iter()
+        .map(|(key, value)| {
+            let timestamp = value.as_i64().ok_or_else(|| {
+                wx_core::Error::new("internal", "后台响应 new_state 时间戳必须是整数")
+            })?;
+            Ok((key.clone(), timestamp))
+        })
+        .collect()
+}
 
-        let messages = resp
-            .data
-            .get("data")
-            .cloned()
-            .unwrap_or(serde_json::Value::Array(vec![]));
-        let n = messages.as_array().map(|a| a.len()).unwrap_or(0);
-        if n == 0 {
-            continue;
-        }
+pub(super) fn print_event(value: &serde_json::Value, opts: &OutputOpts) -> Result<()> {
+    print_response(value, opts)
+}
 
-        if opts.json {
-            print_value(&resp.data, &super::output::resolve(true))?;
-        } else {
-            // 逐条打印一行摘要
-            if let Some(arr) = messages.as_array() {
-                for m in arr {
-                    let time = m.get("time").and_then(|v| v.as_str()).unwrap_or("");
-                    let chat = m
-                        .pointer("/chat/display_name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let sender = m
-                        .pointer("/sender/display_name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let content = m.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                    let one_line: String = content.chars().take(80).collect();
-                    if sender.is_empty() {
-                        println!("{time} [{chat}] {one_line}");
-                    } else {
-                        println!("{time} [{chat}] {sender}: {one_line}");
-                    }
-                }
-            }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn missing_or_invalid_watch_state_is_internal() {
+        for value in [
+            serde_json::json!({}),
+            serde_json::json!({"meta":{"context":{"new_state":[]}}}),
+            serde_json::json!({"meta":{"context":{"new_state":{"synthetic":null}}}}),
+        ] {
+            let err = response_state(&value).unwrap_err();
+            assert_eq!(wx_core::Error::from_anyhow(&err).code, "internal");
         }
+        assert!(
+            response_state(&serde_json::json!({"meta":{"context":{"new_state":{}}}}))
+                .unwrap()
+                .is_empty()
+        );
     }
 }

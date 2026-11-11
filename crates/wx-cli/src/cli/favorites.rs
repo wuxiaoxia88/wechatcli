@@ -1,4 +1,4 @@
-use super::output::{print_value, resolve};
+use super::output::{emit_warnings, print_response, OutputOpts};
 use super::transport;
 use crate::ipc::Request;
 use anyhow::Result;
@@ -26,10 +26,13 @@ pub fn cmd_favorites(
         fav_type: type_val,
         query,
     })?;
-    let items = resp
-        .data
-        .get("items")
-        .cloned()
-        .unwrap_or(serde_json::Value::Array(vec![]));
-    print_value(&items, &resolve(json))
+    emit_warnings(&resp.data);
+    print_response(
+        &resp.data,
+        &OutputOpts {
+            json,
+            with_meta: false,
+            debug_source: false,
+        },
+    )
 }

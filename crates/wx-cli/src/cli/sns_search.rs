@@ -1,5 +1,5 @@
 use super::history::{parse_time, parse_time_end};
-use super::output::{print_value, resolve};
+use super::output::{emit_warnings, print_response, OutputOpts};
 use super::transport;
 use crate::ipc::Request;
 use anyhow::Result;
@@ -23,10 +23,13 @@ pub fn cmd_sns_search(
         user,
     };
     let resp = transport::send(req)?;
-    let data = resp
-        .data
-        .get("posts")
-        .cloned()
-        .unwrap_or(serde_json::Value::Array(vec![]));
-    print_value(&data, &resolve(json))
+    emit_warnings(&resp.data);
+    print_response(
+        &resp.data,
+        &OutputOpts {
+            json,
+            with_meta: false,
+            debug_source: false,
+        },
+    )
 }

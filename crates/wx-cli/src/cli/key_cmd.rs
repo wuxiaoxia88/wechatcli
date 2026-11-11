@@ -162,7 +162,12 @@ pub fn cmd_key_set(db_name: &str, enc_key: &str) -> Result<()> {
         Ok(resp) if resp.ok => {
             println!(
                 "已热重载 daemon 配置（keys={}）",
-                resp.data.get("keys").and_then(|v| v.as_u64()).unwrap_or(0)
+                super::output::required_field(&resp.data, "/keys")?
+                    .as_u64()
+                    .ok_or_else(|| wx_core::Error::new(
+                        "internal",
+                        "后台响应字段 /keys 必须是无符号整数"
+                    ))?
             );
         }
         Ok(resp) => {

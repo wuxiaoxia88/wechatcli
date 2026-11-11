@@ -409,6 +409,10 @@ fn terminate_pid_windows(pid: u32) -> Result<()> {
 
 /// 向 daemon 发送请求并返回响应
 pub fn send(req: Request) -> Result<Response> {
+    #[cfg(test)]
+    if let Some(value) = TEST_RESPONSE.with(|v| v.borrow().clone()) {
+        return Ok(Response::ok(value));
+    }
     ensure_daemon().map_err(transport_error)?;
 
     #[cfg(unix)]
@@ -530,4 +534,9 @@ mod startup_tests {
         .unwrap();
         assert_eq!(probes, 2);
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_RESPONSE: std::cell::RefCell<Option<serde_json::Value>> = const { std::cell::RefCell::new(None) };
 }

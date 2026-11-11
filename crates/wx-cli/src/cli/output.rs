@@ -29,14 +29,27 @@ pub fn resolve(json: bool) -> Fmt {
 }
 
 pub fn print_value(value: &serde_json::Value, fmt: &Fmt) -> anyhow::Result<()> {
+    #[cfg(test)]
+    if TEST_OUTPUT.with(|v| {
+        let mut slot = v.borrow_mut();
+        if let Some(rows) = slot.as_mut() {
+            assert!(matches!(fmt, Fmt::Json));
+            rows.push(serde_json::from_str(&serde_json::to_string_pretty(value).unwrap()).unwrap());
+            true
+        } else {
+            false
+        }
+    }) {
+        return Ok(());
+    }
     match fmt {
         Fmt::Json => println!("{}", serde_json::to_string_pretty(value)?),
-        Fmt::Text => print_text(value),
+        Fmt::Text => print_text(value)?,
     }
     Ok(())
 }
 
-fn print_text(value: &serde_json::Value) {
+fn print_text(value: &serde_json::Value) -> anyhow::Result<()> {
     if let Some(rows) = value
         .get("data")
         .and_then(|v| v.as_array())
@@ -47,8 +60,8 @@ fn print_text(value: &serde_json::Value) {
                 let m = row.get("message").unwrap_or(row);
                 println!(
                     "{}  {}  {}",
-                    m["time"].as_str().unwrap_or(""),
-                    m["sender"]["display_name"].as_str().unwrap_or(""),
+                    required_string(m, "/time")?,
+                    required_string(m, "/sender/display_name")?,
                     m["text"].as_str().unwrap_or("")
                 );
             } else {
@@ -75,9 +88,11 @@ fn print_text(value: &serde_json::Value) {
     } else {
         println!("{value}");
     }
+    Ok(())
 }
 
 pub fn print_response(data: &serde_json::Value, opts: &OutputOpts) -> anyhow::Result<()> {
+    response_rows(data)?;
     print_value(data, &resolve(opts.json))
 }
 
@@ -175,4 +190,35 @@ fn fmt_meta_ts(ts: i64) -> String {
         .single()
         .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
         .unwrap_or_else(|| ts.to_string())
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_OUTPUT: std::cell::RefCell<Option<Vec<serde_json::Value>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Fail closed on protocol drift instead of manufacturing empty results.
+pub fn required_field<'a>(
+    value: &'a serde_json::Value,
+    pointer: &str,
+) -> anyhow::Result<&'a serde_json::Value> {
+    value.pointer(pointer).ok_or_else(|| {
+        wx_core::Error::new("internal", &format!("后台响应缺少字段 {pointer}")).into()
+    })
+}
+
+pub fn response_rows(value: &serde_json::Value) -> anyhow::Result<&Vec<serde_json::Value>> {
+    let rows = required_field(value, "/data")?
+        .as_array()
+        .ok_or_else(|| wx_core::Error::new("internal", "后台响应字段 /data 必须是数组"))?;
+    if !required_field(value, "/meta")?.is_object() {
+        return Err(wx_core::Error::new("internal", "后台响应字段 /meta 必须是对象").into());
+    }
+    Ok(rows)
+}
+
+pub fn required_string<'a>(value: &'a serde_json::Value, pointer: &str) -> anyhow::Result<&'a str> {
+    required_field(value, pointer)?.as_str().ok_or_else(|| {
+        wx_core::Error::new("internal", &format!("后台响应字段 {pointer} 必须是字符串")).into()
+    })
 }

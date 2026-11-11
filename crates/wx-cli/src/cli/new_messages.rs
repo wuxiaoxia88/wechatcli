@@ -48,19 +48,11 @@ pub fn cmd_new_messages(limit: usize, opts: OutputOpts) -> Result<()> {
         debug_source,
     })?;
 
-    // 保存 daemon 返回的 new_state
-    if let Some(obj) = resp
-        .data
-        .pointer("/meta/context/new_state")
-        .and_then(|v| v.as_object())
-    {
-        let map: HashMap<String, i64> = obj
-            .iter()
-            .filter_map(|(k, v)| v.as_i64().map(|ts| (k.clone(), ts)))
-            .collect();
-        if !map.is_empty() {
-            let _ = save_state(&map);
-        }
+    // Validate the complete response before persisting a consumer snapshot.
+    super::output::response_rows(&resp.data)?;
+    let map = super::watch::response_state(&resp.data)?;
+    if !map.is_empty() {
+        save_state(&map)?;
     }
 
     emit_warnings(&resp.data);
