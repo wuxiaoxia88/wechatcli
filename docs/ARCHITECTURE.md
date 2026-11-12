@@ -1,6 +1,6 @@
 # wechatcli 架构与里程碑
 
-状态：方案稿（2026-11-11）。依据见 `docs/research/wx-cli-again.md`、`docs/research/chatme.md`。
+状态：M0–M5b 已完成；M6 实现完成，本机安装与端到端验收待 Claude 执行（2026-11-12）。依据见 `docs/research/wx-cli-again.md`、`docs/research/chatme.md`。
 
 ## 1. 目标
 
@@ -144,15 +144,15 @@ wx daemon {status,stop,logs}
 
 每个里程碑一份 codex 任务书（`docs/tasks/Mx.md`），完成后由 Claude 验收，通过才进入下一个。
 
-| 里程碑 | 内容 | 验收要点 |
+| 里程碑 | 内容 | 验收要点 / 状态 |
 |---|---|---|
-| **M0 可行性** | 装 Rust；导入上游源码并构建；在本机微信 4.2.0 上跑通 `init`（需用户执行 sudo 一步）；用真实库核实：表是否 AUTOINCREMENT、`local_id`/`server_id`/`sort_seq` 语义、只读连接读 WAL 的行为与 `-shm` 落盘、VoiceInfo 结构。产出 `docs/research/m0-findings.md`（只写结构和统计，不含聊天内容）。 | 上游测试通过；能读到最新消息；findings 回答全部问题 |
-| **M1 重构 + 磁盘治理** | 拆 workspace；删除明文缓存链路（D1）；数据目录白名单与配额（D2/D3）；日志轮转；密钥迁 Keychain（S1）；`wx doctor --disk`；合成 SQLCipher 测试库夹具（含 WAL + 活跃写者）。 | 约束 D1–D5、S1 的测试全绿；真实库查询结果与 M0 基线一致 |
-| **M2 类型化查询** | DTO 化输出，稳定 JSON schema；`msg_key`/`server_id` 全量输出；消除吞错（S2）；游标分页。 | schema 快照测试；错误注入测试 |
-| **M3 增量同步** | state.db、ingest、journal、consumer、`wx sync *`、撤回处理、新分片发现、游标失效。 | 合成库上：同秒批量、迟到消息、WAL-only、新分片、崩溃重启、未 ack 重拉，均不丢不重；空闲零写入（D4） |
-| **M4 语音转写** | 选型调研 → SILK 解码 → SenseVoice → 缓存 → CLI。 | 真实语音转写可读；无中间文件（D6）；重复请求命中缓存 |
-| **M5 MCP** | `wx mcp` stdio server、全部 tools、SKILL.md 与各 Agent 接入示例。 | MCP 协议一致性测试；用 Claude Code 实际接入跑通 |
-| **M6 打包** | release 构建、安装脚本、README、端到端验收脚本（含 24h 磁盘占用观测）。 | 全新环境按 README 可装可用 |
+| **M0 可行性** | 装 Rust；导入上游源码并构建；在本机微信 4.2.0 上跑通 `init`（需用户执行 sudo 一步）；用真实库核实：表是否 AUTOINCREMENT、`local_id`/`server_id`/`sort_seq` 语义、只读连接读 WAL 的行为与 `-shm` 落盘、VoiceInfo 结构。产出 `docs/research/m0-findings.md`（只写结构和统计，不含聊天内容）。 | 上游测试通过；能读到最新消息；findings 回答全部问题  已完成。 |
+| **M1 重构 + 磁盘治理** | 拆 workspace；删除明文缓存链路（D1）；数据目录白名单与配额（D2/D3）；日志轮转；密钥迁 Keychain（S1）；`wx doctor --disk`；合成 SQLCipher 测试库夹具（含 WAL + 活跃写者）。 | 约束 D1–D5、S1 的测试全绿；真实库查询结果与 M0 基线一致  已完成。 |
+| **M2 类型化查询** | DTO 化输出，稳定 JSON schema；`msg_key`/`server_id` 全量输出；消除吞错（S2）；游标分页。 | schema 快照测试；错误注入测试  已完成。 |
+| **M3 增量同步** | state.db、ingest、journal、consumer、`wx sync *`、撤回处理、新分片发现、游标失效。 | 合成库上：同秒批量、迟到消息、WAL-only、新分片、崩溃重启、未 ack 重拉，均不丢不重；空闲零写入（D4）  已完成。 |
+| **M4 语音转写** | 选型调研 → SILK 解码 → SenseVoice → 缓存 → CLI。 | 真实语音转写可读；无中间文件（D6）；重复请求命中缓存  已完成。 |
+| **M5 MCP** | `wx mcp` stdio server、全部 tools、SKILL.md 与各 Agent 接入示例。 | MCP 协议一致性测试；用 Claude Code 实际接入跑通  已完成。 |
+| **M6 打包** | release 构建、安装脚本、README、端到端验收脚本（含 24h 磁盘占用观测）。 | 全新环境按 README 可装可用  实现完成；本机验收未验证。 |
 
 ## 9. 主要风险
 
@@ -160,3 +160,23 @@ wx daemon {status,stop,logs}
 2. **只读连接读活跃 WAL 的一致性**：依赖 SQLCipher 原生 WAL 支持；微信未运行、`-shm` 缺失时的行为待 M0 实测。
 3. **sherpa-onnx 静态链接体积与构建复杂度**：M4 前置调研决定是静态链接还是随包附带 dylib。
 4. **上游许可链**：仓库声明 Apache-2.0，但其前身曾被 DMCA；公开分发前需另行确认，自用不受影响。
+
+## 10. 实现确认与最终交付状态
+
+- M1a/b、M2b/c/d、M3b/c、M5b 均已完成；具体本机验收见对应 docs/reports。
+  M6 打包、脚本和文档完成；真实安装/卸载与 24h 观测未验证，由 Claude 本机执行。
+- journal schema v2 使用账号/来源字典与整数键；10000 条合成消息增量
+  176128 B，即 17.6128 B/行，50 万行线性估计约 8.40 MiB。
+  不代表完整 state.db 大小；撤回索引、tail、WAL、碎片与多账号另占空间。
+- 实现白名单除 D2 所列，还需 daemon.lock、daemon.status 和临时 pending_keys.json。
+  后者为既有 sudo 提取交接文件，普通用户成功迁移 Keychain 后删除，不作长期密钥存储。
+  这是当前实现与 S1 字面“无明文文件”的已知差异，本次未扩展交接机制。
+- 公众号 biz_message 分片对公众号和全局查询保留缺钥诊断；
+  私聊/群聊定向查询忽略无关公众号分片；sync pull 无公众号事件时给出非阻断
+  official_accounts_not_synced，sync status 保留所有 ingest 错误。
+- Keychain -25300 视为未找到；-25308 与 -25293 映射 keychain_auth_required；
+  其他状态返回 keychain_unavailable 并带 OSStatus；读取超时返回 keychain_timeout。
+  后台禁止交互，普通终端 wx keychain authorize 可授权。
+- sherpa-onnx 2.0.1 默认静态链接，SILK、PCM、ASR 全程内存。
+  模型独立安装，FunASR 模型许可；Intel macOS 仍需独立本机验证。
+- 无远程 release/npm 发布；仅本地源码安装。版本统一 0.7.0。

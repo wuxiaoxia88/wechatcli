@@ -34,7 +34,7 @@
 ## 验收
 
 - fmt / clippy / test 全绿。
-- 真实钥匙串与真实库验收由 Claude 在本机执行：迁移到单条目、`keychain authorize` 一次授权、`scripts/m1a_acceptance.py` 全部通过、重编译后 daemon 立即返回 `keychain_auth_required` 而非挂起、无残留 daemon。
+- 真实钥匙串与真实库验收由 Claude 在本机执行：迁移到单条目、`keychain authorize` 一次授权、`scripts/acceptance.py` 全部通过、重编译后 daemon 立即返回 `keychain_auth_required` 而非挂起、无残留 daemon。
 
 ## 交付
 

@@ -22,3 +22,13 @@
 - `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test` 全部通过，并在报告中贴出命令和结果摘要。
 - 在 `docs/reports/Mx.md` 写报告：做了什么、如何验证、未完成项、遗留问题、需要用户操作的步骤。未验证的内容明确写“未验证”。
 - 不要 push。
+
+## M6 起的协作约定
+
+仅支持 macOS（Apple Silicon；Intel 构建与语音原生库兼容性需本机验证）。
+所有 crate 统一版本 0.7.0；改版本运行 cargo update --workspace。
+无远程发布流程，不提交、不 push。refs/ 只读且不进入产物。
+Codex 分步实现，每步 cargo test，最终 fmt/clippy/test/release 并写报告；
+Claude 在本机执行安装、真实 Keychain/微信查询、MCP 与卸载验收。
+替换任何 wx 产物前先 rm -f，再复制。禁止 sudo、系统设置修改或微信重签名；
+必要命令仅写在报告中，由用户本机执行。

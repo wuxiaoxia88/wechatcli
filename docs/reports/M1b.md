@@ -34,7 +34,7 @@
 - 会话解析先精确匹配 username，再匹配备注或昵称；同时保留昵称与备注供匹配。精确名称或后续模糊匹配出现多个候选时返回 ambiguous_chat，不再排序取第一个。
 - 歧义错误列出 display_name、type、last_message_time、username 并要求使用 username 重试；最后消息时间从只读 session 库读取，无法取得时为 null。
 - 所有已有解析调用点传播歧义错误，search 在 FTS 前先检查聊天条件，避免错误上下文遮住 ambiguous_chat；voice-export 的聊天条件也使用同一解析器。
-- scripts/m1a_acceptance.py 保留原有查询数量、退出码、源目录与缓存断言，仅将密钥文件白名单替换为 pending_keys.json。
+- scripts/acceptance.py 保留原有查询数量、退出码、源目录与缓存断言，仅将密钥文件白名单替换为 pending_keys.json。
 
 ## 分步验证
 
@@ -104,7 +104,7 @@ cp /tmp/wechatcli-target/release/wx target/release/wx
 ```sh
 target/release/wx key list --json
 target/release/wx doctor --disk --json
-python3 -I scripts/m1a_acceptance.py
+python3 -I scripts/acceptance.py
 ```
 
 若要验证新的 sudo 交接流程，需要用户自行执行以下命令；随后立即以普通用户运行 key list 触发迁移。等待期间按提示打开相关聊天。本轮未执行这些命令。
@@ -124,7 +124,7 @@ refactor: split workspace, migrate keys to Keychain and reject ambiguous chats
 
 ## Claude 验收（2026-11-11）
 
-本机联网复跑：`cargo fetch` 新增 core-foundation / security-framework(-sys)；fmt、clippy 通过；`cargo test` 154 passed + 1 ignored；`real_keychain`（合成条目，测试后删除）通过。release 构建后普通用户运行 `wx key list` 完成迁移：14 个密钥进入钥匙串，`all_keys.json` 已删除。`scripts/m1a_acceptance.py` 8 条命令全部退出 0，白名单外文件 0、cache 0、源目录变化 0。同名联系人返回 `ambiguous_chat` 与 2 个候选。日志可读且不含 wxid、密钥。结论：**M1b 通过**。
+本机联网复跑：`cargo fetch` 新增 core-foundation / security-framework(-sys)；fmt、clippy 通过；`cargo test` 154 passed + 1 ignored；`real_keychain`（合成条目，测试后删除）通过。release 构建后普通用户运行 `wx key list` 完成迁移：14 个密钥进入钥匙串，`all_keys.json` 已删除。`scripts/acceptance.py` 8 条命令全部退出 0，白名单外文件 0、cache 0、源目录变化 0。同名联系人返回 `ambiguous_chat` 与 2 个候选。日志可读且不含 wxid、密钥。结论：**M1b 通过**。
 
 发现并转入后续：
 - 用 `cp` 覆盖已运行过的二进制会导致 macOS 以 SIGKILL（退出码 137）终止进程，须先 `rm` 再 `cp`。已写入 AGENTS.md。

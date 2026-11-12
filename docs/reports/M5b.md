@@ -60,4 +60,4 @@ cargo test
 
 - fmt / clippy / test 复跑全绿（218 通过，3 ignored）。用户授权一次。
 - 原复现命令（initialize + initialized + 3 个 tools/call 一次写入）：保持 stdin 打开 8 秒与立即 EOF 两种方式，id 1–4 全部收到响应（错误路径 `chat_not_found` / `invalid_argument`，成功路径返回 3 条）。
-- `scripts/m5_acceptance.py` 真实库 11 个工具全部成功。
+- `scripts/acceptance.py` 真实库 11 个工具全部成功。

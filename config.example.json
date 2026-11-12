@@ -1,6 +1,13 @@
 {
-    "db_dir": "D:\\xwechat_files\\your_wxid\\db_storage",
-    "keys_file": "all_keys.json",
-    "decrypted_dir": "decrypted",
-    "wechat_process": "Weixin.exe"
+  "db_dir": "/absolute/path/to/synthetic-account/db_storage",
+  "sync": {
+    "journal_limit": 500000,
+    "tail_rows": 50,
+    "poll_ms": 1500
+  },
+  "mcp": {
+    "allow_chats": [],
+    "deny_chats": [],
+    "max_limit": 200
+  }
 }

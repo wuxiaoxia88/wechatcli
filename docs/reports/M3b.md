@@ -85,4 +85,4 @@ cargo test journal_storage_budget -- --nocapture # 通过，输出上表测量�
 - v1 → v2 migration on the real database: the existing consumer `m3-acceptance` keeps pulling normally (receives new events); `sync status` is correct.
 - After `sync baseline`, `state.db-wal` = 0 bytes; state.db went from 5.0MB (M3) to 380KB.
 - Idle for 120 seconds: 0 changed files in the data directory.
-- `scripts/m1a_acceptance.py`: 0 contract failures, 0 files outside the whitelist, source directory unchanged, no leftover daemon.
+- `scripts/acceptance.py`: 0 contract failures, 0 files outside the whitelist, source directory unchanged, no leftover daemon.

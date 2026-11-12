@@ -70,4 +70,4 @@ cargo test
 - fmt / clippy / test rerun, all green.
 - Real database: `history` on private and group chats is `complete=true` with no warnings; official-account `history` is `complete=false` + `missing_key`; `search --in <private chat>` is `complete=true`; global `search` and `sync status` keep `missing_key`.
 - `config.json` `key_paths` has 14 entries, relative paths only, no key values.
-- `scripts/m1a_acceptance.py`: 0 contract failures, 0 files outside the whitelist, source directory unchanged, no leftover daemon.
+- `scripts/acceptance.py`: 0 contract failures, 0 files outside the whitelist, source directory unchanged, no leftover daemon.

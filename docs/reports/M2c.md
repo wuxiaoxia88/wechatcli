@@ -47,7 +47,7 @@
 
 ## 验收脚本
 
-`scripts/m1a_acceptance.py`：
+`scripts/acceptance.py`：
 
 - 白名单补 daemon.lock、daemon.status，注释明确与 `crates/wx-core/src/disk.rs::ALLOWED` 同步。
 - 新增 favorites、sns-feed，以及从 session 列表按最近顺序找到群后执行 members；只输出命令标签、计数、退出码和耗时，不输出标识或正文。未找到群明确以 125 标记未验收，不能默认为通过。
@@ -87,7 +87,7 @@ rm -f target/release/wx
 cp "$CARGO_TARGET_DIR/release/wx" target/release/wx
 # 先停旧 daemon，保证验收运行本次二进制的后台服务。
 target/release/wx daemon stop
-python3 scripts/m1a_acceptance.py
+python3 scripts/acceptance.py
 ```
 
 期望脚本退出 0、contract_failure_count=0、unexpected_file_count=0。若没有近期群，members 项会明确失败，需要在本机选择可验收的群；不要把群标识写入报告。

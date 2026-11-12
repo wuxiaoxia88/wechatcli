@@ -32,7 +32,7 @@
 
 ## 4. 验收脚本
 
-- `scripts/m1a_acceptance.py`：history 选取第一个 `kind ∈ {private, group}` 且非占位的会话；另对一个 `official` 会话跑 history，断言要么有数据，要么 `meta.complete=false` 且 warnings 非空。
+- `scripts/acceptance.py`：history 选取第一个 `kind ∈ {private, group}` 且非占位的会话；另对一个 `official` 会话跑 history，断言要么有数据，要么 `meta.complete=false` 且 warnings 非空。
 - 已知的密钥缺口（`missing_key`）单列为 `known_key_gaps`（只记命令名与库相对路径），不计入 contract failure；但输出不是信封也不是结构化错误时仍计为 contract failure。
 - 运行 `examples/sns_counts.rs` 的逻辑不放进脚本（Claude 单独运行）。
 

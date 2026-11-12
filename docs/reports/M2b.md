@@ -48,7 +48,7 @@ cp /tmp/wechatcli-target/release/wx target/release/wx
 target/release/wx daemon stop
 target/release/wx keychain authorize
 target/release/wx doctor --json
-python3 scripts/m1a_acceptance.py
+python3 scripts/acceptance.py
 ```
 
 首次 authorize 可能出现多次旧条目授权，选择“始终允许”。在“钥匙串访问”中确认该账号仅剩一个 `wechatcli` 条目，旧逐库项与 `__index__` 消失；不要导出密码值。再次 authorize 应只涉及单账号条目。

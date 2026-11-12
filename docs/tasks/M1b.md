@@ -28,7 +28,7 @@
 ## 4. 验收
 
 - fmt / clippy / test 全绿。
-- 本机真实库验收复用 `scripts/m1a_acceptance.py`（如有路径变化同步更新），断言不变。Keychain 迁移需要非沙箱环境，若沙箱阻止就在报告中写明，由 Claude 验收时执行。
+- 本机真实库验收复用 `scripts/acceptance.py`（如有路径变化同步更新），断言不变。Keychain 迁移需要非沙箱环境，若沙箱阻止就在报告中写明，由 Claude 验收时执行。
 
 ## 交付
 

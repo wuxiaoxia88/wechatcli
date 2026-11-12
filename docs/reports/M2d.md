@@ -37,7 +37,7 @@ export CARGO_TARGET_DIR=/tmp/wechatcli-target
 - `cargo fmt --check`：通过。
 - `cargo clippy --all-targets -- -D warnings`：通过，包括计数 example。
 - `cargo test`：通过，CLI 12、core 169、daemon 3 项通过，core 1 项既有 ignored；隔离子进程测试另通过 1 项。
-- `python3 -B scripts/test_m1a_acceptance.py`：2 个合成场景通过，无真实数据访问。
+- `python3 -B scripts/test_acceptance.py`：2 个合成场景通过，无真实数据访问。
 - `git diff --check`：通过。
 
 新增合成 SQLCipher 覆盖：公众号与普通分片合并排序、缺密钥、打不开的公众号分片、额外消息表分片发现、消息键序列化往返、三类占位 history/members 错误、展开列表、SNS 有数据非空及结构不符报错。测试只使用代码生成的数据，不依赖真实微信库。
@@ -65,7 +65,7 @@ rm -f target/release/wx
 cp /tmp/wechatcli-target/release/wx target/release/wx
 target/release/wx daemon stop
 cargo run -p wx-core --example sns_counts
-python3 -B scripts/m1a_acceptance.py
+python3 -B scripts/acceptance.py
 ```
 
 daemon stop 用于让新二进制启动新的 daemon；此前若未运行可忽略其非零退出码。计数工具必须单独运行，未加入验收脚本。计数为 0 时确认真实空表；若其他表有行而预期表无行，继续仅检查表结构。另在本机交互检查 include-folded、占位错误和 doctor 提示，勿持久化真实联系人或消息输出。
@@ -77,6 +77,6 @@ daemon stop 用于让新二进制启动新的 daemon；此前若未运行可忽�
 ## Claude 本机验收（2026-11-12）
 
 - fmt / clippy / test 复跑全绿（185 通过）；用户重新授权一次（单弹框）。
-- `scripts/m1a_acceptance.py`：contract failure 0，白名单外文件 0，无 cache，源目录无变化，无残留 daemon。contacts 5、members 31、history 5 + 游标翻页 5（无重复）、search 5、公众号 history 正确报告缺 `biz_message_0.db`。
+- `scripts/acceptance.py`：contract failure 0，白名单外文件 0，无 cache，源目录无变化，无残留 daemon。contacts 5、members 31、history 5 + 游标翻页 5（无重复）、search 5、公众号 history 正确报告缺 `biz_message_0.db`。
 - `sns_counts`（在用户终端运行，只输出计数）：`SnsTimeLine` 0 行，sns-feed 为空属实（本机微信未缓存朋友圈）。
 - 遗留：`biz_message_0.db` 无密钥，按“可能包含”规则，所有跨分片消息查询都带 `complete=false`。根本解决是补取该库密钥（需用户在终端执行取钥，并在取钥期间浏览公众号消息）。

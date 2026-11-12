@@ -115,7 +115,7 @@ cargo build --release
 cargo build --example m1a_recent_history
 mkdir -p target/release
 cp /tmp/wechatcli-target/release/wx target/release/wx
-python3 scripts/m1a_acceptance.py
+python3 scripts/acceptance.py
 ```
 
 脚本只输出计数、退出码、耗时与数据目录文件清单；不要另外重定向 wx 原始返回值到磁盘。退出码非零代表存在失败命令、源文件集合变化或磁盘断言失败，需要继续验收，不能提交为已全量通过。
@@ -128,7 +128,7 @@ python3 scripts/m1a_acceptance.py
 
 ## Claude 验收（2026-11-11）
 
-在本机（允许 Unix socket）独立复跑：fmt / clippy 通过，`cargo test` 146 passed。`python3 -I scripts/m1a_acceptance.py` 退出码 0：8 条命令全部成功（sessions/contacts/history/search 各返回 5 条，new-messages 200 条），`~/.wechatcli/` 白名单外文件 0、cache 目录 0、微信源目录文件集合变化 0。日志不含 wxid 与密钥。结论：**M1a 通过**。
+在本机（允许 Unix socket）独立复跑：fmt / clippy 通过，`cargo test` 146 passed。`python3 -I scripts/acceptance.py` 退出码 0：8 条命令全部成功（sessions/contacts/history/search 各返回 5 条，new-messages 200 条），`~/.wechatcli/` 白名单外文件 0、cache 目录 0、微信源目录文件集合变化 0。日志不含 wxid 与密钥。结论：**M1a 通过**。
 
 转入 M1b 的问题：
 - 日志脱敏过度，只剩 `文件:行号 [redacted]`，排障不可用。应保留静态事件描述，只脱敏动态值。

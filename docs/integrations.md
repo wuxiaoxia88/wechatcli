@@ -1,11 +1,11 @@
 # MCP 接入
 
-`wx mcp` 提供 stdio MCP，和 CLI 使用同一 daemon、DTO、错误码与游标。仅协议写入 stdout。所有示例路径均为绝对路径；安装到其他位置时替换整个路径。仓库路径含空格，必须保留引号。
+`wx mcp` 提供 stdio MCP，和 CLI 使用同一 daemon、DTO、错误码与游标。仅协议写入 stdout。所有示例路径均为绝对路径；安装到其他位置时替换整个路径。请替换 <你的用户名>；路径含空格时必须保留引号。
 
 先在本机终端完成初始化和模型安装。若工具返回 `keychain_auth_required`，在终端运行：
 
 ```sh
-'/Users/fanyunfei/Projects/AI  AGENT/wechatcli/target/release/wx' keychain authorize
+'/Users/<你的用户名>/.local/bin/wx' keychain authorize
 ```
 
 MCP 永远不弹 Keychain 对话框；不会暴露取钥、重建基线或 reset 工具。`wx mcp` 首次调用时沿用 CLI 的单实例 daemon 启动握手，启动错误作为工具错误返回。修改后应先停止旧 daemon，再启动新版客户端。
@@ -13,7 +13,7 @@ MCP 永远不弹 Keychain 对话框；不会暴露取钥、重建基线或 reset
 ## Claude Code
 
 ```sh
-claude mcp add --transport stdio wechat -- '/Users/fanyunfei/Projects/AI  AGENT/wechatcli/target/release/wx' mcp
+claude mcp add --transport stdio wechat -- '/Users/<你的用户名>/.local/bin/wx' mcp
 ```
 
 运行 `/mcp` 确认连接后，先调用 `wx_status` 和 `list_sessions`。
@@ -24,7 +24,7 @@ claude mcp add --transport stdio wechat -- '/Users/fanyunfei/Projects/AI  AGENT/
 
 ```toml
 [mcp_servers.wechat]
-command = "/Users/fanyunfei/Projects/AI  AGENT/wechatcli/target/release/wx"
+command = "/Users/<你的用户名>/.local/bin/wx"
 args = ["mcp"]
 ```
 
@@ -40,7 +40,7 @@ args = ["mcp"]
 {
   "mcpServers": {
     "wechat": {
-      "command": "/Users/fanyunfei/Projects/AI  AGENT/wechatcli/target/release/wx",
+      "command": "/Users/<你的用户名>/.local/bin/wx",
       "args": ["mcp"]
     }
   }
@@ -78,9 +78,9 @@ allow/deny 只填 username，默认均为空表示不限制；deny 优先。配�
 先构建新版二进制，停止旧 daemon，再执行脚本。以下占位参数由 Claude 在本机选择，不能把真实标识和消息写入报告：
 
 ```sh
-python3 scripts/m5_acceptance.py \
-  '/Users/fanyunfei/Projects/AI  AGENT/wechatcli/target/release/wx' \
+python3 scripts/acceptance.py \
+  '/Users/<你的用户名>/.local/bin/wx' \
   --chat '<chat>' --group '<group>' --voice-message '<msg_key-or-server_id>'
 ```
 
-脚本依次 initialize、tools/list、每个工具及 pull → ack，只打印数量、complete 和错误码，不保存正文或标识。首次 consumer 可能得到空批次；发送合成测试消息后再运行以检查非空增量和撤回。确认语音模型已安装，语音属于 --chat。还需 Claude Code 实际连接验收，沙箱内均未验证。
+脚本先执行 CLI 查询与 pull → ack，再执行 MCP initialize、tools/list、全部工具及 pull → ack；只打印统计与错误码，不保存正文或标识。首次 consumer 可能得到空批次；发送合成测试消息后再运行以检查非空增量和撤回。确认语音模型已安装，语音属于 --chat。还需 Claude Code 实际连接验收，沙箱内均未验证。

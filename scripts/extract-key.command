@@ -1,15 +1,12 @@
 #!/bin/zsh
-# 在 Terminal.app 中运行：取微信数据库密钥（需要 Terminal 已获得“完全磁盘访问权限”）
-cd "$(dirname "$0")/.." || exit 1
-B="$HOME/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files"
-if ! ls "$B" >/dev/null 2>&1; then
-  echo "❌ 终端没有完全磁盘访问权限：系统设置 → 隐私与安全性 → 完全磁盘访问权限 → 打开“终端”，然后完全退出终端再双击本脚本。"
-  read -k1 "?按任意键关闭…"; exit 1
-fi
-echo "✅ 磁盘权限正常。接下来输入 Mac 登录密码（输入时不显示字符）。"
-echo "取钥期间请保持微信登录，并在 90 秒内随手点开几个聊天。"
-sudo ./target/release/wx init --hook-seconds 90
-echo
-./target/release/wx doctor
-echo
-read -k1 "?完成。按任意键关闭…"
+# 仅打印本机取钥指引，不自动提权、签名或修改权限。
+cat <<'NEXT'
+请按 README 在本机终端完成权限设置，手动执行：
+sudo "$HOME/.local/bin/wx" init
+"$HOME/.local/bin/wx" keychain authorize
+
+内存扫描未命中时：先停留微信登录界面，再启动：
+sudo "$HOME/.local/bin/wx" key extract --hook-seconds 120
+等待期间登录微信，再用普通用户运行 keychain authorize。
+NEXT
+read -k1 "?按任意键关闭…"
