@@ -54,6 +54,8 @@ pub fn message_content(local_type: i64, raw: &str, meta: &mut Meta) -> (K, Optio
         (34, _) => (
             K::Voice,
             C::Voice {
+                transcript: None,
+                cached: None,
                 duration_ms: attr("voicemsg", "voicelength").and_then(|s| number(&s, meta)),
                 raw: xml,
             },

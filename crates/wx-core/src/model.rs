@@ -125,6 +125,10 @@ pub enum MessageContent {
         raw: String,
     },
     Voice {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transcript: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cached: Option<bool>,
         duration_ms: Option<i64>,
         raw: String,
     },

@@ -23,6 +23,7 @@ pub mod sync;
 pub mod timeline;
 pub mod transport;
 pub mod unread;
+pub mod voice;
 pub mod watch;
 
 use self::output::OutputOpts;
@@ -55,6 +56,14 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    Asr {
+        #[command(subcommand)]
+        command: voice::AsrCommand,
+    },
+    Voice {
+        #[command(subcommand)]
+        command: voice::VoiceCommand,
+    },
     /// 增量同步：pull → 处理 → ack
     Sync {
         #[command(subcommand)]
@@ -86,6 +95,8 @@ enum Commands {
     History {
         /// 聊天对象名称（支持模糊匹配）
         chat: String,
+        #[arg(long)]
+        transcribe: bool,
         /// 消息数量
         #[arg(short = 'n', long, default_value = "50")]
         limit: usize,
@@ -516,6 +527,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         ),
         Commands::History {
             chat,
+            transcribe,
             cursor,
             limit,
             offset,
@@ -527,6 +539,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             json,
         } => history::cmd_history(
             chat,
+            transcribe,
             cursor,
             limit,
             offset,
@@ -603,6 +616,8 @@ fn dispatch(cli: Cli) -> Result<()> {
         ),
         Commands::Members { chat, json } => members::cmd_members(chat, json),
         Commands::Sync { command } => sync::run(command),
+        Commands::Asr { command } => voice::asr(command),
+        Commands::Voice { command } => voice::voice(command),
         Commands::NewMessages { limit, json } => new_messages::cmd_new_messages(
             limit,
             OutputOpts {

@@ -13,6 +13,7 @@ use super::cache::DbCache;
 use super::query::Names;
 use crate::ipc::{Request, Response};
 
+static VOICE: std::sync::OnceLock<wx_core::voice::service::Service> = std::sync::OnceLock::new();
 static SYNC: std::sync::OnceLock<tokio::sync::Mutex<wx_core::sync::Sync>> =
     std::sync::OnceLock::new();
 pub async fn start_sync(db: Arc<DbCache>) -> Result<()> {
@@ -21,7 +22,18 @@ pub async fn start_sync(db: Arc<DbCache>) -> Result<()> {
         &wx_core::keystore::account_hash(db.db_dir()),
     )?;
     let mut engine = wx_core::sync::Sync::new(state);
-    let settings = crate::config::load_config()?.sync;
+    let cfg = crate::config::load_config()?;
+    VOICE
+        .set(wx_core::voice::service::Service {
+            queue: wx_core::voice::asr::Queue::new(
+                crate::config::cli_dir().join("models"),
+                cfg.asr,
+            )?,
+            state_path: crate::config::cli_dir().join("state.db"),
+            account: wx_core::keystore::account_hash(db.db_dir()),
+        })
+        .map_err(|_| anyhow::anyhow!("voice already initialized"))?;
+    let settings = cfg.sync;
     engine.journal_limit = settings.journal_limit;
     engine.tail_limit = settings.tail_rows;
     engine.poll(&db).await?;
@@ -109,7 +121,27 @@ async fn handle_connection_unix(
         }
     };
 
-    let resp = dispatch(req, &db, &names).await;
+    // Dropping the dispatch future cancels queued voice jobs when a client exits.
+    let voice_request = matches!(
+        &req,
+        Request::TranscribeVoice { .. }
+            | Request::History {
+                transcribe: true,
+                ..
+            }
+            | Request::SyncPull {
+                transcribe: true,
+                ..
+            }
+    );
+    let resp = if voice_request {
+        tokio::select! {
+            response = dispatch(req, &db, &names) => response,
+            _ = lines.next_line() => return Ok(()),
+        }
+    } else {
+        dispatch(req, &db, &names).await
+    };
     writer.write_all(resp.to_json_line()?.as_bytes()).await?;
     Ok(())
 }
@@ -165,12 +197,76 @@ async fn handle_connection_windows(
         }
     };
 
-    let resp = dispatch(req, &db, &names).await;
+    // Dropping the dispatch future cancels queued voice jobs when a client exits.
+    let voice_request = matches!(
+        &req,
+        Request::TranscribeVoice { .. }
+            | Request::History {
+                transcribe: true,
+                ..
+            }
+            | Request::SyncPull {
+                transcribe: true,
+                ..
+            }
+    );
+    let resp = if voice_request {
+        tokio::select! {
+            response = dispatch(req, &db, &names) => response,
+            _ = lines.next_line() => return Ok(()),
+        }
+    } else {
+        dispatch(req, &db, &names).await
+    };
     writer.write_all(resp.to_json_line()?.as_bytes()).await?;
     Ok(())
 }
 
 async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Names>>) -> Response {
+    let transcribe = matches!(
+        &req,
+        Request::History {
+            transcribe: true,
+            ..
+        } | Request::SyncPull {
+            transcribe: true,
+            ..
+        }
+    );
+    if let Request::TranscribeVoice { chat, id } = &req {
+        let result: Result<serde_json::Value> = async {
+            let service = VOICE
+                .get()
+                .ok_or_else(|| anyhow::anyhow!("voice unavailable"))?;
+            let names = names.read().await.clone();
+            let server_id = wx_core::voice::service::resolve(db, &names, chat, id).await?;
+            let result = service.transcribe(db, server_id).await?;
+            Ok(serde_json::json!({"data":[result],"meta":wx_core::model::Meta::default()}))
+        }
+        .await;
+        return match result {
+            Ok(v) => Response::ok(v),
+            Err(e) => Response::from_error(&e),
+        };
+    }
+    let mut response = dispatch_query(req, db, names).await;
+    if transcribe && response.ok {
+        let result = match VOICE.get() {
+            Some(service) => service.enrich_response(db, &mut response.data).await,
+            None => Err(anyhow::anyhow!("voice unavailable")),
+        };
+        if let Err(e) = result {
+            return Response::from_error(&e);
+        }
+    }
+    response
+}
+
+async fn dispatch_query(
+    req: Request,
+    db: &DbCache,
+    names: &tokio::sync::RwLock<Arc<Names>>,
+) -> Response {
     use super::query;
     use crate::ipc::Request::*;
 
@@ -203,6 +299,7 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
                     consumer,
                     after,
                     limit,
+                    ..
                 } => Ok(serde_json::to_value(
                     sync.pull(db, &names_arc, consumer.as_deref(), after.as_deref(), limit)
                         .await?,
@@ -240,6 +337,7 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
         SyncPull { .. } | SyncAck { .. } | SyncStatus | SyncReset { .. } | SyncBaseline { .. } => {
             unreachable!()
         }
+        TranscribeVoice { .. } => unreachable!(),
         Ping => Response::ok(serde_json::json!({ "pong": true })),
         Sessions {
             include_folded,

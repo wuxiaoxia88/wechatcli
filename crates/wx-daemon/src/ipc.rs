@@ -7,7 +7,13 @@ use std::collections::HashMap;
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
     Ping,
+    TranscribeVoice {
+        chat: String,
+        id: String,
+    },
     SyncPull {
+        #[serde(default)]
+        transcribe: bool,
         consumer: Option<String>,
         after: Option<String>,
         #[serde(default = "default_limit_100")]
@@ -39,6 +45,8 @@ pub enum Request {
         debug_source: bool,
     },
     History {
+        #[serde(default)]
+        transcribe: bool,
         chat: String,
         #[serde(default = "default_limit_50")]
         limit: usize,

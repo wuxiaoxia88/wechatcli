@@ -35,6 +35,8 @@ pub struct Config {
     pub wechat_version: String,
     #[serde(default)]
     pub sync: SyncConfig,
+    #[serde(default)]
+    pub asr: crate::voice::asr::Settings,
     pub db_dir: PathBuf,
     pub keys_file: PathBuf,
     pub decrypted_dir: PathBuf,
@@ -125,7 +127,14 @@ pub fn load_config() -> Result<Config> {
         .transpose()?
         .unwrap_or_default();
     validate_key_paths(&key_paths)?;
+    let asr = raw
+        .get("asr")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
     Ok(Config {
+        asr,
         key_paths,
         sync,
         wechat_version: raw

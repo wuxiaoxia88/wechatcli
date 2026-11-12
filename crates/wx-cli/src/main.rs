@@ -15,6 +15,17 @@ fn main() {
         daemon::run();
         return;
     }
+    // Model management has no dependency on WeChat, Keychain, or daemon state.
+    // Global CLI flags are booleans; the first positional argument is the command.
+    if std::env::args()
+        .skip(1)
+        .find(|arg| !arg.starts_with('-'))
+        .as_deref()
+        == Some("asr")
+    {
+        cli::run();
+        return;
+    }
     if disk::startup().is_err() {
         startup_error("permission_denied", "数据目录初始化失败（迁移或权限错误）");
         std::process::exit(1);

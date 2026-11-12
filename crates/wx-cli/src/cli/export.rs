@@ -18,6 +18,7 @@ pub fn cmd_export(
     let (with_meta, debug_source) = opts.request_flags();
 
     let req = Request::History {
+        transcribe: false,
         cursor: None,
         chat: chat.clone(),
         limit,

@@ -4,8 +4,15 @@ version = "0.6.3"
 edition = "2021"
 license = "Apache-2.0"
 [dependencies]
+crossbeam-channel = "0.5"
+silk-codec = { version = "=0.3.1", default-features = false }
+sherpa-onnx = "=2.0.1"
+bzip2 = "0.4"
+tar = "0.4"
+ureq = "2"
+
 # 异步
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "fs", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "fs", "macros", "time"] }
 
 # 序列化
 serde = { version = "1", features = ["derive"] }

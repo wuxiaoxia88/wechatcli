@@ -252,6 +252,12 @@
             "raw"
           ],
           "properties": {
+            "cached": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "duration_ms": {
               "type": [
                 "integer",
@@ -267,6 +273,12 @@
             },
             "raw": {
               "type": "string"
+            },
+            "transcript": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           }
         },

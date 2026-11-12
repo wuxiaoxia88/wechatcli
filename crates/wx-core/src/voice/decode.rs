@@ -1,0 +1,111 @@
+use crate::Error;
+use anyhow::Result;
+
+pub struct Audio {
+    pub samples: Vec<f32>,
+    pub sample_rate: u32,
+    pub duration_ms: i64,
+}
+
+pub fn decode(bytes: &[u8]) -> Result<Audio> {
+    let standard = bytes.strip_prefix(&[2]).unwrap_or(bytes);
+    let header = if bytes.starts_with(b"\x02#!SILK_V3") {
+        "tencent"
+    } else if standard.starts_with(b"#!SILK_V3") {
+        "standard"
+    } else {
+        "unknown"
+    };
+    let failure = || {
+        let mut e = Error::new("voice_decode_failed", "SILK 数据无效或解码失败");
+        e.details = serde_json::json!({"byte_length":bytes.len(),"header_type":header});
+        e
+    };
+    // Bound memory and require at least a packet. Do not forward headers/content to errors.
+    if header == "unknown" || bytes.len() > 4 * 1024 * 1024 {
+        return Err(failure().into());
+    }
+    // Validate framing before allocating decoded output. Each packet can contain up to 100ms.
+    let mut packets = &standard[b"#!SILK_V3".len()..];
+    let mut count = 0;
+    while !packets.is_empty() {
+        if packets.len() < 2 {
+            return Err(failure().into());
+        }
+        let size = i16::from_le_bytes([packets[0], packets[1]]);
+        packets = &packets[2..];
+        if size == -1 {
+            if !packets.is_empty() {
+                return Err(failure().into());
+            }
+            break;
+        }
+        if size <= 0 || size as usize > 1024 || packets.len() < size as usize {
+            return Err(failure().into());
+        }
+        count += 1;
+        if count > 6000 {
+            return Err(failure().into());
+        }
+        packets = &packets[size as usize..];
+    }
+    let pcm = silk_codec::DecoderBuilder::default()
+        .output_sample_rate(24000)
+        .build()
+        .and_then(|mut d| d.decode(standard))
+        .map_err(|_| failure())?;
+    if pcm.is_empty() || pcm.len() > 24000 * 120 {
+        return Err(failure().into());
+    }
+    let duration_ms = pcm.len() as i64 * 1000 / 24000;
+    // Sherpa's band-limited resampler works entirely on slices, with anti-alias filtering.
+    let input: Vec<f32> = pcm.into_iter().map(|s| s as f32 / 32768.0).collect();
+    let resampler = sherpa_onnx::LinearResampler::create(24000, 16000).ok_or_else(failure)?;
+    let samples = resampler.resample(&input, true);
+    Ok(Audio {
+        samples,
+        sample_rate: 16000,
+        duration_ms,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn fixture() -> Vec<u8> {
+    let samples: Vec<i16> = (0..24000)
+        .map(|i| ((i as f32 * 440.0 * std::f32::consts::TAU / 24000.0).sin() * 5000.0) as i16)
+        .collect();
+    silk_codec::EncoderBuilder::default()
+        .build()
+        .unwrap()
+        .encode(&samples, false)
+        .unwrap()
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn synthesized_roundtrip_and_malformed_inputs() {
+        let standard = fixture();
+        for bytes in [standard.clone(), [vec![2], standard.clone()].concat()] {
+            let audio = decode(&bytes).unwrap();
+            assert!((980..=1020).contains(&audio.duration_ms));
+            assert!((15600..=16400).contains(&audio.samples.len()));
+        }
+        for n in 0..standard.len().min(100) {
+            let _ = decode(&standard[..n]);
+        }
+        let mut seed = 7u64;
+        for n in 0..300 {
+            let mut bytes = b"\x02#!SILK_V3".to_vec();
+            for _ in 0..n {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                bytes.push((seed >> 32) as u8);
+            }
+            let _ = decode(&bytes);
+        }
+        assert_eq!(
+            Error::from_anyhow(&decode(b"bad").err().unwrap()).code,
+            "voice_decode_failed"
+        );
+    }
+}

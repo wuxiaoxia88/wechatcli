@@ -158,16 +158,19 @@ COMMIT;";
 
 fn migrate(conn: &Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version > 2 {
+    if version > 3 {
         bail!("unsupported state schema version");
     }
-    if version == 2 {
+    if version == 3 {
         return Ok(());
     }
     if version == 0 {
         conn.execute_batch(V1_SCHEMA)?;
     }
-    migrate_v2(conn)?;
+    if version < 2 {
+        migrate_v2(conn)?;
+    }
+    conn.execute_batch("BEGIN IMMEDIATE; CREATE TABLE transcript(account_id TEXT NOT NULL,server_id INTEGER NOT NULL,model_id TEXT NOT NULL,text TEXT NOT NULL,lang TEXT,duration_ms INTEGER NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY(account_id,server_id,model_id)); UPDATE meta SET value='3' WHERE key='schema_version'; PRAGMA user_version=3; COMMIT;")?;
     Ok(())
 }
 fn migrate_v2(conn: &Connection) -> Result<()> {
@@ -304,6 +307,53 @@ INSERT INTO table_hw VALUES('synthetic','message/message_0.db','Msg_synthetic',1
             .unwrap();
     }
     #[test]
+    fn v2_to_v3_transcripts_preserve_existing_state() {
+        let f = crate::testutil::Fixture::new();
+        let path = f.root.join("state.db");
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(V1_SCHEMA).unwrap();
+        c.execute(
+            "INSERT INTO accounts(account_id,epoch,head) VALUES ('synthetic','stable',17)",
+            [],
+        )
+        .unwrap();
+        migrate_v2(&c).unwrap();
+        assert_eq!(
+            c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        drop(c);
+        let state = State::open(&path, "synthetic").unwrap();
+        assert_eq!(state.head().unwrap(), 17);
+        assert_eq!(
+            state
+                .conn
+                .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            state
+                .conn
+                .query_row("SELECT COUNT(*) FROM transcript", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            state
+                .conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key='schema_version'",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+            "3"
+        );
+    }
+    #[test]
     fn journal_storage_budget() {
         let f = crate::testutil::Fixture::new();
         let c = Connection::open(f.root.join("measure.db")).unwrap();
@@ -373,7 +423,7 @@ INSERT INTO table_hw VALUES('synthetic','message/message_0.db','Msg_synthetic',1
             a.conn
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            2
+            3
         );
     }
 }

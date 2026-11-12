@@ -27,3 +27,5 @@ pub mod schema;
 
 #[cfg(unix)]
 pub mod daemon_start;
+
+pub mod voice;

@@ -8,6 +8,8 @@ use clap::Subcommand;
 #[derive(Subcommand)]
 pub enum SyncCommand {
     Pull {
+        #[arg(long)]
+        transcribe: bool,
         #[arg(long, required_unless_present = "after", conflicts_with = "after")]
         consumer: Option<String>,
         #[arg(long)]
@@ -49,12 +51,14 @@ pub enum SyncCommand {
 pub fn run(command: SyncCommand) -> Result<()> {
     let (req, json) = match command {
         SyncCommand::Pull {
+            transcribe,
             consumer,
             after,
             limit,
             json,
         } => (
             Request::SyncPull {
+                transcribe,
                 consumer,
                 after,
                 limit,
