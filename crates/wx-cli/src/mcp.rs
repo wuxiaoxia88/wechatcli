@@ -295,6 +295,8 @@ impl ServerHandler for Server {
         _: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let server = self.clone();
+        // Stdin uses a dedicated thread; this pool now runs only finite work
+        // (including stdout writes), so idle input cannot strand tool calls.
         Ok(
             match tokio::task::spawn_blocking(move || {
                 server.call(

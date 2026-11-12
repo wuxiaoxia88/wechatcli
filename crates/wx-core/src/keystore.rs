@@ -247,7 +247,7 @@ pub fn startup() -> Result<()> {
         &cfg.db_dir,
         &crate::config::cli_dir().join("pending_keys.json"),
     )?;
-    let keys = read_all(&Keychain, &cfg.db_dir)?;
+    let keys = read_all_bounded(Keychain, cfg.db_dir.clone(), access_timeout())?;
     crate::config::update_key_paths(&cfg_path, &cfg.db_dir, keys.into_keys().collect())?;
     Ok(())
 }
@@ -255,8 +255,15 @@ pub fn load_keys(db_dir: &Path) -> Result<BTreeMap<String, String>> {
     if is_root() {
         bail!("请以普通用户运行以访问登录钥匙串")
     }
-    let db_dir = db_dir.to_owned();
-    bounded(access_timeout(), move || read_all(&Keychain, &db_dir))
+    read_all_bounded(Keychain, db_dir.to_owned(), access_timeout())
+}
+// Bound the entire read, including legacy migration, rather than each item alone.
+fn read_all_bounded(
+    store: impl KeyStore + Send + 'static,
+    db_dir: std::path::PathBuf,
+    timeout: std::time::Duration,
+) -> Result<BTreeMap<String, String>> {
+    bounded(timeout, move || read_all(&store, &db_dir))
 }
 pub const AUTH_HINT: &str = "在终端运行 wx keychain authorize，并在弹框中选择“始终允许”";
 pub fn auth_required() -> crate::Error {
@@ -514,6 +521,31 @@ mod tests {
         let merged = read_all(&store, db).unwrap();
         assert_eq!(merged["one.db"], "ef".repeat(32));
         assert_eq!(merged["two.db"], keys["two.db"]);
+    }
+    #[test]
+    fn startup_read_times_out_with_blocking_store() {
+        struct BlockingStore;
+        impl KeyStore for BlockingStore {
+            fn get(&self, _: &str) -> Result<Option<Vec<u8>>> {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                Ok(None)
+            }
+            fn set(&self, _: &str, _: &[u8]) -> Result<()> {
+                unreachable!()
+            }
+            fn delete(&self, _: &str) -> Result<()> {
+                unreachable!()
+            }
+        }
+        let start = std::time::Instant::now();
+        let error = read_all_bounded(
+            BlockingStore,
+            "/synthetic/startup/db_storage".into(),
+            std::time::Duration::from_millis(10),
+        )
+        .unwrap_err();
+        assert_eq!(crate::Error::from_anyhow(&error).code, "keychain_timeout");
+        assert!(start.elapsed() < std::time::Duration::from_millis(150));
     }
     #[test]
     fn timeout_is_bounded_and_has_specific_error() {

@@ -1,17 +1,18 @@
 //! Keep stdin half-close separate from completion of accepted requests.
 use rmcp::{model::*, transport::Transport, RoleServer};
 use serde_json::{json, Value};
+use std::io::BufRead;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    sync::{Mutex, Notify},
+    io::AsyncWriteExt,
+    sync::{mpsc, Mutex, Notify},
 };
 
 pub(super) struct Stdio {
-    input: tokio::io::Lines<BufReader<tokio::io::Stdin>>,
+    input: mpsc::Receiver<std::io::Result<Option<String>>>,
     output: Arc<Mutex<tokio::io::Stdout>>,
     pending: Arc<AtomicUsize>,
     completed: Arc<Notify>,
@@ -19,8 +20,24 @@ pub(super) struct Stdio {
 }
 impl Stdio {
     pub(super) fn new() -> Self {
+        let (tx, input) = mpsc::channel(32);
+        // A persistent stdin read must never occupy Tokio's shared blocking pool.
+        std::thread::Builder::new()
+            .name("wx-mcp-stdin".into())
+            .spawn(move || {
+                let stdin = std::io::stdin();
+                let mut lines = stdin.lock().lines();
+                loop {
+                    let line = lines.next().transpose();
+                    let finished = !matches!(&line, Ok(Some(_)));
+                    if tx.blocking_send(line).is_err() || finished {
+                        break;
+                    }
+                }
+            })
+            .expect("cannot start MCP stdin reader");
         Self {
-            input: BufReader::new(tokio::io::stdin()).lines(),
+            input,
             output: Arc::new(Mutex::new(tokio::io::stdout())),
             pending: Arc::default(),
             completed: Arc::default(),
@@ -73,9 +90,9 @@ impl Transport<RoleServer> for Stdio {
     }
     async fn receive(&mut self) -> Option<ClientJsonRpcMessage> {
         loop {
-            let line = match self.input.next_line().await {
-                Ok(Some(line)) => line,
-                Ok(None) => {
+            let line = match self.input.recv().await {
+                Some(Ok(Some(line))) => line,
+                Some(Ok(None)) | None => {
                     // rmcp closes immediately on None, cancelling outstanding handlers.
                     // Register before checking so a concurrent final flush cannot be missed.
                     loop {
@@ -86,7 +103,7 @@ impl Transport<RoleServer> for Stdio {
                         notified.await;
                     }
                 }
-                Err(_) => return None,
+                Some(Err(_)) => return None,
             };
             let value: Value = match serde_json::from_str(&line) {
                 Ok(value) => value,
