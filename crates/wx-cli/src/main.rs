@@ -33,14 +33,16 @@ fn main() {
         }
         return;
     }
-    // Model management has no dependency on WeChat, Keychain, or daemon state.
-    // Global CLI flags are booleans; the first positional argument is the command.
-    if std::env::args()
-        .skip(1)
-        .find(|arg| !arg.starts_with('-'))
-        .as_deref()
-        == Some("asr")
-    {
+    use clap::Parser;
+    // Parse before any filesystem migration or Keychain interaction, including help/version.
+    let parsed = match cli::Cli::try_parse() {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            cli::run();
+            return;
+        }
+    };
+    if parsed.needs_no_keys() {
         cli::run();
         return;
     }

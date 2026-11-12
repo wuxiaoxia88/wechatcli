@@ -193,7 +193,7 @@ pub async fn q_attachments(
             );
             results.push(row);
         }
-        let unknown_shards = current_unknown_shards(db, names);
+        let unknown_shards = chat_unknown_shards(db, names, &username);
         let session_ts = session_last_timestamp(db, &username).await;
         let meta = meta_for_shards(
             scanned,

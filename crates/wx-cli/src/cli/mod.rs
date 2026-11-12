@@ -818,3 +818,16 @@ mod clap_msg_type_wiring_tests {
 
 #[cfg(test)]
 mod contract_tests;
+
+impl Cli {
+    pub fn needs_no_keys(&self) -> bool {
+        matches!(
+            self.command,
+            Commands::Asr { .. }
+                | Commands::Daemon {
+                    cmd: DaemonCommands::Stop
+                }
+                | Commands::Doctor { disk: true, .. }
+        )
+    }
+}

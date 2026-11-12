@@ -29,6 +29,10 @@ if sys.argv[1] != "mcp":
     if sys.argv[1] == "contacts" and "partial" in sys.argv[0]:
         value["meta"]["complete"] = False
         value["meta"]["warnings"] = [dict(message="PRIVATE_MARKER")]
+    if sys.argv[1] == "contacts" and "gap" in sys.argv[0]:
+        value["meta"] = dict(complete=False, warnings=[dict(code="missing_key", source="favorite/favorite.db")])
+    if sys.argv[1] == "doctor" and "doctorgap" in sys.argv[0]:
+        value["data"] = [dict(ok=False, known_key_gap=True, missing_sources=["message/biz_message_0.db"])]
     print(json.dumps(value))
 else:
     for line in sys.stdin:
@@ -43,7 +47,7 @@ else:
             value = envelope()
             failed = request["params"]["name"] == "transcribe_voice"
             if failed:
-                value = dict(error=dict(code="message_not_found", message="PRIVATE_MARKER"))
+                value = dict(error=dict(code="message_not_found", message="PRIVATE_MARKER", details=None), meta=None)
             result = dict(content=[dict(type="text", text=json.dumps(value))],
                           structuredContent=value, isError=failed)
         print(json.dumps(dict(jsonrpc="2.0", id=request["id"], result=result)), flush=True)
@@ -52,9 +56,10 @@ else:
     (root/".wechatcli").mkdir()
     (root/"source").mkdir()
     (root/".wechatcli"/"config.json").write_text(json.dumps(dict(db_dir=str(root/"source"))))
-    for partial in (False, True):
-        active = root/("partial-wx" if partial else "wx")
-        if partial:
+    for name in ("wx", "partial-wx", "gap-wx", "doctorgap-wx"):
+        partial = name == "partial-wx"
+        active = root/name
+        if name != "wx":
             active.write_bytes(binary.read_bytes())
             active.chmod(0o755)
         output = io.StringIO()
@@ -66,7 +71,7 @@ else:
         assert "PRIVATE_MARKER" not in output.getvalue()
     (root/".wechatcli"/"unknown").symlink_to(root)
     assert snapshot(root/".wechatcli")["unexpected_file_count"] == 1
-print("synthetic checks: 3 passed")
+print("synthetic checks: 5 passed")
 
 # Disk sampler: read a synthetic journal, reject data-directory output, preserve data.
 import sqlite3
@@ -112,3 +117,20 @@ with tempfile.TemporaryDirectory() as directory:
                           input=b"y\n", capture_output=True)
     assert keep.returncode == 0 and not binary.exists() and (data/"state.db").exists()
 print("disk/uninstall synthetic checks: 6 passed")
+
+# Classification never exempts mixed failures or malformed envelopes.
+gap = dict(data=[], meta=dict(complete=False, warnings=[dict(code="missing_key", source="message/biz_message_0.db")]))
+assert acceptance.classify(gap)[0] == "known_gap"
+assert acceptance.classify(dict(error=dict(code="missing_key", details=dict(source="favorite/favorite.db"))), 1)[0] == "known_gap"
+gap["meta"]["warnings"].append(dict(code="partial_read_failed"))
+assert acceptance.classify(gap)[0] == "failure"
+for bad in ([], {}, dict(data=[], meta=dict(complete=False, warnings=[]))):
+    assert acceptance.classify(bad)[0] == "failure"
+print("classification synthetic checks: 6 passed")
+
+# Nullable error details/meta/error must never crash classification or reporting.
+assert acceptance.classify(dict(error=dict(code="internal", details=None)), 1) == ("failure", [])
+assert acceptance.classify(dict(error=dict(code="missing_key", details=None)), 1) == ("known_gap", [])
+assert acceptance.classify(dict(data=[], meta=None, error=None)) == ("failure", [])
+assert acceptance.classify(dict(data=[], meta=dict(complete=True, warnings=None), error=None)) == ("success", [])
+print("nullable diagnostics synthetic checks: 4 passed")

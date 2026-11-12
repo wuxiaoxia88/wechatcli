@@ -1,8 +1,8 @@
 //! Run locally: cargo run -p wx-core --example sns_counts.
-//! Emits table names and counts only; never emits rows, keys or source paths.
+//! Emits table/column names, typeof() distributions and counts only; never rows, keys or source paths.
 use anyhow::{Context, Result};
 use wx_core::{config, crypto::sqlcipher, keystore};
-fn run() -> Result<()> {
+async fn run() -> Result<()> {
     let cfg = config::load_config()?;
     keystore::startup()?;
     let keys = keystore::load_keys(&cfg.db_dir)?;
@@ -23,10 +23,12 @@ fn run() -> Result<()> {
         counts.push(serde_json::json!({"table": table, "count": count}));
     }
     println!("{}", serde_json::to_string(&counts)?);
+    println!("{}", wx_core::query::sns_diagnostics(&conn).await?);
     Ok(())
 }
-fn main() {
-    if run().is_err() {
+#[tokio::main]
+async fn main() {
+    if run().await.is_err() {
         eprintln!("sns_counts failed");
         std::process::exit(1);
     }

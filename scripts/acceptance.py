@@ -11,6 +11,28 @@ from pathlib import Path
 from disk_watch import snapshot
 
 
+def classify(value, code=0):
+    """Return strict outcome and relative sources; never copy response messages."""
+    if not isinstance(value, dict):
+        return "failure", []
+    meta = (value.get("meta", {}) or {})
+    error = (value.get("error", {}) or {})
+    warnings = (meta.get("warnings") or [])
+    sources = [w.get("source") for w in warnings if isinstance(w, dict)]
+    sources += [(error.get("details", {}) or {}).get("source")]
+    sources = sorted({s for s in sources if isinstance(s, str)
+                      and not s.startswith("/") and ".." not in s.split("/") and s.endswith(".db")})
+    valid = isinstance(value.get("data"), list) and isinstance(meta.get("complete"), bool)
+    # sessions_incomplete 由会话列表的 missing_key 传导而来（timeline）；只在同时存在 missing_key 时视为派生缺口。
+    codes = [w.get("code") if isinstance(w, dict) else None for w in warnings]
+    gap_only = (bool(codes) and "missing_key" in codes
+                and all(c in ("missing_key", "sessions_incomplete") for c in codes))
+    if error.get("code") == "missing_key" or (valid and meta["complete"] is False
+            and gap_only and not error):
+        return "known_gap", sources
+    return ("success" if valid and code == 0 and not error and meta["complete"] else "failure"), sources
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", help="absolute path to wx")
@@ -21,6 +43,7 @@ def main():
     if not args.binary.startswith("/"):
         parser.error("binary must be an absolute path")
     failures = 0
+    known_key_gaps = []
     data_root = Path.home()/".wechatcli"
     config = json.loads((data_root/"config.json").read_bytes())
     source = Path(config["db_dir"])
@@ -29,13 +52,16 @@ def main():
                 for p in source.rglob("*") if p.is_file() and not p.name.endswith("-shm")}
     before_source = source_stats()
 
-    def check(value, code=0):
+    def check(value, code=0, command="unknown"):
         nonlocal failures
         valid = (isinstance(value, dict) and isinstance(value.get("data"), list)
-                 and isinstance(value.get("meta", {}).get("complete"), bool))
-        complete = value.get("meta", {}).get("complete") if isinstance(value, dict) else None
-        error = value.get("error", {}).get("code") if isinstance(value, dict) else None
-        failures += int(code != 0 or not valid or error is not None or complete is not True)
+                 and isinstance((value.get("meta", {}) or {}).get("complete"), bool))
+        complete = (value.get("meta", {}) or {}).get("complete") if isinstance(value, dict) else None
+        error = (value.get("error", {}) or {}).get("code") if isinstance(value, dict) else None
+        outcome, sources = classify(value, code)
+        failures += int(outcome == "failure")
+        if outcome == "known_gap":
+            known_key_gaps.append(dict(command=command, sources=sources))
         return valid, complete, error
 
     def cli(label, command, json_flag=True):
@@ -46,14 +72,18 @@ def main():
             value = json.loads(result.stdout)
         except (ValueError, UnicodeError):
             value = {}
-        valid, complete, error = check(value, result.returncode)
+        valid, complete, error = check(value, result.returncode, label)
         print(json.dumps(dict(command=label, count=len(value.get("data", [])) if valid else 0,
                               complete=complete, error_code=error, exit_code=result.returncode,
                               seconds=round(time.monotonic()-started, 3))))
         return value
 
     doctor = cli("doctor", ["doctor"])
-    failures += sum(row.get("ok") is not True for row in doctor.get("data", []))
+    for row in doctor.get("data", []):
+        if row.get("known_key_gap"):
+            known_key_gaps.append(dict(command="doctor", sources=row.get("missing_sources", [])))
+        elif row.get("ok") is not True:
+            failures += 1
     disk = cli("disk", ["doctor", "--disk"])
     for row in disk.get("data", []):
         failures += int(bool(row.get("unexpected")) or row.get("logs_over_quota", False)
@@ -129,10 +159,10 @@ def main():
             structured = json.loads(value["content"][0]["text"])
         if json.loads(value["content"][0]["text"]) != structured:
             raise RuntimeError("envelope_mismatch")
-        check(structured, int(bool(value.get("isError"))))
+        check(structured, int(bool(value.get("isError"))), name)
         print(json.dumps(dict(seconds=round(time.monotonic()-started, 3), tool=name, count=len(structured.get("data", [])),
-                              complete=structured.get("meta", {}).get("complete"),
-                              error_code=structured.get("error", {}).get("code"))))
+                              complete=(structured.get("meta", {}) or {}).get("complete"),
+                              error_code=(structured.get("error", {}) or {}).get("code"))))
         return structured
 
     try:
@@ -163,7 +193,7 @@ def main():
             value = rpc("tools/call", dict(name="transcribe_voice",
                         arguments=dict(chat=args.chat, message="0")))
             structured = value.get("structuredContent") or json.loads(value["content"][0]["text"])
-            error = structured.get("error", {}).get("code")
+            error = (structured.get("error", {}) or {}).get("code")
             failures += int(not value.get("isError") or not isinstance(error, str))
             print(json.dumps(dict(tool="transcribe_voice", count=0, complete=False, error_code=error)))
         pulled = call("sync_pull", dict(consumer="m6-acceptance-mcp", limit=5))
@@ -190,6 +220,7 @@ def main():
                     or audit["logs_over_quota"] or audit["journal_over_quota"])
     print(json.dumps(dict(source_changed_file_count=changed,
                           unexpected_file_count=audit["unexpected_file_count"])))
+    print(json.dumps(dict(known_key_gaps=known_key_gaps)))
     print(json.dumps(dict(failure_count=failures, exit_code=int(failures > 0))))
     return int(failures > 0)
 

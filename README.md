@@ -123,6 +123,8 @@ wx doctor --disk --json 检查白名单和配额。
 
 - 公众号 biz_message 分片可能缺钥：全局查询/状态报告不完整；
   私聊/群聊跳过无关公众号分片，同步会提示公众号消息未同步。
+- SNS 无效 XML 或缺少 TimelineObject 时保留回退结果，并以 `sns_unsupported_format` 标记不完整；不会静默视为成功。
+  `sns_counts` 示例可输出逐类失败行数，真实数据库原因需本机诊断。
 - 撤回检测限于活跃表最近默认 50 行；更早原地修改可能无法发现。
 - 仅本机 macOS 微信 4.x，不支持 Windows/Linux 或微信 3.x。
 - ad-hoc 升级后可能需重新授权；取钥可能需重新 hook 登录。

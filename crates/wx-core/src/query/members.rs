@@ -54,7 +54,10 @@ pub async fn q_members(db: &DbCache, names: &Names, chat: &str) -> Result<Value>
         meta.complete = false;
         meta.warnings.push(warning);
     }
-    for source in current_unknown_shards(db, names) {
+    for source in current_unknown_shards(db, names)
+        .into_iter()
+        .filter(|s| crate::meta::shard_relevant(s, Some(false)))
+    {
         meta.warn("missing_key", Some(source), "分片缺少密钥");
     }
     Ok(serde_json::to_value(ListResponse {

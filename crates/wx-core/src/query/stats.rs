@@ -170,7 +170,7 @@ pub async fn q_stats(
         .map(|(h, c)| json!({ "hour": h, "count": c }))
         .collect();
     let windowed = since.is_some() || until.is_some();
-    let unknown_shards = current_unknown_shards(db, names);
+    let unknown_shards = chat_unknown_shards(db, names, &username);
     let session_ts = session_last_timestamp(db, &username).await;
     let meta = meta_for_shards(
         scanned,

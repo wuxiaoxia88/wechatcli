@@ -14,6 +14,40 @@ struct Check {
     ok: bool,
     detail: String,
     fix: Option<String>,
+    missing_sources: Vec<String>,
+}
+
+impl Check {
+    fn known_key_gap(&self) -> bool {
+        !self.missing_sources.is_empty()
+            && self.missing_sources.iter().all(|s| {
+                !scanner::is_critical_missing_db(s)
+                    || !wx_core::meta::shard_relevant(s, Some(false))
+            })
+    }
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    #[test]
+    fn only_optional_or_official_missing_keys_are_known_gaps() {
+        let mut check = Check {
+            name: String::new(),
+            ok: false,
+            detail: String::new(),
+            fix: None,
+            missing_sources: vec![
+                "migrate/synthetic.db".into(),
+                "message/biz_message_0.db".into(),
+            ],
+        };
+        assert!(check.known_key_gap());
+        check.missing_sources.push("message/message_0.db".into());
+        assert!(!check.known_key_gap());
+        check.missing_sources.clear();
+        assert!(!check.known_key_gap());
+    }
 }
 
 pub fn cmd_doctor(json: bool, fix: bool, disk: bool) -> Result<()> {
@@ -50,6 +84,8 @@ pub fn cmd_doctor(json: bool, fix: bool, disk: bool) -> Result<()> {
                     "ok": c.ok,
                     "detail": c.detail,
                     "fix": c.fix,
+                    "missing_sources": c.missing_sources,
+                    "known_key_gap": c.known_key_gap(),
                 })
             })
             .collect();
@@ -96,10 +132,11 @@ fn run_checks() -> Vec<Check> {
     let _ = wx_core::keystore::configure_interaction(false);
 
     let access = config::check_container();
-    out.push(Check { name:"完全磁盘访问权限".into(), ok:access.is_ok(), detail:access.err().map(|e|e.to_string()).unwrap_or_else(||"容器可读".into()), fix:Some("系统设置 → 隐私与安全性 → 完全磁盘访问权限：授权运行 wx 的终端并重启；Claude 应用的终端面板通常无权限，sudo 子进程继承发起应用权限".into()) });
+    out.push(Check { missing_sources: Vec::new(), name:"完全磁盘访问权限".into(), ok:access.is_ok(), detail:access.err().map(|e|e.to_string()).unwrap_or_else(||"容器可读".into()), fix:Some("系统设置 → 隐私与安全性 → 完全磁盘访问权限：授权运行 wx 的终端并重启；Claude 应用的终端面板通常无权限，sudo 子进程继承发起应用权限".into()) });
     // WeChat process
     let wechat_pid = find_wechat_pid();
     out.push(Check {
+        missing_sources: Vec::new(),
         name: "WeChat 进程".into(),
         ok: wechat_pid.is_some(),
         detail: wechat_pid
@@ -121,6 +158,7 @@ fn run_checks() -> Vec<Check> {
             format!("{} — 取钥看 task_for_pid/TCC，不依赖关 SIP", text.trim())
         };
         out.push(Check {
+            missing_sources: Vec::new(),
             name: "SIP".into(),
             ok: true,
             detail,
@@ -149,6 +187,7 @@ fn run_checks() -> Vec<Check> {
             "其他"
         };
         out.push(Check {
+                missing_sources: Vec::new(),
             name: "WeChat 签名".into(),
             ok: kind == "ad-hoc",
             detail: kind.into(),
@@ -167,6 +206,7 @@ fn run_checks() -> Vec<Check> {
             .map(|s| s.success())
             .unwrap_or(false);
         out.push(Check {
+            missing_sources: Vec::new(),
             name: "lldb".into(),
             ok: has_lldb,
             detail: if has_lldb {
@@ -181,6 +221,7 @@ fn run_checks() -> Vec<Check> {
     // config
     let cfg = config::load_config().ok();
     out.push(Check {
+        missing_sources: Vec::new(),
         name: "config.json".into(),
         ok: cfg.is_some(),
         detail: cfg
@@ -201,6 +242,7 @@ fn run_checks() -> Vec<Check> {
             }
         };
         out.push(Check {
+            missing_sources: Vec::new(),
             name: "钥匙串访问".into(),
             ok,
             detail,
@@ -213,7 +255,7 @@ fn run_checks() -> Vec<Check> {
     // keys + missing shards
     if let Some(ref c) = cfg {
         let current = config::wechat_version();
-        out.push(Check { name:"微信版本变化".into(), ok:version_matches(&c.wechat_version, &current), detail:if c.wechat_version.is_empty(){"未记录，下次取钥时写入".into()}else if current==c.wechat_version{"版本一致".into()}else{"版本已变化或无法读取".into()}, fix:Some("微信升级可能需重新签名：sudo codesign --force --deep --sign - /Applications/WeChat.app；重启微信后 sudo wx key extract --hook-seconds 90".into()) });
+        out.push(Check { missing_sources: Vec::new(), name:"微信版本变化".into(), ok:version_matches(&c.wechat_version, &current), detail:if c.wechat_version.is_empty(){"未记录，下次取钥时写入".into()}else if current==c.wechat_version{"版本一致".into()}else{"版本已变化或无法读取".into()}, fix:Some("微信升级可能需重新签名：sudo codesign --force --deep --sign - /Applications/WeChat.app；重启微信后 sudo wx key extract --hook-seconds 90".into()) });
         let keys_ok = true;
         let (n_keys, known) = if keys_ok {
             load_known_entries(&c.db_dir)
@@ -221,6 +263,7 @@ fn run_checks() -> Vec<Check> {
             (0, Vec::new())
         };
         out.push(Check {
+            missing_sources: Vec::new(),
             name: "数据库密钥".into(),
             ok: n_keys > 0,
             detail: format!("{n_keys} 个密钥"),
@@ -239,6 +282,7 @@ fn run_checks() -> Vec<Check> {
                 .filter(|m| m.rel.replace('\\', "/").starts_with(prefix))
                 .collect();
             out.push(Check {
+                missing_sources: Vec::new(),
                 name: format!("密钥覆盖/{label}"),
                 ok: n_keys > 0 && group.is_empty(),
                 detail: format!(
@@ -266,6 +310,7 @@ fn run_checks() -> Vec<Check> {
 
         if critical.is_empty() {
             out.push(Check {
+                missing_sources: Vec::new(),
                 name: "关键分片密钥".into(),
                 ok: n_keys > 0,
                 detail: if n_keys > 0 {
@@ -283,6 +328,8 @@ fn run_checks() -> Vec<Check> {
             let total_mb: f64 =
                 critical.iter().map(|m| m.size as f64).sum::<f64>() / (1024.0 * 1024.0);
             out.push(Check {
+                // 必须填入缺失路径：known_key_gap() 据此判断是否只缺公众号/可选库。
+                missing_sources: critical.iter().map(|m| m.rel.clone()).collect(),
                 name: "关键分片密钥".into(),
                 ok: false,
                 detail: format!(
@@ -306,9 +353,15 @@ fn run_checks() -> Vec<Check> {
             });
         }
 
+        if !critical.is_empty() {
+            out.last_mut().unwrap().missing_sources =
+                critical.iter().map(|m| m.rel.clone()).collect();
+        }
+
         if !optional.is_empty() {
             let preview = format_missing_preview(&optional, 4);
             out.push(Check {
+                missing_sources: Vec::new(),
                 name: "旁路库密钥".into(),
                 ok: true, // 不阻断日常查询
                 detail: format!("{} 个可选缺失（如 migrate/*）：{}", optional.len(), preview),
@@ -319,12 +372,18 @@ fn run_checks() -> Vec<Check> {
             });
         }
 
+        if !optional.is_empty() {
+            out.last_mut().unwrap().missing_sources =
+                optional.iter().map(|m| m.rel.clone()).collect();
+        }
+
         // SQLCipher online probe
         if let Some(session_key) = read_key_for(&c.db_dir, "session/session.db") {
             let session_path = c.db_dir.join("session/session.db");
             let online =
                 crate::crypto::sqlcipher::open_encrypted_readonly(&session_path, &session_key);
             out.push(Check {
+                missing_sources: Vec::new(),
                 name: "SQLCipher 在线打开".into(),
                 ok: online.is_ok(),
                 detail: if online.is_ok() {
@@ -342,6 +401,7 @@ fn run_checks() -> Vec<Check> {
         // FTS key
         let fts = read_key_for(&c.db_dir, "message/message_fts.db");
         out.push(Check {
+            missing_sources: Vec::new(),
             name: "message_fts 密钥".into(),
             ok: fts.is_some(),
             detail: if fts.is_some() {
@@ -356,6 +416,7 @@ fn run_checks() -> Vec<Check> {
     // daemon sock
     let sock = config::sock_path();
     out.push(Check {
+        missing_sources: Vec::new(),
         name: "daemon socket".into(),
         ok: sock.exists(),
         detail: if sock.exists() {

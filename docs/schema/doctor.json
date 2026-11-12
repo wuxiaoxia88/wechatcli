@@ -41,6 +41,19 @@
             "null"
           ]
         },
+        "known_key_gap": {
+          "description": "失败仅由已知缺口（公众号分片/可选库缺密钥）导致。",
+          "default": false,
+          "type": "boolean"
+        },
+        "missing_sources": {
+          "description": "缺密钥的库相对路径（仅 `关键分片密钥` 等密钥检查填写）。",
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "name": {
           "type": "string"
         },

@@ -322,7 +322,9 @@ async fn dispatch_query(
                     if critical_missing > 0 {
                         value["meta"]["complete"] = serde_json::json!(false);
                         if let Some(warnings) = value["meta"]["warnings"].as_array_mut() {
-                            warnings.push(serde_json::json!({"code":"missing_key","message":"核心数据库缺少密钥"}));
+                            for source in missing.iter().filter(|m| wx_core::scanner::is_critical_missing_db(&m.rel)) {
+                                warnings.push(serde_json::json!({"code":"missing_key","source":source.rel,"message":"核心数据库缺少密钥"}));
+                            }
                         }
                     }
                     Ok(value)

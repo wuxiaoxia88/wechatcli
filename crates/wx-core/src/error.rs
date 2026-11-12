@@ -15,12 +15,20 @@ impl Error {
             code: code.into(),
             message: message.into(),
             hint: None,
-            details: Value::Null,
+            details: if code == "internal" {
+                serde_json::json!({"cause_kind": "unclassified"})
+            } else {
+                Value::Null
+            },
         }
     }
     pub fn from_anyhow(err: &anyhow::Error) -> Self {
         if let Some(e) = err.downcast_ref::<Self>() {
-            return e.clone();
+            let mut e = e.clone();
+            if e.code == "internal" {
+                e.details = serde_json::json!({"cause_kind": cause_kind(err)});
+            }
+            return e;
         }
         let text = format!("{err:#}");
         let (code, message) = if text.contains("missing_key") {
@@ -32,7 +40,11 @@ impl Error {
         } else {
             ("internal", "查询失败")
         };
-        Self::new(code, message)
+        let mut error = Self::new(code, message);
+        if code == "internal" {
+            error.details = serde_json::json!({"cause_kind": cause_kind(err)});
+        }
+        error
     }
 }
 impl std::fmt::Display for Error {
@@ -41,3 +53,62 @@ impl std::fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+
+// Match typed errors only: Display/Debug may contain SQL, values, names or paths.
+fn cause_kind(err: &anyhow::Error) -> String {
+    if let Some(e) = err.downcast_ref::<rusqlite::Error>() {
+        return match e {
+            rusqlite::Error::InvalidColumnType(index, _, actual) => {
+                format!("InvalidColumnType(index={index},actual={actual:?})")
+            }
+            rusqlite::Error::FromSqlConversionFailure(index, actual, _) => {
+                format!("FromSqlConversionFailure(index={index},actual={actual:?})")
+            }
+            rusqlite::Error::SqliteFailure(e, _) => {
+                format!("SqliteFailure(extended_code={})", e.extended_code)
+            }
+            rusqlite::Error::IntegralValueOutOfRange(index, _) => {
+                format!("IntegralValueOutOfRange(index={index})")
+            }
+            rusqlite::Error::InvalidColumnIndex(_) => "InvalidColumnIndex".into(),
+            rusqlite::Error::InvalidColumnName(_) => "InvalidColumnName".into(),
+            rusqlite::Error::InvalidQuery => "InvalidQuery".into(),
+            rusqlite::Error::QueryReturnedNoRows => "QueryReturnedNoRows".into(),
+            _ => "rusqlite::Error".into(),
+        };
+    }
+    if let Some(e) = err.downcast_ref::<std::io::Error>() {
+        return format!("io::{:?}", e.kind());
+    }
+    "unclassified".into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn typed_cause_is_redacted_through_context() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let err = conn
+            .query_row("SELECT 'PRIVATE_MARKER' AS PRIVATE_COLUMN", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap_err();
+        let err = anyhow::Error::new(err).context("PRIVATE_PATH");
+        let public = Error::from_anyhow(&err);
+        assert_eq!(public.code, "internal");
+        assert_eq!(
+            public.details["cause_kind"],
+            "InvalidColumnType(index=0,actual=Text)"
+        );
+        assert!(!serde_json::to_string(&public).unwrap().contains("PRIVATE"));
+        let err = anyhow::Error::new(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(1),
+            Some("PRIVATE_SQL".into()),
+        ));
+        assert_eq!(
+            Error::from_anyhow(&err).details["cause_kind"],
+            "SqliteFailure(extended_code=1)"
+        );
+    }
+}

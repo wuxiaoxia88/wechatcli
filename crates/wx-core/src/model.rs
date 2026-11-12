@@ -361,11 +361,13 @@ pub struct PostMedia {
     pub thumb_key: Option<String>,
     pub thumb_token: Option<String>,
     pub thumb_enc_idx: Option<String>,
-    pub width: Option<i64>,
-    pub height: Option<i64>,
-    pub total_size: Option<i64>,
+    // 真机：朋友圈 XML 中时长/尺寸可能是小数（如 videoDuration=10.26），
+    // 用 Number 保留整数原样、同时接受小数。
+    pub width: Option<serde_json::Number>,
+    pub height: Option<serde_json::Number>,
+    pub total_size: Option<serde_json::Number>,
     pub video_md5: Option<String>,
-    pub video_duration: Option<i64>,
+    pub video_duration: Option<serde_json::Number>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct Attachment {
@@ -426,6 +428,12 @@ pub struct DoctorCheck {
     pub ok: bool,
     pub detail: String,
     pub fix: Option<String>,
+    /// 缺密钥的库相对路径（仅 `关键分片密钥` 等密钥检查填写）。
+    #[serde(default)]
+    pub missing_sources: Vec<String>,
+    /// 失败仅由已知缺口（公众号分片/可选库缺密钥）导致。
+    #[serde(default)]
+    pub known_key_gap: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -439,4 +447,44 @@ pub struct ForwardItem {
     pub url: Option<String>,
     pub md5: Option<String>,
     pub children: Vec<ForwardItem>,
+}
+
+#[cfg(test)]
+mod post_media_numbers {
+    use super::PostMedia;
+
+    /// 真机回归（2026-11-12）：videoDuration 为小数时整条 sns 查询报 internal。
+    #[test]
+    fn accepts_fractional_and_integer_numbers() {
+        let media: PostMedia = serde_json::from_value(serde_json::json!({
+            "width": 1080, "height": 1920.5, "total_size": 123456, "video_duration": 10.2600002
+        }))
+        .unwrap();
+        assert_eq!(media.width.unwrap().as_i64(), Some(1080));
+        assert_eq!(media.video_duration.unwrap().as_f64(), Some(10.2600002));
+        let out = serde_json::to_value(PostMedia { ..media_default() }).unwrap();
+        assert!(out.is_object());
+    }
+
+    fn media_default() -> PostMedia {
+        serde_json::from_value(serde_json::json!({})).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod doctor_check_fields {
+    /// 真机回归（2026-11-12）：envelope 经 DoctorCheck 转换时丢掉 missing_sources/known_key_gap。
+    #[test]
+    fn envelope_keeps_key_gap_fields() {
+        let out = crate::query::contract::envelope(serde_json::json!({"checks": [{
+            "name": "n", "ok": false, "detail": "", "fix": null,
+            "missing_sources": ["message/biz_message_0.db"], "known_key_gap": true
+        }]}))
+        .unwrap();
+        assert_eq!(
+            out["data"][0]["missing_sources"][0],
+            "message/biz_message_0.db"
+        );
+        assert_eq!(out["data"][0]["known_key_gap"], true);
+    }
 }

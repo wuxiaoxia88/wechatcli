@@ -86,15 +86,17 @@ pub async fn q_biz_articles(
 ) -> Result<Value> {
     let (result, warnings) = observe::capture(async {
         let mut biz_paths = Vec::new();
-        for rel_key in &names.biz_msg_db_keys {
+        for rel_key in message_shards(db, names)
+            .await
+            .iter()
+            .filter(|s| !crate::meta::shard_relevant(s, Some(false)))
+        {
             if let Some(path) = db.get(rel_key).await? {
                 biz_paths.push(path);
             }
         }
         if biz_paths.is_empty() {
-            return Err(anyhow::anyhow!(
-                "无法解密任何 biz_message_*.db，请确认 all_keys.json 包含对应密钥"
-            ));
+            return Err(crate::Error::new("source_not_found", "未发现公众号消息库").into());
         }
 
         // 开启 --unread：从 session.db 拿“公众号 + unread_count>0”的 username 子集，

@@ -641,7 +641,7 @@ mod tests {
     fn writer(root: &std::path::Path, name: &str) -> Connection {
         let c = Connection::open(root.join("message").join(name)).unwrap();
         c.execute_batch(&format!("PRAGMA key=\"x'{KEY}'\"; PRAGMA cipher_page_size=4096; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
-        CREATE TABLE Name2Id(user_name TEXT); INSERT INTO Name2Id VALUES('synthetic_peer');
+        CREATE TABLE Timestamp(timestamp INTEGER); INSERT INTO Timestamp VALUES(1700000000); CREATE TABLE Name2Id(user_name TEXT); INSERT INTO Name2Id VALUES('synthetic_peer');
         CREATE TABLE Msg_{:x}(local_id INTEGER PRIMARY KEY AUTOINCREMENT,server_id INTEGER,sort_seq INTEGER,create_time INTEGER,local_type INTEGER,real_sender_id INTEGER,message_content BLOB,WCDB_CT_message_content INTEGER);",md5::compute("synthetic_peer"))).unwrap();
         c
     }
@@ -683,6 +683,12 @@ mod tests {
                 assert!(page.meta.warnings.is_empty());
             }
         }
+        let error = q_biz_articles(&db, &n, 5, None, None, None, false)
+            .await
+            .unwrap_err();
+        let error = crate::Error::from_anyhow(&error);
+        assert_eq!(error.code, "missing_key");
+        assert_eq!(error.details["source"], "message/biz_message_7.db");
         let mut n = n;
         n.verify_flags.insert("synthetic_verified".into(), 8);
         n.map
@@ -749,11 +755,36 @@ mod tests {
         keys.insert("message/biz_message_9.db".into(), KEY.into());
         db.replace_keys(keys).await;
         for page in [
-            q_unread(&db, &n, 5, None, false, false).await.unwrap(),
-            q_timeline(&db, &n, 5, 0, None, None, None, None, false, false)
+            q_stats(&db, &n, "synthetic_peer", None, None, false, false)
                 .await
                 .unwrap(),
-            q_stats(&db, &n, "synthetic_peer", None, None, false, false)
+            q_attachments(
+                &db,
+                &n,
+                "synthetic_peer",
+                None,
+                5,
+                0,
+                None,
+                None,
+                false,
+                false,
+            )
+            .await
+            .unwrap(),
+        ] {
+            assert!(
+                page["meta"]["warnings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|w| w["source"] != "message/biz_message_9.db"),
+                "{page}"
+            );
+        }
+        for page in [
+            q_unread(&db, &n, 5, None, false, false).await.unwrap(),
+            q_timeline(&db, &n, 5, 0, None, None, None, None, false, false)
                 .await
                 .unwrap(),
         ] {
@@ -1086,6 +1117,7 @@ mod tests {
         let contacts = q_contacts(&n, None, 5).await.unwrap();
         assert_eq!(contacts["data"].as_array().unwrap().len(), 1);
         assert_eq!(contacts["meta"]["complete"], true);
+        std::fs::write(f.root.join("message/biz_message_99.db"), b"synthetic").unwrap();
         let members = q_members(&db, &n, "synthetic@chatroom").await.unwrap();
         assert_eq!(members["data"][0]["username"], "synthetic_peer");
         assert_eq!(members["data"][0]["is_owner"], true);

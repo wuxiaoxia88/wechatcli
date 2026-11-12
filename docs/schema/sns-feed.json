@@ -235,10 +235,9 @@
       "properties": {
         "height": {
           "type": [
-            "integer",
+            "number",
             "null"
-          ],
-          "format": "int64"
+          ]
         },
         "md5": {
           "type": [
@@ -278,10 +277,9 @@
         },
         "total_size": {
           "type": [
-            "integer",
+            "number",
             "null"
-          ],
-          "format": "int64"
+          ]
         },
         "type": {
           "type": [
@@ -315,10 +313,9 @@
         },
         "video_duration": {
           "type": [
-            "integer",
+            "number",
             "null"
-          ],
-          "format": "int64"
+          ]
         },
         "video_md5": {
           "type": [
@@ -328,10 +325,9 @@
         },
         "width": {
           "type": [
-            "integer",
+            "number",
             "null"
-          ],
-          "format": "int64"
+          ]
         }
       }
     },

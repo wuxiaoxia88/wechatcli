@@ -158,6 +158,31 @@ pub async fn q_sns_notifications(
     contract::envelope(value)
 }
 
+// WeChat media metadata may contain decimal dimensions, sizes and durations.
+fn insert_sns_number(out: &mut serde_json::Map<String, Value>, key: &str, raw: Option<String>) {
+    let Some(raw) = raw else {
+        return;
+    };
+    let value = raw
+        .parse::<i64>()
+        .map(serde_json::Number::from)
+        .ok()
+        .or_else(|| {
+            raw.parse::<f64>()
+                .ok()
+                .and_then(serde_json::Number::from_f64)
+        });
+    if let Some(value) = value {
+        out.insert(key.into(), Value::Number(value));
+    } else {
+        observe::warn_source(
+            "sns_invalid_numeric_field",
+            "sns/sns.db",
+            "SnsTimeLine 媒体数字字段无效",
+        );
+    }
+}
+
 pub(crate) fn parse_media_from_timeline(timeline: Node) -> Vec<Value> {
     let Some(media_list) =
         xml_child(timeline, "ContentObject").and_then(|node| xml_child(node, "mediaList"))
@@ -185,31 +210,18 @@ pub(crate) fn parse_media_from_timeline(timeline: Node) -> Vec<Value> {
             insert_media_string(&mut out, "thumb_key", xml_attr(thumb_el, "key"));
             insert_media_string(&mut out, "thumb_token", xml_attr(thumb_el, "token"));
             insert_media_string(&mut out, "thumb_enc_idx", xml_attr(thumb_el, "enc_idx"));
-            insert_media_i64(
-                &mut out,
-                "width",
-                xml_attr(size_el, "width").and_then(|v| v.parse::<i64>().warn_ok()),
-            );
-            insert_media_i64(
-                &mut out,
-                "height",
-                xml_attr(size_el, "height").and_then(|v| v.parse::<i64>().warn_ok()),
-            );
-            insert_media_i64(
-                &mut out,
-                "total_size",
-                xml_attr(size_el, "totalSize").and_then(|v| v.parse::<i64>().warn_ok()),
-            );
+            insert_sns_number(&mut out, "width", xml_attr(size_el, "width"));
+            insert_sns_number(&mut out, "height", xml_attr(size_el, "height"));
+            insert_sns_number(&mut out, "total_size", xml_attr(size_el, "totalSize"));
             insert_media_string(
                 &mut out,
                 "video_md5",
                 xml_text(xml_child(media, "videomd5")),
             );
-            insert_media_i64(
+            insert_sns_number(
                 &mut out,
                 "video_duration",
-                xml_text(xml_child(media, "videoDuration"))
-                    .and_then(|v| v.parse::<i64>().warn_ok()),
+                xml_text(xml_child(media, "videoDuration")),
             );
 
             Value::Object(out)
@@ -262,11 +274,19 @@ pub(crate) fn parse_post_xml_fallback(
 
 pub(crate) fn parse_post_xml(tid: i64, user_name_column: &str, content: &str) -> ParsedPost {
     let Ok(doc) = Document::parse(content) else {
-        observe::warn();
+        observe::warn_source(
+            "sns_unsupported_format",
+            "sns/sns.db",
+            "SnsTimeLine XML 格式不受支持",
+        );
         return parse_post_xml_fallback(tid, user_name_column, content);
     };
     let Some(timeline) = doc.descendants().find(|n| n.has_tag_name("TimelineObject")) else {
-        observe::warn();
+        observe::warn_source(
+            "sns_unsupported_format",
+            "sns/sns.db",
+            "SnsTimeLine XML 格式不受支持",
+        );
         return parse_post_xml_fallback(tid, user_name_column, content);
     };
 
@@ -312,6 +332,35 @@ pub(crate) fn post_to_value(p: ParsedPost, names: &Names) -> Value {
         "media": p.media,
         "location": p.location,
     })
+}
+
+// SQLite storage classes vary across WeChat versions. Never include values in diagnostics.
+fn timeline_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, String, String)> {
+    use rusqlite::types::ValueRef;
+    fn text(value: ValueRef<'_>) -> rusqlite::Result<String> {
+        match value {
+            ValueRef::Integer(n) => Ok(n.to_string()),
+            ValueRef::Text(b) | ValueRef::Blob(b) => {
+                String::from_utf8(b.to_vec()).map_err(|_| rusqlite::Error::InvalidQuery)
+            }
+            ValueRef::Null => Ok(String::new()),
+            _ => Err(rusqlite::Error::InvalidQuery),
+        }
+    }
+    let tid = text(row.get_ref(0)?)?
+        .parse()
+        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+    Ok((tid, text(row.get_ref(1)?)?, text(row.get_ref(2)?)?))
+}
+
+fn warn_timeline_rows(count: usize) {
+    if count > 0 {
+        observe::warn_source(
+            "sns_column_type_mismatch",
+            "sns/sns.db",
+            &format!("无法转换的行数: {count}"),
+        );
+    }
 }
 
 fn validate_timeline(conn: &Connection) -> Result<()> {
@@ -361,12 +410,9 @@ pub async fn q_sns_feed(
         validate_timeline(&conn)?;
         let sql = "SELECT tid, user_name, content FROM SnsTimeLine ORDER BY tid DESC";
         let mut stmt = conn.prepare(sql).inspect_err(|_|observe::warn())?;
-        let rows = stmt.query_map([], |row| Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, Option<String>>(1).warn_default().unwrap_or_default(),
-            row.get::<_, Option<String>>(2).warn_default().unwrap_or_default(),
-        )))?;
+        let rows = stmt.query_map([], timeline_row)?;
 
+        let mut failed_rows = 0usize;
         let mut scanned = 0usize;
         let mut out: Vec<ParsedPost> = Vec::new();
         for row in rows {
@@ -379,7 +425,7 @@ pub async fn q_sns_feed(
                 );
                 break;
             }
-            let (tid, uname, content) = row?;
+            let (tid, uname, content) = match row { Ok(fields) => fields, Err(_) => { failed_rows += 1; continue; } };
             let p = parse_post_xml(tid, &uname, &content);
             if let Some(u) = user_uname.as_ref() { if &p.author_username != u { continue; } }
             if let Some(s) = since { if p.create_time < s { continue; } }
@@ -388,6 +434,7 @@ pub async fn q_sns_feed(
         }
         // tid DESC 不严格等于 createTime DESC（不同账号 tid 生成算法不同），
         // 所以要先收齐全部匹配的、按 create_time 排序，再 truncate —— 否则会丢帖。
+        warn_timeline_rows(failed_rows);
         out.sort_by_key(|p| std::cmp::Reverse(p.create_time));
         out.truncate(limit);
         Ok::<_, anyhow::Error>(out)
@@ -443,15 +490,12 @@ pub async fn q_sns_search(
         let conn = path2.open()?;
         validate_timeline(&conn)?;
         let sql = "SELECT tid, user_name, content FROM SnsTimeLine \
-                   WHERE content LIKE ? ESCAPE '\\' ORDER BY tid DESC";
+                   WHERE CAST(content AS TEXT) LIKE ? ESCAPE '\\' ORDER BY tid DESC";
         let mut stmt = conn.prepare(sql).inspect_err(|_|observe::warn())?;
-        let rows = stmt.query_map([&like_pattern], |row| Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, Option<String>>(1).warn_default().unwrap_or_default(),
-            row.get::<_, Option<String>>(2).warn_default().unwrap_or_default(),
-        )))?;
+        let rows = stmt.query_map([&like_pattern], timeline_row)?;
 
         let needle = keyword_owned.to_lowercase();
+        let mut failed_rows = 0usize;
         let mut scanned = 0usize;
         let mut out: Vec<ParsedPost> = Vec::new();
         for row in rows {
@@ -464,7 +508,7 @@ pub async fn q_sns_search(
                 );
                 break;
             }
-            let (tid, uname, content) = row?;
+            let (tid, uname, content) = match row { Ok(fields) => fields, Err(_) => { failed_rows += 1; continue; } };
             let desc = extract_xml_text(&content, "contentDesc").warn_default();
             if !desc.to_lowercase().contains(&needle) { continue; }
 
@@ -474,6 +518,7 @@ pub async fn q_sns_search(
             if let Some(u) = until { if p.create_time > u { continue; } }
             out.push(p);
         }
+        warn_timeline_rows(failed_rows);
         out.sort_by_key(|p| std::cmp::Reverse(p.create_time));
         out.truncate(limit);
         Ok::<_, anyhow::Error>(out)
@@ -519,11 +564,123 @@ mod feed_tests {
         };
         let page = q_sns_feed(&db, &names, 5, None, None, None).await.unwrap();
         assert_eq!(page["data"].as_array().unwrap().len(), 1);
+        conn.execute_batch(
+            "DROP TABLE SnsTimeLine; CREATE TABLE SnsTimeLine(tid,user_name,content);",
+        )
+        .unwrap();
+        let xml = "<TimelineObject><createTime>1</createTime><contentDesc>synthetic</contentDesc></TimelineObject>";
+        for tid in [
+            rusqlite::types::Value::Text("2".into()),
+            rusqlite::types::Value::Blob(b"3".to_vec()),
+            rusqlite::types::Value::Null,
+        ] {
+            conn.execute(
+                "INSERT INTO SnsTimeLine VALUES(?1,NULL,?2)",
+                rusqlite::params![tid, xml.as_bytes()],
+            )
+            .unwrap();
+        }
+        conn.execute("INSERT INTO SnsTimeLine VALUES(4,5,NULL)", [])
+            .unwrap();
+        let stats = sns_diagnostics(&conn).await.unwrap();
+        assert_eq!(stats["column_storage_types"]["tid"]["text"], 1);
+        assert_eq!(stats["column_storage_types"]["tid"]["blob"], 1);
+        assert_eq!(stats["column_storage_types"]["tid"]["null"], 1);
+        assert_eq!(
+            stats["failed_rows_by_category"]["sns_column_type_mismatch"],
+            1
+        );
+        for page in [
+            q_sns_feed(&db, &names, 10, None, None, None).await.unwrap(),
+            q_sns_search(&db, &names, "synthetic", 10, None, None, None)
+                .await
+                .unwrap(),
+        ] {
+            assert!(page["data"].as_array().unwrap().len() >= 2);
+            assert!(page.to_string().contains("sns_column_type_mismatch"));
+        }
         conn.execute_batch("DROP TABLE SnsTimeLine; CREATE TABLE SnsTimeLine(unexpected TEXT);")
             .unwrap();
         let err = q_sns_feed(&db, &names, 5, None, None, None)
             .await
             .unwrap_err();
         assert_eq!(crate::Error::from_anyhow(&err).code, "schema_mismatch");
+    }
+}
+
+/// Count-only local diagnostic. No row identifiers or content leave this function.
+pub async fn sns_diagnostics(conn: &Connection) -> Result<Value> {
+    validate_timeline(conn)?;
+    let columns = conn
+        .prepare("PRAGMA table_info(SnsTimeLine)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut storage_types = serde_json::Map::new();
+    for column in columns {
+        let quoted = column.replace('"', "\"\"");
+        let sql = format!(
+            "SELECT typeof(\"{quoted}\"), COUNT(*) FROM SnsTimeLine GROUP BY typeof(\"{quoted}\")"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let distribution = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()?;
+        storage_types.insert(column, serde_json::to_value(distribution)?);
+    }
+    let mut stmt = conn.prepare("SELECT tid, user_name, content FROM SnsTimeLine")?;
+    let mut rows = stmt.query([])?;
+    let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    let mut total = 0usize;
+    while let Some(row) = rows.next()? {
+        total += 1;
+        match timeline_row(row) {
+            Ok((tid, user, content)) => {
+                let (_, warnings) =
+                    observe::capture(async { parse_post_xml(tid, &user, &content) }).await;
+                let codes = warnings
+                    .into_iter()
+                    .map(|w| w.code)
+                    .collect::<std::collections::BTreeSet<_>>();
+                for code in codes {
+                    *counts.entry(code).or_default() += 1;
+                }
+            }
+            _ => {
+                *counts.entry("sns_column_type_mismatch".into()).or_default() += 1;
+            }
+        }
+    }
+    Ok(
+        json!({"table":"SnsTimeLine", "rows":total,"failed_rows_by_category":counts,"column_storage_types":storage_types}),
+    )
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+    #[tokio::test]
+    async fn decimal_media_metadata_is_supported() {
+        let (media, warnings) = observe::capture(async {
+            parse_post_media(r#"<TimelineObject><ContentObject><mediaList><media><size width="1080.0" height="720.5" totalSize="123.0"/><videoDuration>1.5</videoDuration></media></mediaList></ContentObject></TimelineObject>"#)
+        }).await;
+        assert!(warnings.is_empty());
+        assert_eq!(media[0]["video_duration"], 1.5);
+        assert_eq!(media[0]["height"], 720.5);
+    }
+    #[tokio::test]
+    async fn unsupported_xml_is_specific_and_counted_without_content() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE SnsTimeLine(tid INTEGER,user_name TEXT,content TEXT); INSERT INTO SnsTimeLine VALUES(1,'synthetic','broken'),(2,'','<TimelineObject><createTime>1</createTime></TimelineObject>');").unwrap();
+        let stats = sns_diagnostics(&conn).await.unwrap();
+        assert_eq!(stats["rows"], 2);
+        assert_eq!(stats["column_storage_types"]["tid"]["integer"], 2);
+        assert_eq!(stats["column_storage_types"]["content"]["text"], 2);
+        assert_eq!(
+            stats["failed_rows_by_category"]["sns_unsupported_format"],
+            1
+        );
+        assert!(!stats.to_string().contains("broken"));
     }
 }

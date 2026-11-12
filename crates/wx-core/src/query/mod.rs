@@ -160,6 +160,18 @@ pub(crate) fn current_unknown_shards(db: &DbCache, names: &Names) -> Vec<String>
         .collect()
 }
 
+pub(crate) fn chat_unknown_shards(db: &DbCache, names: &Names, username: &str) -> Vec<String> {
+    current_unknown_shards(db, names)
+        .into_iter()
+        .filter(|s| {
+            crate::meta::shard_relevant(
+                s,
+                Some(chat_type_of(username, names) == "official_account"),
+            )
+        })
+        .collect()
+}
+
 pub(crate) fn meta_for_shards(
     scanned: usize,
     shards: &[MessageShard],
@@ -450,7 +462,16 @@ pub(crate) async fn find_msg_shards(
     }
 
     let mut meta_file = super::shard_meta::load();
-    let keys = message_shards(db, names).await;
+    let keys = message_shards(db, names)
+        .await
+        .into_iter()
+        .filter(|s| {
+            crate::meta::shard_relevant(
+                s,
+                Some(chat_type_of(username, names) == "official_account"),
+            )
+        })
+        .collect::<Vec<_>>();
     let ordered = super::shard_meta::sort_rel_keys_by_mtime(db.db_dir(), &keys);
 
     let mut scanned = 0usize;
@@ -1751,16 +1772,6 @@ pub(crate) fn insert_media_string(
 ) {
     if let Some(value) = value {
         out.insert(key.to_string(), Value::String(value));
-    }
-}
-
-pub(crate) fn insert_media_i64(
-    out: &mut serde_json::Map<String, Value>,
-    key: &str,
-    value: Option<i64>,
-) {
-    if let Some(value) = value {
-        out.insert(key.to_string(), Value::from(value));
     }
 }
 

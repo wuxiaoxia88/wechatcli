@@ -278,6 +278,11 @@ impl Response {
     }
 
     pub fn from_error(e: &anyhow::Error) -> Self {
+        // 仅本机排障：前台运行 daemon 且显式设置 WX_DEBUG_ERRORS 时，把完整错误链写到 stderr。
+        // 后台 daemon 的 stderr 不落盘；绝不写日志或 stdout。
+        if std::env::var_os("WX_DEBUG_ERRORS").is_some() {
+            eprintln!("[debug-error] {e:#}");
+        }
         Self {
             ok: false,
             error: Some(wx_core::Error::from_anyhow(e)),
@@ -286,6 +291,20 @@ impl Response {
     }
 
     pub fn to_json_line(&self) -> anyhow::Result<String> {
+        if let Some(error) = &self.error {
+            if error.code == "internal" {
+                let category = error
+                    .details
+                    .get("cause_kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unclassified");
+                // cause_kind is generated from typed error metadata, never Display/Debug.
+                wx_core::disk::event(
+                    "daemon",
+                    format_args!("[daemon] internal cause_kind={category}"),
+                );
+            }
+        }
         let s = serde_json::to_string(self)?;
         Ok(s + "\n")
     }
