@@ -194,12 +194,19 @@ pub fn missing_encrypted_dbs(db_dir: &Path, known: &[KeyEntry]) -> Vec<String> {
 
 /// 列出缺失密钥的加密 DB，附大小；**聊天分片优先**，其次按 size 降序。
 pub fn list_missing_encrypted_dbs(db_dir: &Path, known: &[KeyEntry]) -> Vec<MissingDb> {
-    let known_names: std::collections::HashSet<&str> =
-        known.iter().map(|e| e.db_name.as_str()).collect();
+    let paths = known.iter().map(|e| e.db_name.clone()).collect();
+    list_missing_encrypted_db_paths(db_dir, &paths)
+}
+
+/// Coverage may come from Keychain path metadata when sudo cannot read key values.
+pub fn list_missing_encrypted_db_paths(
+    db_dir: &Path,
+    known: &std::collections::BTreeSet<String>,
+) -> Vec<MissingDb> {
     let mut out: Vec<MissingDb> = collect_db_salts(db_dir)
         .into_iter()
         .map(|(_, name)| name)
-        .filter(|name| !known_names.contains(name.as_str()))
+        .filter(|name| !known.contains(name.as_str()))
         .map(|rel| {
             let size =
                 std::fs::metadata(db_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)))
@@ -732,6 +739,13 @@ mod tests {
         assert_eq!(miss.len(), 2);
         assert_eq!(miss[0].rel, "message/message_1.db");
         assert_eq!(miss[1].rel, "migrate/unspportmsg.db");
+        let paths = std::collections::BTreeSet::from([
+            "message/message_1.db".into(),
+            "message/message_2.db".into(),
+        ]);
+        let missing = list_missing_encrypted_db_paths(&dir, &paths);
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].rel, "migrate/unspportmsg.db");
         fs::remove_dir_all(&dir).ok();
     }
 

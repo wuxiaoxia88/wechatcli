@@ -92,13 +92,18 @@ fn save(store: &impl KeyStore, db_dir: &Path, keys: BTreeMap<String, String>) ->
     let bytes = serde_json::to_vec(&Bundle {
         version: 1,
         wechat_version: crate::config::wechat_version(),
-        keys,
+        keys: keys.clone(),
     })?;
     let name = account_hash(db_dir);
     store.set(&name, &bytes)?;
     if store.get(&name)?.as_deref() != Some(bytes.as_slice()) {
         bail!("Keychain 读回校验失败")
     }
+    crate::config::update_key_paths(
+        &crate::config::cli_dir().join("config.json"),
+        db_dir,
+        keys.into_keys().collect(),
+    )?;
     Ok(())
 }
 pub fn read_all(store: &impl KeyStore, db_dir: &Path) -> Result<BTreeMap<String, String>> {
@@ -242,6 +247,8 @@ pub fn startup() -> Result<()> {
         &cfg.db_dir,
         &crate::config::cli_dir().join("pending_keys.json"),
     )?;
+    let keys = read_all(&Keychain, &cfg.db_dir)?;
+    crate::config::update_key_paths(&cfg_path, &cfg.db_dir, keys.into_keys().collect())?;
     Ok(())
 }
 pub fn load_keys(db_dir: &Path) -> Result<BTreeMap<String, String>> {

@@ -115,7 +115,7 @@ pub fn cmd_key_list(json: bool, show_secrets: bool) -> Result<()> {
             }
             println!(
                 "补齐：{}\n\
-                 等待期间在微信中打开相关聊天。",
+                 已打开的数据库不会触发 hook；请在微信登录界面启动提取，再登录。",
                 config::RECOMMENDED_KEY_EXTRACT
             );
         } else if !missing.is_empty() {

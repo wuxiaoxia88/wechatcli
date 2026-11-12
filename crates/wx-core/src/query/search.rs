@@ -18,6 +18,7 @@ pub async fn q_search(
         chats,
         Some(keyword),
         page::PageOptions {
+            global_scope: false,
             limit,
             offset: 0,
             since,

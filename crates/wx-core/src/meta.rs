@@ -149,6 +149,14 @@ pub fn discover_unknown_shards(db_dir: &Path, known: &[String]) -> Vec<String> {
     unknown
 }
 
+/// Central relevance rule: None denotes a global query or ingest status.
+pub fn shard_relevant(shard: &str, official_scope: Option<bool>) -> bool {
+    let normalized = shard.replace('\\', "/");
+    let file = normalized.rsplit('/').next().unwrap_or(&normalized);
+    let official = file.starts_with("biz_message_") && is_message_shard(file);
+    !official || official_scope.unwrap_or(true)
+}
+
 pub fn is_message_shard(file_name: &str) -> bool {
     file_name
         .strip_prefix("message_")

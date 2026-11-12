@@ -229,7 +229,7 @@ pub fn scan_keys_with_options(
     if auto_hook && hook_seconds > 0 && !still_missing.is_empty() {
         eprintln!(
             "仍有 {} 个数据库未匹配密钥，启动 LLDB hook {}s…\n\
-             请在此期间切换到微信：滚动聊天列表、打开几个会话/历史记录，\n\
+             已打开的数据库不会触发 hook；请在微信登录界面启动提取，再登录，\n\
              以触发冷分片 DB 的解密（message_N.db 等）。",
             still_missing.len(),
             hook_seconds
@@ -277,7 +277,7 @@ pub fn scan_keys_with_options(
         bail!(
             "未能提取任何密钥。请从本机 Terminal 运行：\n\
              {}\n\
-             等待期间在微信中打开/滚动相关聊天以触发冷分片加载。\n\
+             已打开的数据库不会触发 hook；请在微信登录界面启动提取，再登录。\n\
              SIP 无需关闭；不要预先 ad-hoc 重签官方包。",
             crate::config::RECOMMENDED_KEY_EXTRACT_HINT
         );

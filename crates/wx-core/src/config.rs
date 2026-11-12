@@ -8,7 +8,7 @@ pub const RECOMMENDED_KEY_EXTRACT: &str = "sudo wx key extract --hook-seconds 90
 
 /// 带冷分片操作说明的完整提示（一行或多行均可嵌入）。
 pub const RECOMMENDED_KEY_EXTRACT_HINT: &str =
-    "sudo wx key extract --hook-seconds 90（等待期间在微信中打开相关聊天以捕获冷分片密钥）";
+    "sudo wx key extract --hook-seconds 90（已打开的数据库不会触发 hook；请在微信登录界面启动提取，再登录以捕获密钥）";
 
 #[cfg(test)]
 mod recommended_cmd_tests {
@@ -29,6 +29,8 @@ mod recommended_cmd_tests {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
+    #[serde(default)]
+    pub key_paths: Vec<String>,
     #[serde(default)]
     pub wechat_version: String,
     #[serde(default)]
@@ -116,7 +118,15 @@ pub fn load_config() -> Result<Config> {
             "invalid sync config: journal_limit/tail_rows must be positive, poll_ms >= 200"
         );
     }
+    let key_paths: Vec<String> = raw
+        .get("key_paths")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
+    validate_key_paths(&key_paths)?;
     Ok(Config {
+        key_paths,
         sync,
         wechat_version: raw
             .get("wechat_version")
@@ -566,4 +576,82 @@ pub fn detect_db_dir_checked() -> Result<PathBuf> {
     check_container()?;
     auto_detect_db_dir()
         .context("没有找到已登录账号的 db_storage；请登录微信，或配置 config.json 的 db_dir")
+}
+
+/// Store paths only, scoped to the configured account. Never store key values.
+pub fn update_key_paths(path: &Path, db_dir: &Path, paths: Vec<String>) -> Result<()> {
+    validate_key_paths(&paths)?;
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut raw: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    if raw.get("db_dir").and_then(|v| v.as_str()).map(Path::new) != Some(db_dir) {
+        return Ok(());
+    }
+    let mut paths = paths;
+    paths.sort();
+    paths.dedup();
+    let value = serde_json::json!(paths);
+    if raw.get("key_paths") != Some(&value) {
+        raw["key_paths"] = value;
+        crate::disk::atomic_write(path, serde_json::to_vec_pretty(&raw)?)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod key_paths_tests {
+    use super::*;
+    #[test]
+    fn index_contains_only_relative_paths_and_preserves_account_and_config() {
+        let root = std::env::temp_dir().join(format!("wx-m3c-paths-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("config.json");
+        let db = Path::new("/synthetic/account/db_storage");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({"db_dir":db,"sync":{"poll_ms":1500}})).unwrap(),
+        )
+        .unwrap();
+        update_key_paths(
+            &path,
+            db,
+            vec!["message/message_0.db".into(), "contact/contact.db".into()],
+        )
+        .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&before).unwrap();
+        assert_eq!(
+            raw["key_paths"],
+            serde_json::json!(["contact/contact.db", "message/message_0.db"])
+        );
+        assert_eq!(raw["sync"]["poll_ms"], 1500);
+        for invalid in [
+            "/absolute.db",
+            "../escape.db",
+            "message/../bad.db",
+            "C:/bad.db",
+        ] {
+            assert!(update_key_paths(&path, db, vec![invalid.into()]).is_err());
+        }
+        update_key_paths(&path, Path::new("/synthetic/other/db_storage"), vec![]).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+fn validate_key_paths(paths: &[String]) -> Result<()> {
+    for rel in paths {
+        anyhow::ensure!(
+            !rel.is_empty()
+                && !rel.contains('\\')
+                && !rel.contains(':')
+                && !Path::new(rel).is_absolute()
+                && rel
+                    .split('/')
+                    .all(|s| !s.is_empty() && s != ".." && s != "."),
+            "数据库相对路径无效"
+        );
+    }
+    Ok(())
 }

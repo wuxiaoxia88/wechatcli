@@ -58,6 +58,7 @@ pub(crate) fn chat_ref(username: &str, names: &Names) -> model::ChatRef {
 }
 #[derive(Default)]
 pub struct PageOptions<'a> {
+    pub global_scope: bool,
     pub limit: usize,
     pub offset: usize,
     pub since: Option<i64>,
@@ -121,6 +122,11 @@ async fn messages_page_inner(
             next_cursor: None,
         });
     }
+    let official_scope = (chats_were_specified && !opts.global_scope).then(|| {
+        usernames
+            .iter()
+            .any(|u| chat_type_of(u, names) == "official_account")
+    });
     usernames.sort();
     let scope = format!(
         "{:x}",
@@ -138,7 +144,10 @@ async fn messages_page_inner(
     if std::fs::read_dir(db.db_dir().join("message")).is_err() {
         meta.warn("source_discovery_failed", None, "消息分片目录不可读");
     }
-    for source in current_unknown_shards(db, names) {
+    for source in current_unknown_shards(db, names)
+        .into_iter()
+        .filter(|s| crate::meta::shard_relevant(s, official_scope))
+    {
         meta.warn(
             "missing_key",
             Some(source),
@@ -147,7 +156,11 @@ async fn messages_page_inner(
     }
     let mut messages = Vec::new();
     let cap = opts.offset.saturating_add(opts.limit).saturating_add(1);
-    for rel in &message_shards(db, names).await {
+    for rel in message_shards(db, names)
+        .await
+        .iter()
+        .filter(|s| crate::meta::shard_relevant(s, official_scope))
+    {
         let conn = match db.open_query_conn(rel).await {
             Ok(Some((c, _))) => c,
             Ok(None) => {
@@ -661,16 +674,36 @@ mod tests {
             limit: 10,
             ..Default::default()
         };
-        let partial = messages_page(&db, &n, Some(vec!["synthetic_peer".into()]), None, opts())
-            .await
-            .unwrap();
-        assert!(!partial.meta.complete);
-        assert!(partial
-            .meta
-            .warnings
-            .iter()
-            .any(|w| w.code == "missing_key"
-                && w.source.as_deref() == Some("message/biz_message_7.db")));
+        for chat in ["synthetic_peer", "synthetic_group@chatroom"] {
+            for keyword in [None, Some("synthetic")] {
+                let page = messages_page(&db, &n, Some(vec![chat.into()]), keyword, opts())
+                    .await
+                    .unwrap();
+                assert!(page.meta.complete, "{:?}", page.meta.warnings);
+                assert!(page.meta.warnings.is_empty());
+            }
+        }
+        let mut n = n;
+        n.verify_flags.insert("synthetic_verified".into(), 8);
+        n.map
+            .insert("synthetic_verified".into(), "synthetic verified".into());
+        for scope in [
+            None,
+            Some(vec!["gh_synthetic".into()]),
+            Some(vec!["synthetic_verified".into()]),
+        ] {
+            for keyword in [None, Some("synthetic")] {
+                let page = messages_page(&db, &n, scope.clone(), keyword, opts())
+                    .await
+                    .unwrap();
+                assert!(!page.meta.complete);
+                assert!(page
+                    .meta
+                    .warnings
+                    .iter()
+                    .any(|w| w.source.as_deref() == Some("message/biz_message_7.db")));
+            }
+        }
         db.replace_keys(
             n.msg_db_keys
                 .iter()
@@ -680,9 +713,7 @@ mod tests {
                 .collect(),
         )
         .await;
-        let merged = messages_page(&db, &n, Some(vec!["synthetic_peer".into()]), None, opts())
-            .await
-            .unwrap();
+        let merged = messages_page(&db, &n, None, None, opts()).await.unwrap();
         assert!(merged.meta.complete, "{:?}", merged.meta.warnings);
         assert_eq!(merged.data.len(), 2);
         assert_eq!(merged.data[0].key.shard, "biz_message_7");

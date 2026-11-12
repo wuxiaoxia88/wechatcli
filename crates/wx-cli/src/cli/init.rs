@@ -35,6 +35,14 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
         );
     }
 
+    let mut known_paths: std::collections::BTreeSet<String> =
+        existing_entries.iter().map(|e| e.db_name.clone()).collect();
+    if let Ok(cfg) = config::load_config() {
+        if cfg.db_dir == db_dir {
+            known_paths.extend(cfg.key_paths);
+        }
+    }
+
     // Step 2: 扫描密钥
     println!("扫描加密密钥…");
     let mut opts = ScanOptions {
@@ -49,14 +57,14 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
     // scan 内部已合并 known；再 merge 一次保证兜底
     let entries = scanner::merge_key_entries(&scanned, &existing_entries);
 
-    if entries.is_empty() {
+    if entries.is_empty() && known_paths.is_empty() {
         bail!(
             "没有任何候选 key 能解密所选数据目录中的数据库，已保留现有配置和 key 文件。\n\
              当前数据目录: {}\n\
              如果本机登录过多个微信账号，请确认该目录属于当前正在运行的账号；\
              退出其他账号并让当前账号产生一条新消息后，再运行：\n\
              {}\n\
-             冷分片（久未打开的 message_N.db）同一命令，等待期间滚动/打开对应会话。",
+             冷分片（久未打开的 message_N.db）同一命令，已打开的数据库不会触发 hook；请在微信登录界面启动提取，再登录。",
             db_dir.display(),
             config::RECOMMENDED_KEY_EXTRACT
         );
@@ -91,13 +99,21 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
         let keys = wx_core::keystore::parse_keys(&serde_json::Value::Object(keys_json))?;
         wx_core::keystore::write_all(&wx_core::keystore::Keychain, &db_dir, &keys)?;
     }
+    let new_count = entries
+        .iter()
+        .filter(|e| !known_paths.contains(&e.db_name))
+        .count();
     println!(
-        "成功保存 {} 个数据库密钥（本次新匹配 {}）",
-        entries.len(),
-        scanned.len()
+        "本次新获得 {} 个密钥；已有 {} 个密钥（路径索引，sudo 下未验证）",
+        new_count,
+        known_paths.len()
     );
-
-    let missing = scanner::list_missing_encrypted_dbs(&db_dir, &entries);
+    if new_count == 0 {
+        println!("本次未获得新密钥");
+    }
+    known_paths.extend(entries.iter().map(|e| e.db_name.clone()));
+    let missing = scanner::list_missing_encrypted_db_paths(&db_dir, &known_paths);
+    println!("仍缺少 {} 个数据库密钥", missing.len());
     let critical: Vec<_> = missing
         .iter()
         .filter(|m| scanner::is_critical_missing_db(&m.rel))
@@ -122,7 +138,7 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
         if !critical.is_empty() {
             println!(
                 "补齐关键分片：{}\n\
-                 等待期间请在微信中打开相关聊天/滚动历史，触发冷分片加载。",
+                 已打开的数据库不会触发 hook；请在微信登录界面启动提取，再登录。",
                 config::RECOMMENDED_KEY_EXTRACT
             );
         }
@@ -139,6 +155,7 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
             }
         }
     }
+    cfg.insert("key_paths".into(), json!(known_paths));
     cfg.insert("wechat_version".into(), json!(config::wechat_version()));
     cfg.insert("db_dir".into(), json!(db_dir.to_string_lossy()));
     cfg.entry("keys_file".into())

@@ -107,3 +107,11 @@ JSON 错误在 stdout 输出 `{"error":{"code":"...","message":"中文说明","h
 未知字段或未知 kind 应兼容处理，保留 raw。schema 见 `docs/schema/`。涉及真实库、Keychain 和 Unix socket 的验收由本机执行；不要尝试绕过沙箱限制。
 
 同步事件的 `revoked: true` 表示该稳定键已撤回（journal 中有撤回事件，或实时源行已标记撤回）。原 `message` 事件回放也会带此标记，Agent 应删除或标记原消息；系统消息没有发送人时不会产生 `sender_unknown`，普通消息仍保留该诊断。
+
+## 公众号分片缺失的完整性语义
+
+`biz_message_N.db` 仅影响公众号会话和全局查询（无 `--in` 的 search、timeline、stats、unread）。私聊/群聊的 history 和指定会话 search 不因公众号分片缺钥而报不完整；普通 `message_N.db` 缺失仍影响所有会话。
+
+`sync status` 保留具体公众号分片的失败状态。若 `sync pull` 批次没有公众号事件，公众号分片不可读只产生一条 `official_accounts_not_synced` 非阻断提示，不单独令 `complete=false`：**official-account messages are not synced（公众号消息未同步）**。这不表示公众号同步完整；请通过 `sync status` 检查。包含公众号事件的批次仍报告相关失败。
+
+取钥时，已打开的数据库不会再次触发 hook；需要捕获时，请在微信登录界面启动提取，再登录。工具不会自动重启微信。`config.json.key_paths` 只记录已有密钥的相对数据库路径；sudo 无法访问登录钥匙串时以此辅助汇总，路径索引不代表密钥已重新校验。

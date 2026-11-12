@@ -483,6 +483,32 @@ impl Sync {
         };
         self.check_floor(seq)?;
         let rows:Vec<(i64,String,String,String,i64)>=self.state.conn.prepare("SELECT seq,event_name,shard,tbl,local_id FROM journal_read WHERE account_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3")?.query_map(params![self.state.account,seq,limit],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?.collect::<rusqlite::Result<_>>()?;
+        let official_batch = rows.iter().any(|(_, _, shard, table, _)| {
+            !crate::meta::shard_relevant(shard, Some(false))
+                || names
+                    .md5_to_uname
+                    .get(table.trim_start_matches("Msg_"))
+                    .is_some_and(|u| crate::query::chat_type_of(u, names) == "official_account")
+        });
+        if !official_batch {
+            meta.warnings.retain(|w| {
+                w.source
+                    .as_deref()
+                    .is_none_or(|s| crate::meta::shard_relevant(s, Some(false)))
+            });
+            meta.complete = meta.warnings.is_empty();
+            if self
+                .statuses
+                .iter()
+                .any(|(s, status)| status != "ok" && !crate::meta::shard_relevant(s, Some(false)))
+            {
+                meta.warnings.push(crate::model::Warning {
+                    code: "official_accounts_not_synced".into(),
+                    source: None,
+                    message: "公众号消息未同步；详情见 sync status".into(),
+                });
+            }
+        }
         let mut data = vec![];
         let mut next = seq;
         for (seq, event, shard, table, local_id) in rows {
@@ -821,6 +847,33 @@ mod tests {
         out
     }
     #[tokio::test]
+    async fn business_failure_is_status_error_but_one_nonblocking_pull_notice() {
+        let (f, db, mut s) = setup().await;
+        std::fs::write(
+            f.root.join("message/biz_message_1.db"),
+            b"synthetic encrypted db",
+        )
+        .unwrap();
+        s.poll(&db).await.unwrap();
+        assert_eq!(s.status().unwrap()["meta"]["complete"], false);
+        let cursor = s.cursor(s.state.head().unwrap()).unwrap();
+        let page = s
+            .pull(&db, &names(), None, Some(&cursor), 10)
+            .await
+            .unwrap();
+        assert!(page.meta.complete);
+        assert_eq!(page.meta.warnings.len(), 1);
+        assert_eq!(page.meta.warnings[0].code, "official_accounts_not_synced");
+        s.statuses
+            .insert("message/message_9.db".into(), "missing_key".into());
+        let page = s
+            .pull(&db, &names(), None, Some(&cursor), 10)
+            .await
+            .unwrap();
+        assert!(!page.meta.complete);
+    }
+
+    #[tokio::test]
     async fn revoke_once_restart_new_table_shard_reset_and_missing_key() {
         let (f, db, mut s) = setup().await;
         let w = writer(&f);
@@ -1002,6 +1055,22 @@ mod tests {
             format!("{:x}", md5::compute("synthetic_chat")),
             "synthetic_chat".into(),
         );
+        s.statuses
+            .insert("message/biz_message_4.db".into(), "missing_key".into());
+        let private = s.pull(&db, &n, None, Some(&zero), 1).await.unwrap();
+        assert_eq!(private.data.len(), 1);
+        assert!(private.meta.complete);
+        assert_eq!(private.meta.warnings.len(), 1);
+        n.verify_flags.insert("synthetic_chat".into(), 8);
+        let official = s.pull(&db, &n, None, Some(&zero), 1).await.unwrap();
+        assert!(!official.meta.complete);
+        assert!(official
+            .meta
+            .warnings
+            .iter()
+            .any(|w| w.source.as_deref() == Some("message/biz_message_4.db")));
+        n.verify_flags.clear();
+        s.statuses.remove("message/biz_message_4.db");
         // Live revocation is visible even before ingest detects it.
         let a = s.pull(&db, &n, None, Some(&zero), 1).await.unwrap();
         assert!(a.data[0].revoked);

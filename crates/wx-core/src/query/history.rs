@@ -33,6 +33,7 @@ pub async fn q_history(
             Some(vec![chat.into()]),
             None,
             page::PageOptions {
+                global_scope: false,
                 limit,
                 offset,
                 since,

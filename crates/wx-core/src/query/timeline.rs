@@ -33,6 +33,7 @@ pub async fn q_timeline(
         Some(chats),
         None,
         page::PageOptions {
+            global_scope: true,
             limit,
             offset,
             since,

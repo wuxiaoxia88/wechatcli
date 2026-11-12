@@ -287,6 +287,7 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
                 Some(vec![chat]),
                 None,
                 query::page::PageOptions {
+                    global_scope: false,
                     limit,
                     offset,
                     since,
@@ -318,6 +319,7 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
                 chats,
                 Some(&keyword),
                 query::page::PageOptions {
+                    global_scope: false,
                     limit,
                     offset: 0,
                     since,
