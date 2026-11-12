@@ -417,7 +417,7 @@ pub(crate) fn make_message(
     } else {
         id2u.get(&real_sender).cloned().unwrap_or_default()
     };
-    if sender.is_empty() {
+    if sender.is_empty() && !matches!(crate::parse::type_code(local_type), 10000 | 10002) {
         meta.warn(
             "sender_unknown",
             Some(format!("{shard}:{table}:{local_id}")),

@@ -27,7 +27,6 @@ struct Row {
     shard: String,
     table: String,
     id: i64,
-    server: i64,
     time: i64,
     sort: i64,
     typ: i64,
@@ -74,7 +73,8 @@ impl Sync {
     pub async fn baseline(&mut self, db: &DbCache, days: Option<u32>) -> Result<()> {
         self.state.reset_all()?;
         self.stamps.clear();
-        self.ingest(db, days).await
+        self.ingest(db, days).await?;
+        self.state.checkpoint()
     }
     async fn ingest(&mut self, db: &DbCache, backfill: Option<u32>) -> Result<()> {
         let baseline: bool = self.state.conn.query_row(
@@ -96,7 +96,7 @@ impl Sync {
         let known: Vec<String> = self
             .state
             .conn
-            .prepare("SELECT DISTINCT shard FROM table_hw WHERE account_id=?1")?
+            .prepare("SELECT DISTINCT shard FROM table_hw_read WHERE account_id=?1")?
             .query_map([&self.state.account], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         for shard in known
@@ -148,7 +148,6 @@ impl Sync {
                                         shard: shard.clone(),
                                         table: name.clone(),
                                         id: r.get(0)?,
-                                        server: r.get(1)?,
                                         time: r.get(2)?,
                                         sort: r.get(3)?,
                                         typ: r.get(4)?,
@@ -210,7 +209,7 @@ impl Sync {
             .collect();
         let mut changed = !baseline;
         for t in &mut tables {
-            let old:Vec<(i64,i64)>=self.state.conn.prepare("SELECT local_id,local_type FROM tail WHERE account_id=?1 AND shard=?2 AND tbl=?3 ORDER BY local_id DESC")?.query_map(params![self.state.account,t.shard,t.name],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            let old:Vec<(i64,i64)>=self.state.conn.prepare("SELECT local_id,local_type FROM tail_read WHERE account_id=?1 AND shard=?2 AND tbl=?3 ORDER BY local_id DESC")?.query_map(params![self.state.account,t.shard,t.name],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
             let new: Vec<_> = t.tail.iter().map(|r| (r.id, r.typ)).collect();
             t.dirty = old != new || self.state.high_water(&t.shard, &t.name)? != Some(t.seq);
             changed |= t.dirty;
@@ -230,17 +229,23 @@ impl Sync {
                 (a.1.time, a.1.sort, &a.1.shard, a.1.id, &a.1.table, &a.0)
                     .cmp(&(b.1.time, b.1.sort, &b.1.shard, b.1.id, &b.1.table, &b.0))
             });
+            let changes_before = self
+                .state
+                .conn
+                .query_row("SELECT total_changes()", [], |r| r.get::<_, i64>(0))?;
             let tx = self.state.conn.transaction()?;
             let account = &self.state.account;
             let now = chrono::Utc::now().timestamp();
             for (event, r) in events {
-                tx.execute("INSERT INTO journal(account_id,event,shard,tbl,local_id,server_id,create_time,sort_seq,ingested_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![account,event,r.shard,r.table,r.id,r.server,r.time,r.sort,now])?;
+                let source = crate::state::source_id(&tx, account, &r.shard, &r.table)?;
+                tx.execute("INSERT INTO journal(event,src_table_id,local_id,create_time) VALUES (?1,?2,?3,?4)",params![i64::from(event == "revoked"),source,r.id,r.time])?;
             }
             #[cfg(test)]
             if self.fail_before_hw {
                 anyhow::bail!("injected failure before high water");
             }
             for t in tables.iter().filter(|t| t.dirty) {
+                let source = crate::state::source_id(&tx, account, &t.shard, &t.name)?;
                 if t.reset {
                     tx.execute(
                         "INSERT OR IGNORE INTO notices VALUES (?1,?2)",
@@ -248,30 +253,27 @@ impl Sync {
                     )?;
                 }
                 tx.execute(
-                    "INSERT OR REPLACE INTO table_hw VALUES (?1,?2,?3,?4,?5)",
-                    params![account, t.shard, t.name, t.seq, now],
+                    "INSERT OR REPLACE INTO table_hw VALUES (?1,?2,?3)",
+                    params![source, t.seq, now],
                 )?;
-                tx.execute(
-                    "DELETE FROM tail WHERE account_id=?1 AND shard=?2 AND tbl=?3",
-                    params![account, t.shard, t.name],
-                )?;
+                tx.execute("DELETE FROM tail WHERE src_table_id=?1", params![source])?;
                 for r in &t.tail {
                     tx.execute(
-                        "INSERT INTO tail VALUES (?1,?2,?3,?4,?5)",
-                        params![account, r.shard, r.table, r.id, r.typ],
+                        "INSERT INTO tail VALUES (?1,?2,?3)",
+                        params![source, r.id, r.typ],
                     )?;
                 }
             }
             let head: i64 = tx.query_row(
-                "SELECT coalesce(max(seq),0) FROM journal WHERE account_id=?1",
+                "SELECT coalesce(max(seq),0) FROM journal_read WHERE account_id=?1",
                 [account],
                 |r| r.get(0),
             )?;
             tx.execute("UPDATE accounts SET baseline=1,head=max(head,?2),last_ingest=?3 WHERE account_id=?1",params![account,head,now])?;
-            let cutoff:Option<i64>=tx.query_row("SELECT seq FROM journal WHERE account_id=?1 ORDER BY seq DESC LIMIT 1 OFFSET ?2",params![account,self.journal_limit],|r|r.get(0)).optional()?;
+            let cutoff:Option<i64>=tx.query_row("SELECT seq FROM journal_read WHERE account_id=?1 ORDER BY seq DESC LIMIT 1 OFFSET ?2",params![account,self.journal_limit],|r|r.get(0)).optional()?;
             if let Some(cut) = cutoff {
                 tx.execute(
-                    "DELETE FROM journal WHERE account_id=?1 AND seq<=?2",
+                    "DELETE FROM journal WHERE src_table_id IN (SELECT src_table_id FROM journal_read WHERE account_id=?1) AND seq<=?2",
                     params![account, cut],
                 )?;
                 tx.execute(
@@ -287,10 +289,23 @@ impl Sync {
                 }
             }
             self.writes += 1;
-            if self.writes.is_multiple_of(1000) {
-                self.state
+            let wal_large = self
+                .state
+                .conn
+                .path()
+                .and_then(|p| std::fs::metadata(format!("{p}-wal")).ok())
+                .is_some_and(|m| m.len() >= 1024 * 1024);
+            if !baseline
+                || self
+                    .state
                     .conn
-                    .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+                    .query_row("SELECT total_changes()", [], |r| r.get::<_, i64>(0))?
+                    - changes_before
+                    >= 5000
+                || wal_large
+                || self.writes.is_multiple_of(1000)
+            {
+                self.state.checkpoint()?;
             }
         }
         self.statuses.remove("ingest");
@@ -344,6 +359,7 @@ impl Sync {
 pub struct SyncEvent {
     pub seq: i64,
     pub event: String,
+    pub revoked: bool,
     pub key: crate::model::MsgKey,
     pub message: Option<crate::model::Message>,
 }
@@ -466,7 +482,7 @@ impl Sync {
             self.decode(after.unwrap())?
         };
         self.check_floor(seq)?;
-        let rows:Vec<(i64,String,String,String,i64)>=self.state.conn.prepare("SELECT seq,event,shard,tbl,local_id FROM journal WHERE account_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3")?.query_map(params![self.state.account,seq,limit],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?.collect::<rusqlite::Result<_>>()?;
+        let rows:Vec<(i64,String,String,String,i64)>=self.state.conn.prepare("SELECT seq,event_name,shard,tbl,local_id FROM journal_read WHERE account_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3")?.query_map(params![self.state.account,seq,limit],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?.collect::<rusqlite::Result<_>>()?;
         let mut data = vec![];
         let mut next = seq;
         for (seq, event, shard, table, local_id) in rows {
@@ -504,9 +520,12 @@ impl Sync {
             } else {
                 None
             };
+            let revoked = event == "revoked" || message.as_ref().is_some_and(|m| m.kind == crate::model::MessageKind::Revoked)
+                || self.state.conn.query_row("SELECT EXISTS(SELECT 1 FROM journal j JOIN src_table s ON s.id=j.src_table_id JOIN account a ON a.id=s.account_id WHERE a.hash=?1 AND s.shard=?2 AND s.tbl=?3 AND j.local_id=?4 AND j.event=1)",params![self.state.account,format!("message/{}.db",key.shard),key.table,key.local_id],|r|r.get::<_,bool>(0))?;
             data.push(SyncEvent {
                 seq,
                 event,
+                revoked,
                 key,
                 message,
             });
@@ -582,11 +601,11 @@ impl Sync {
     }
     pub fn status(&self) -> Result<serde_json::Value> {
         let (count, min, max): (i64, Option<i64>, Option<i64>) = self.state.conn.query_row(
-            "SELECT count(*),min(seq),max(seq) FROM journal WHERE account_id=?1",
+            "SELECT count(*),min(seq),max(seq) FROM journal_read WHERE account_id=?1",
             [&self.state.account],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        let consumers:Vec<serde_json::Value>=self.state.conn.prepare("SELECT name,acked_seq,(SELECT count(*) FROM journal j WHERE j.account_id=consumer.account_id AND j.seq>consumer.acked_seq) FROM consumer WHERE account_id=?1 ORDER BY name")?.query_map([&self.state.account],|r|Ok(serde_json::json!({"name":r.get::<_,String>(0)?,"acked_seq":r.get::<_,i64>(1)?,"lag":r.get::<_,i64>(2)?})))?.collect::<rusqlite::Result<_>>()?;
+        let consumers:Vec<serde_json::Value>=self.state.conn.prepare("SELECT name,acked_seq,(SELECT count(*) FROM journal_read j WHERE j.account_id=consumer.account_id AND j.seq>consumer.acked_seq) FROM consumer WHERE account_id=?1 ORDER BY name")?.query_map([&self.state.account],|r|Ok(serde_json::json!({"name":r.get::<_,String>(0)?,"acked_seq":r.get::<_,i64>(1)?,"lag":r.get::<_,i64>(2)?})))?.collect::<rusqlite::Result<_>>()?;
         let last: Option<i64> = self.state.conn.query_row(
             "SELECT last_ingest FROM accounts WHERE account_id=?1",
             [&self.state.account],
@@ -656,6 +675,12 @@ mod tests {
         let state = State::open(&f.root.join("state.db"), "synthetic").unwrap();
         let mut sync = Sync::new(state);
         sync.poll(&db).await.unwrap();
+        assert_eq!(
+            std::fs::metadata(f.root.join("state.db-wal"))
+                .unwrap()
+                .len(),
+            0
+        );
         (f, db, sync)
     }
     fn writer(f: &crate::testutil::Fixture) -> rusqlite::Connection {
@@ -677,6 +702,30 @@ mod tests {
             .conn
             .query_row("SELECT count(*) FROM journal", [], |r| r.get(0))
             .unwrap()
+    }
+    #[tokio::test]
+    async fn large_write_and_backfill_truncate_wal() {
+        let (f, db, mut s) = setup().await;
+        let w = writer(&f);
+        insert(&w, 5001);
+        s.poll(&db).await.unwrap();
+        assert_eq!(
+            std::fs::metadata(f.root.join("state.db-wal"))
+                .unwrap()
+                .len(),
+            0
+        );
+        s.baseline(&db, Some(100000)).await.unwrap();
+        assert_eq!(count(&s), 5001);
+        assert_eq!(
+            std::fs::metadata(f.root.join("state.db-wal"))
+                .unwrap()
+                .len(),
+            0
+        );
+        let before = snapshot(&f.root);
+        s.poll(&db).await.unwrap();
+        assert_eq!(snapshot(&f.root), before);
     }
     #[tokio::test]
     async fn batch_late_wal_checkpoint_crash_restart_and_idle() {
@@ -717,7 +766,7 @@ mod tests {
             .state
             .conn
             .query_row(
-                "SELECT count(*) FROM (SELECT DISTINCT shard,tbl,local_id FROM journal)",
+                "SELECT count(*) FROM (SELECT DISTINCT src_table_id,local_id FROM journal)",
                 [],
                 |r| r.get(0),
             )
@@ -726,7 +775,7 @@ mod tests {
         let ids: Vec<i64> = s
             .state
             .conn
-            .prepare("SELECT local_id FROM journal WHERE event='message' ORDER BY local_id")
+            .prepare("SELECT local_id FROM journal WHERE event=0 ORDER BY local_id")
             .unwrap()
             .query_map([], |r| r.get(0))
             .unwrap()
@@ -740,14 +789,14 @@ mod tests {
         let w = writer(&f);
         w.execute_batch("CREATE TABLE Msg_other(local_id INTEGER PRIMARY KEY AUTOINCREMENT,server_id INTEGER,create_time INTEGER,sort_seq INTEGER,local_type INTEGER); INSERT INTO Msg_other VALUES(1,1,1,1,1);").unwrap();
         s.poll(&db).await.unwrap();
-        s.state.conn.execute_batch("UPDATE table_hw SET updated_at=-1 WHERE tbl='Msg_other'; CREATE TEMP TRIGGER unchanged_tail BEFORE DELETE ON tail WHEN OLD.tbl='Msg_other' BEGIN SELECT RAISE(ABORT,'unchanged tail must not be written'); END;").unwrap();
+        s.state.conn.execute_batch("UPDATE table_hw SET updated_at=-1 WHERE src_table_id IN (SELECT id FROM src_table WHERE tbl='Msg_other'); CREATE TEMP TRIGGER unchanged_tail BEFORE DELETE ON tail WHEN OLD.src_table_id IN (SELECT id FROM src_table WHERE tbl='Msg_other') BEGIN SELECT RAISE(ABORT,'unchanged tail must not be written'); END;").unwrap();
         insert(&w, 1);
         s.poll(&db).await.unwrap();
         assert_eq!(
             s.state
                 .conn
                 .query_row(
-                    "SELECT updated_at FROM table_hw WHERE tbl='Msg_other'",
+                    "SELECT updated_at FROM table_hw WHERE src_table_id IN (SELECT id FROM src_table WHERE tbl='Msg_other')",
                     [],
                     |r| r.get::<_, i64>(0)
                 )
@@ -944,7 +993,38 @@ mod tests {
         assert!(a.data[0].message.is_some());
         assert!(a.data[0].message.as_ref().unwrap().chat.username.is_empty());
         assert!(a.meta.warnings.iter().any(|w| w.code == "chat_unknown"));
+        assert!(a.meta.warnings.iter().any(|w| w.code == "sender_unknown"));
+        w.execute(&format!("UPDATE {table} SET local_type=10000,message_content='synthetic recalled a message'"),[]).unwrap();
+        w.execute_batch("CREATE TABLE Name2Id(user_name TEXT)")
+            .unwrap();
+        let mut n = n;
+        n.md5_to_uname.insert(
+            format!("{:x}", md5::compute("synthetic_chat")),
+            "synthetic_chat".into(),
+        );
+        // Live revocation is visible even before ingest detects it.
+        let a = s.pull(&db, &n, None, Some(&zero), 1).await.unwrap();
+        assert!(a.data[0].revoked);
+        assert!(a.meta.complete);
+        assert!(!a.meta.warnings.iter().any(|w| w.code == "sender_unknown"));
+        s.poll(&db).await.unwrap();
+        // Matching revocation is outside this page; it still marks the original event.
+        let a = s.pull(&db, &n, None, Some(&zero), 1).await.unwrap();
+        assert!(a.data[0].revoked);
+        w.execute(
+            &format!(
+                "UPDATE {table} SET local_type=10000,message_content='synthetic system notice'"
+            ),
+            [],
+        )
+        .unwrap();
+        let a = s.pull(&db, &n, None, Some(&zero), 1).await.unwrap();
+        assert!(a.data[0].revoked);
+        assert!(a.meta.complete);
+        assert!(!a.meta.warnings.iter().any(|w| w.code == "sender_unknown"));
         w.execute(&format!("DELETE FROM {table}"), []).unwrap();
+        let a = s.pull(&db, &n, None, Some(&zero), 1).await.unwrap();
+        assert!(a.data[0].revoked);
         let a = s.pull(&db, &n, None, Some(&zero), 100).await.unwrap();
         assert!(a.data[0].message.is_none());
         assert!(a.meta.warnings.iter().any(|w| w.code == "message_missing"));

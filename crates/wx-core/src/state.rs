@@ -105,7 +105,7 @@ impl State {
             "notices",
         ] {
             tx.execute(
-                &format!("DELETE FROM {table} WHERE account_id=?1"),
+                &if matches!(table, "journal" | "table_hw" | "tail") { format!("DELETE FROM {table} WHERE src_table_id IN (SELECT s.id FROM src_table s JOIN account a ON a.id=s.account_id WHERE a.hash=?1)") } else { format!("DELETE FROM {table} WHERE account_id=?1") },
                 [&self.account],
             )?;
         }
@@ -119,6 +119,9 @@ impl State {
         )?;
         Ok(())
     }
+    pub fn checkpoint(&self) -> Result<()> {
+        checkpoint(&self.conn)
+    }
     pub fn head(&self) -> Result<i64> {
         Ok(self.conn.query_row(
             "SELECT head FROM accounts WHERE account_id=?1",
@@ -131,22 +134,14 @@ impl State {
         Ok(self
             .conn
             .query_row(
-                "SELECT high_water FROM table_hw WHERE account_id=?1 AND shard=?2 AND tbl=?3",
+                "SELECT high_water FROM table_hw_read WHERE account_id=?1 AND shard=?2 AND tbl=?3",
                 params![self.account, shard, table],
                 |r| r.get(0),
             )
             .optional()?)
     }
 }
-fn migrate(conn: &Connection) -> Result<()> {
-    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version > 1 {
-        bail!("unsupported state schema version");
-    }
-    if version == 1 {
-        return Ok(());
-    }
-    conn.execute_batch("BEGIN IMMEDIATE;
+const V1_SCHEMA: &str = "BEGIN IMMEDIATE;
 CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
 INSERT INTO meta VALUES('schema_version','1');
 CREATE TABLE accounts(account_id TEXT PRIMARY KEY,epoch TEXT NOT NULL,baseline INTEGER NOT NULL DEFAULT 0,head INTEGER NOT NULL DEFAULT 0, floor INTEGER NOT NULL DEFAULT 0,last_ingest INTEGER);
@@ -159,8 +154,64 @@ CREATE TABLE legacy_snapshot(account_id TEXT NOT NULL,consumer TEXT NOT NULL,tbl
 CREATE TABLE notices(account_id TEXT NOT NULL,source TEXT NOT NULL,PRIMARY KEY(account_id,source));
 CREATE TABLE query_meta(account_id TEXT PRIMARY KEY,value TEXT NOT NULL);
 PRAGMA user_version=1;
-COMMIT;")?;
+COMMIT;";
+
+fn migrate(conn: &Connection) -> Result<()> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version > 2 {
+        bail!("unsupported state schema version");
+    }
+    if version == 2 {
+        return Ok(());
+    }
+    if version == 0 {
+        conn.execute_batch(V1_SCHEMA)?;
+    }
+    migrate_v2(conn)?;
     Ok(())
+}
+fn migrate_v2(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch("CREATE TABLE account(id INTEGER PRIMARY KEY, hash TEXT NOT NULL UNIQUE);
+INSERT INTO account(hash) SELECT account_id FROM accounts;
+CREATE TABLE src_table(id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES account(id), shard TEXT NOT NULL, tbl TEXT NOT NULL, UNIQUE(account_id,shard,tbl));
+INSERT INTO src_table(account_id,shard,tbl) SELECT a.id,x.shard,x.tbl FROM (SELECT account_id,shard,tbl FROM journal UNION SELECT account_id,shard,tbl FROM tail UNION SELECT account_id,shard,tbl FROM table_hw) x JOIN account a ON a.hash=x.account_id;
+ALTER TABLE journal RENAME TO journal_v1;
+ALTER TABLE tail RENAME TO tail_v1;
+ALTER TABLE table_hw RENAME TO table_hw_v1;
+CREATE TABLE journal(seq INTEGER PRIMARY KEY AUTOINCREMENT,event INTEGER NOT NULL CHECK(event IN (0,1)),src_table_id INTEGER NOT NULL REFERENCES src_table(id),local_id INTEGER NOT NULL,create_time INTEGER);
+INSERT INTO journal SELECT j.seq,CASE j.event WHEN 'message' THEN 0 ELSE 1 END,s.id,j.local_id,j.create_time FROM journal_v1 j JOIN account a ON a.hash=j.account_id JOIN src_table s ON s.account_id=a.id AND s.shard=j.shard AND s.tbl=j.tbl;
+UPDATE sqlite_sequence SET seq=max(seq,coalesce((SELECT seq FROM sqlite_sequence WHERE name='journal_v1'),0)) WHERE name='journal';
+CREATE TABLE tail(src_table_id INTEGER NOT NULL REFERENCES src_table(id),local_id INTEGER NOT NULL,local_type INTEGER NOT NULL,PRIMARY KEY(src_table_id,local_id)) WITHOUT ROWID;
+INSERT INTO tail SELECT s.id,t.local_id,t.local_type FROM tail_v1 t JOIN account a ON a.hash=t.account_id JOIN src_table s ON s.account_id=a.id AND s.shard=t.shard AND s.tbl=t.tbl;
+CREATE TABLE table_hw(src_table_id INTEGER PRIMARY KEY REFERENCES src_table(id),high_water INTEGER NOT NULL,updated_at INTEGER);
+INSERT INTO table_hw SELECT s.id,t.high_water,t.updated_at FROM table_hw_v1 t JOIN account a ON a.hash=t.account_id JOIN src_table s ON s.account_id=a.id AND s.shard=t.shard AND s.tbl=t.tbl;
+DROP TABLE journal_v1; DROP TABLE tail_v1; DROP TABLE table_hw_v1;
+CREATE INDEX journal_revoked ON journal(src_table_id,local_id) WHERE event=1;
+CREATE VIEW journal_read AS SELECT j.*,a.hash AS account_id,CASE j.event WHEN 0 THEN 'message' ELSE 'revoked' END AS event_name,s.shard,s.tbl FROM journal j JOIN src_table s ON s.id=j.src_table_id JOIN account a ON a.id=s.account_id;
+CREATE VIEW tail_read AS SELECT t.*,a.hash AS account_id,s.shard,s.tbl FROM tail t JOIN src_table s ON s.id=t.src_table_id JOIN account a ON a.id=s.account_id;
+CREATE VIEW table_hw_read AS SELECT t.*,a.hash AS account_id,s.shard,s.tbl FROM table_hw t JOIN src_table s ON s.id=t.src_table_id JOIN account a ON a.id=s.account_id;
+UPDATE meta SET value='2' WHERE key='schema_version'; PRAGMA user_version=2;")?;
+    // All changes, including version and sequence preservation, are atomic.
+    tx.commit()?;
+    conn.execute_batch("VACUUM")?;
+    checkpoint(conn)?;
+    Ok(())
+}
+fn checkpoint(conn: &Connection) -> Result<()> {
+    let (busy, _, _): (i64, i64, i64) =
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+    if busy != 0 {
+        bail!("state checkpoint busy");
+    }
+    Ok(())
+}
+pub(crate) fn source_id(conn: &Connection, account: &str, shard: &str, table: &str) -> Result<i64> {
+    conn.execute("INSERT OR IGNORE INTO account(hash) VALUES (?1)", [account])?;
+    conn.execute("INSERT OR IGNORE INTO src_table(account_id,shard,tbl) SELECT id,?2,?3 FROM account WHERE hash=?1", params![account,shard,table])?;
+    Ok(conn.query_row("SELECT s.id FROM src_table s JOIN account a ON a.id=s.account_id WHERE a.hash=?1 AND s.shard=?2 AND s.tbl=?3",params![account,shard,table],|r|r.get(0))?)
 }
 /// Disk doctor reads counts without running migrations or creating a database.
 pub fn journal_rows(path: &Path) -> Result<u64> {
@@ -171,6 +222,137 @@ pub fn journal_rows(path: &Path) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn v1_migration_preserves_consumers_sequences_and_metadata() {
+        let f = crate::testutil::Fixture::new();
+        let p = f.root.join("state.db");
+        let c = Connection::open(&p).unwrap();
+        c.execute_batch(V1_SCHEMA).unwrap();
+        c.execute_batch("INSERT INTO meta VALUES('account_id','synthetic');
+INSERT INTO accounts VALUES('synthetic','stable_epoch',1,90,5,123);
+INSERT INTO consumer VALUES('synthetic','agent',7,1,2);
+INSERT INTO journal VALUES(8,'synthetic','message','message/message_0.db','Msg_synthetic',1,123,100,200,300);
+INSERT INTO journal VALUES(90,'synthetic','revoked','message/message_0.db','Msg_synthetic',1,123,100,200,300);
+DELETE FROM journal WHERE seq=90;
+INSERT INTO tail VALUES('synthetic','message/message_0.db','Msg_synthetic',1,10000);
+INSERT INTO table_hw VALUES('synthetic','message/message_0.db','Msg_synthetic',1,300);").unwrap();
+        drop(c);
+        let state = State::open(&p, "synthetic").unwrap();
+        assert_eq!(state.epoch, "stable_epoch");
+        assert_eq!(state.head().unwrap(), 90);
+        assert_eq!(
+            state
+                .high_water("message/message_0.db", "Msg_synthetic")
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            state
+                .conn
+                .query_row("SELECT acked_seq FROM consumer", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            7
+        );
+        assert_eq!(
+            state
+                .conn
+                .query_row("SELECT seq FROM journal", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            8
+        );
+        assert_eq!(
+            state
+                .conn
+                .query_row("SELECT local_type FROM tail", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            10000
+        );
+        state
+            .conn
+            .execute(
+                "INSERT INTO journal(event,src_table_id,local_id,create_time) VALUES(0,1,2,101)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(state.conn.last_insert_rowid(), 91);
+        let mut sync = crate::sync::Sync::new(state);
+        use base64::Engine;
+        let old_cursor = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(br#"{"account_id":"synthetic","epoch":"stable_epoch","seq":7}"#);
+        let db = crate::cache::DbCache::new(f.root.clone(), std::collections::HashMap::new())
+            .await
+            .unwrap();
+        let names = crate::query::Names {
+            aliases: Default::default(),
+            map: Default::default(),
+            md5_to_uname: Default::default(),
+            msg_db_keys: vec![],
+            biz_msg_db_keys: vec![],
+            verify_flags: Default::default(),
+        };
+        let page = sync
+            .pull(&db, &names, None, Some(&old_cursor), 1)
+            .await
+            .unwrap();
+        assert_eq!(page.data[0].seq, 8);
+        let page = sync
+            .pull(&db, &names, Some("agent"), None, 1)
+            .await
+            .unwrap();
+        assert_eq!(page.data[0].seq, 8);
+        sync.ack("agent", page.next_cursor.as_deref().unwrap())
+            .unwrap();
+    }
+    #[test]
+    fn journal_storage_budget() {
+        let f = crate::testutil::Fixture::new();
+        let c = Connection::open(f.root.join("measure.db")).unwrap();
+        c.execute_batch(V1_SCHEMA).unwrap();
+        let account = "a".repeat(64);
+        c.execute(
+            "INSERT INTO accounts(account_id,epoch) VALUES(?1,'epoch')",
+            [&account],
+        )
+        .unwrap();
+        for version in [1, 2] {
+            c.execute_batch("VACUUM").unwrap();
+            let before: i64 = c.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+            let tx = c.unchecked_transaction().unwrap();
+            let source = if version == 2 {
+                source_id(
+                    &tx,
+                    &account,
+                    "message/message_0.db",
+                    &format!("Msg_{}", "b".repeat(32)),
+                )
+                .unwrap()
+            } else {
+                0
+            };
+            for i in 1..=10000 {
+                if version == 1 {
+                    tx.execute("INSERT INTO journal(account_id,event,shard,tbl,local_id,server_id,create_time,sort_seq,ingested_at) VALUES(?1,'message','message/message_0.db',?2,?3,8000000000000000000,1700000000,1700000000000,1700000000)",params![account,format!("Msg_{}","b".repeat(32)),i]).unwrap();
+                } else {
+                    tx.execute("INSERT INTO journal(event,src_table_id,local_id,create_time) VALUES(0,?1,?2,1700000000)",params![source,i]).unwrap();
+                }
+            }
+            tx.commit().unwrap();
+            let after: i64 = c.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+            let page: i64 = c.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
+            let bytes = (after - before) * page;
+            eprintln!(
+                "schema v{version}: {bytes} bytes / 10000 rows = {} bytes/row",
+                bytes as f64 / 10000.0
+            );
+            if version == 2 {
+                assert!(bytes <= 600000);
+            }
+            c.execute("DELETE FROM journal", []).unwrap();
+            if version == 1 {
+                migrate_v2(&c).unwrap();
+            }
+        }
+    }
     #[test]
     fn migration_reopen_accounts_and_epoch() {
         let f = crate::testutil::Fixture::new();
@@ -191,7 +373,7 @@ mod tests {
             a.conn
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            1
+            2
         );
     }
 }

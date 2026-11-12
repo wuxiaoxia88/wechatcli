@@ -105,3 +105,5 @@ JSON 错误在 stdout 输出 `{"error":{"code":"...","message":"中文说明","h
 | internal | 保留错误码，向用户报告失败 |
 
 未知字段或未知 kind 应兼容处理，保留 raw。schema 见 `docs/schema/`。涉及真实库、Keychain 和 Unix socket 的验收由本机执行；不要尝试绕过沙箱限制。
+
+同步事件的 `revoked: true` 表示该稳定键已撤回（journal 中有撤回事件，或实时源行已标记撤回）。原 `message` 事件回放也会带此标记，Agent 应删除或标记原消息；系统消息没有发送人时不会产生 `sender_unknown`，普通消息仍保留该诊断。

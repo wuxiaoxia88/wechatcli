@@ -114,8 +114,10 @@ async fn async_run() -> Result<()> {
 
     // 启动 IPC server（阻塞）
     let serve_result = server::serve(Arc::clone(&db), Arc::clone(&names_arc)).await;
+    let checkpoint_result = server::checkpoint_sync().await;
     cleanup_ipc_files();
     serve_result?;
+    checkpoint_result?;
 
     Ok(())
 }
@@ -156,6 +158,9 @@ async fn setup_signal_handler() {
         tokio::select! {
             _ = term.recv() => {},
             _ = int.recv() => {},
+        }
+        if server::checkpoint_sync().await.is_err() {
+            crate::event!("[sync] shutdown checkpoint failed");
         }
         cleanup_and_exit();
     });

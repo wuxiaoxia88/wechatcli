@@ -1,3 +1,10 @@
+pub async fn checkpoint_sync() -> Result<()> {
+    if let Some(sync) = SYNC.get() {
+        sync.lock().await.state.checkpoint()?;
+    }
+    Ok(())
+}
+
 use anyhow::Result;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

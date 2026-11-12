@@ -938,6 +938,7 @@
       "required": [
         "event",
         "key",
+        "revoked",
         "seq"
       ],
       "properties": {
@@ -956,6 +957,9 @@
               "type": "null"
             }
           ]
+        },
+        "revoked": {
+          "type": "boolean"
         },
         "seq": {
           "type": "integer",
