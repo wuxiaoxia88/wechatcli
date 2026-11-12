@@ -198,4 +198,7 @@ fix: tolerate SNS storage types and retain redacted internal diagnostics
 - `scripts/acceptance.py` 跑 24 条 CLI 命令 + 11 个 MCP 工具：`failure_count 0`，exit 0。sns-feed / sns-search 均 complete；语音转写 complete；源目录变更文件数为 0；白名单外文件数为 0。
 - 已知缺口（不计入失败）：`message/biz_message_0.db`（公众号）、`favorite/favorite.db` 等可选库缺密钥，涉及 sessions/unread/timeline/biz-articles/favorites/sync-status 及对应 MCP 工具。
 
-未做：`scripts/disk_watch.py` 的长时间观测，以及 `uninstall.sh --keep-data` 的实际卸载验证（避免影响当前已接入的 Claude Code）。
+补充验收（同日）：
+
+- `scripts/disk_watch.py --interval-minutes 1 --samples 31`：quota_failure_count 0，白名单外文件 0。期间 3 分钟负载（1722 次调用，非零退出 0）没有新增日志。空闲时只有新消息到达才写入（每条约 20KB WAL）。增量路径按设计在 WAL ≥1MB、每 1000 次写入或单批 ≥5000 变更时 TRUNCATE，不是泄漏。
+- `uninstall.sh`：两种模式的 dry-run 清单正确且不删除文件；非法参数 exit 2；回答 n 时取消（exit 1）且二进制保留；`--keep-data` 回答 y 时停止 daemon（pid/socket 已清理）并删除二进制，配置、模型、state.db、日志与钥匙串条目保留；`install.sh` 重装后二进制哈希与卸载前一致，无需重新授权，history / sync status / doctor / Claude Code MCP 均恢复。完整卸载（删数据与钥匙串）未实际执行：不可逆，且恢复需要 sudo 重新取钥，只验证了 dry-run 清单。
