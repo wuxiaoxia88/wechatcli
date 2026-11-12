@@ -1,4 +1,6 @@
 //! MCP adapts typed parameters to the existing daemon transport only.
+#[path = "mcp_stdio.rs"]
+mod stdio;
 use crate::{cli::transport, ipc::Request};
 use rmcp::{model::*, service::RequestContext, ErrorData, RoleServer, ServerHandler, ServiceExt};
 use schemars::JsonSchema;
@@ -342,11 +344,7 @@ pub fn run() -> anyhow::Result<()> {
         }),
     };
     tokio::runtime::Runtime::new()?.block_on(async {
-        server
-            .serve(rmcp::transport::stdio())
-            .await?
-            .waiting()
-            .await?;
+        server.serve(stdio::Stdio::new()).await?.waiting().await?;
         Ok(())
     })
 }
