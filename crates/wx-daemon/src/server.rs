@@ -282,6 +282,7 @@ async fn dispatch_query(
         req,
         SyncPull { .. }
             | SyncAck { .. }
+            | McpStatus
             | SyncStatus
             | SyncReset { .. }
             | SyncBaseline { .. }
@@ -306,6 +307,26 @@ async fn dispatch_query(
                 )?),
                 SyncAck { consumer, cursor } => sync.ack(&consumer, &cursor),
                 SyncStatus => sync.status(),
+                McpStatus => {
+                    let mut value = sync.status()?;
+                    let audit = wx_core::disk::audit(&crate::config::cli_dir())?;
+                    value["data"][0]["disk"] = serde_json::json!({"total_bytes":audit.total_bytes,"state_db_bytes":audit.state_db_bytes,"logs_over_quota":audit.logs_over_quota,"data_over_quota":audit.data_over_quota});
+                    value["data"][0]["daemon_ready"] = serde_json::json!(true);
+                    value["data"][0]["keychain_authorized"] = serde_json::json!(true);
+                    let known = wx_core::keystore::load_keys(db.db_dir())?.into_keys().collect();
+                    let missing = wx_core::scanner::list_missing_encrypted_db_paths(db.db_dir(), &known);
+                    let critical_missing = missing.iter().filter(|m| wx_core::scanner::is_critical_missing_db(&m.rel)).count();
+                    value["data"][0]["keys_complete"] = serde_json::json!(critical_missing == 0);
+                    value["data"][0]["missing_critical_key_count"] = serde_json::json!(critical_missing);
+                    value["data"][0]["missing_optional_key_count"] = serde_json::json!(missing.len() - critical_missing);
+                    if critical_missing > 0 {
+                        value["meta"]["complete"] = serde_json::json!(false);
+                        if let Some(warnings) = value["meta"]["warnings"].as_array_mut() {
+                            warnings.push(serde_json::json!({"code":"missing_key","message":"核心数据库缺少密钥"}));
+                        }
+                    }
+                    Ok(value)
+                },
                 SyncReset {
                     consumer,
                     delete,
@@ -334,10 +355,24 @@ async fn dispatch_query(
         };
     }
     match req {
-        SyncPull { .. } | SyncAck { .. } | SyncStatus | SyncReset { .. } | SyncBaseline { .. } => {
+        McpStatus
+        | SyncPull { .. }
+        | SyncAck { .. }
+        | SyncStatus
+        | SyncReset { .. }
+        | SyncBaseline { .. } => {
             unreachable!()
         }
         TranscribeVoice { .. } => unreachable!(),
+        ResolveChat { chat } => match query::resolve_username(db, &chat, &names_arc).await {
+            Ok(Some(username)) => Response::ok(
+                serde_json::json!({"data":[{"username":username}],"meta":wx_core::model::Meta::default(),"next_cursor":null}),
+            ),
+            Ok(None) => {
+                Response::from_error(&wx_core::Error::new("chat_not_found", "未找到会话").into())
+            }
+            Err(e) => Response::from_error(&e),
+        },
         Ping => Response::ok(serde_json::json!({ "pong": true })),
         Sessions {
             include_folded,

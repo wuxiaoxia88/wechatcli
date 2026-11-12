@@ -6,6 +6,7 @@
 )]
 
 mod cli;
+mod mcp;
 pub use wx_core::event;
 use wx_core::{config, crypto, disk, scanner};
 use wx_daemon::{self as daemon, ipc};
@@ -13,6 +14,23 @@ use wx_daemon::{self as daemon, ipc};
 fn main() {
     if std::env::var("WX_DAEMON_MODE").is_ok() {
         daemon::run();
+        return;
+    }
+    if std::env::args()
+        .skip(1)
+        .find(|arg| !arg.starts_with('-'))
+        .as_deref()
+        == Some("mcp")
+    {
+        // Validate CLI arguments before entering protocol mode (also supports --help).
+        use clap::Parser;
+        if let Err(error) = cli::Cli::try_parse() {
+            error.exit();
+        }
+        std::panic::set_hook(Box::new(|_| wx_core::event!("[mcp] panic")));
+        if mcp::run().is_err() {
+            wx_core::event!("[mcp] server stopped with error");
+        }
         return;
     }
     // Model management has no dependency on WeChat, Keychain, or daemon state.

@@ -9,6 +9,9 @@ path = "src/main.rs"
 [dependencies]
 wx-core = { path = "../wx-core" }
 wx-daemon = { path = "../wx-daemon" }
+rmcp = { version = "=0.8.5", features = ["transport-io", "client"] }
+schemars = "1"
+
 # CLI
 clap = { version = "4", features = ["derive"] }
 
@@ -69,4 +72,3 @@ windows = { version = "0.58", features = [
     "Win32_System_Com",
     "Win32_UI_Shell",
 ] }
-

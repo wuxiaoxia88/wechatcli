@@ -24,6 +24,10 @@ pub enum Request {
         cursor: String,
     },
     SyncStatus,
+    McpStatus,
+    ResolveChat {
+        chat: String,
+    },
     SyncReset {
         consumer: Option<String>,
         #[serde(default)]

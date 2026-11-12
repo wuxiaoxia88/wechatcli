@@ -56,6 +56,8 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// MCP stdio 服务
+    Mcp,
     Asr {
         #[command(subcommand)]
         command: voice::AsrCommand,
@@ -508,6 +510,7 @@ fn dispatch(cli: Cli) -> Result<()> {
     let base_with_meta = cli.with_meta;
     let base_debug_source = cli.debug_source;
     match cli.command {
+        Commands::Mcp => crate::mcp::run(),
         Commands::Init {
             force,
             hook_seconds,

@@ -30,6 +30,8 @@ mod recommended_cmd_tests {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
+    pub mcp: McpConfig,
+    #[serde(default)]
     pub key_paths: Vec<String>,
     #[serde(default)]
     pub wechat_version: String,
@@ -42,6 +44,23 @@ pub struct Config {
     pub decrypted_dir: PathBuf,
     #[serde(default)]
     pub wechat_process: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpConfig {
+    pub allow_chats: Vec<String>,
+    pub deny_chats: Vec<String>,
+    pub max_limit: usize,
+}
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self {
+            allow_chats: vec![],
+            deny_chats: vec![],
+            max_limit: 200,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,6 +153,12 @@ pub fn load_config() -> Result<Config> {
         .transpose()?
         .unwrap_or_default();
     Ok(Config {
+        mcp: raw
+            .get("mcp")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default(),
         asr,
         key_paths,
         sync,

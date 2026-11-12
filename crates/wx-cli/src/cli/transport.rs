@@ -39,7 +39,7 @@ pub fn ensure_daemon() -> Result<()> {
     if is_alive() {
         return Ok(());
     }
-    eprintln!("启动 wx-daemon...");
+    wx_core::event!("[daemon] starting");
     start_daemon()?;
     Ok(())
 }

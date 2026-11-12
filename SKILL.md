@@ -29,7 +29,7 @@ wx doctor --disk --json
 
 占位文件夹的 `chat.kind=folded`、`is_placeholder=true`；对其查询 history/members 会返回 `folded_session`。使用 `wx sessions --include-folded --json` 补列联系人中的公众号和群，再选择具体 username。补列项没有最近会话数据时，时间和未读数为 0；该选项不推断文件夹归属。
 
-M3 增量同步已实现；M4 转写和 M5 MCP 尚未实现。
+M3 增量同步、M4 离线语音转写和 M5 MCP 已实现；本机接入说明见 `docs/integrations.md`。
 
 ## 推荐增量流程
 
@@ -115,3 +115,26 @@ JSON 错误在 stdout 输出 `{"error":{"code":"...","message":"中文说明","h
 `sync status` 保留具体公众号分片的失败状态。若 `sync pull` 批次没有公众号事件，公众号分片不可读只产生一条 `official_accounts_not_synced` 非阻断提示，不单独令 `complete=false`：**official-account messages are not synced（公众号消息未同步）**。这不表示公众号同步完整；请通过 `sync status` 检查。包含公众号事件的批次仍报告相关失败。
 
 取钥时，已打开的数据库不会再次触发 hook；需要捕获时，请在微信登录界面启动提取，再登录。工具不会自动重启微信。`config.json.key_paths` 只记录已有密钥的相对数据库路径；sudo 无法访问登录钥匙串时以此辅助汇总，路径索引不代表密钥已重新校验。
+
+
+## MCP 与 CLI 对照
+
+MCP 启动命令为绝对路径 `wx mcp`，不需要 `--json`。所有工具的 structuredContent 和 text content 保持相同 JSON 信封，错误检查 isError 和 error.code。
+
+| MCP tool | CLI |
+|---|---|
+| wx_status | doctor 摘要 + sync status + doctor --disk（不返回密钥或账号路径） |
+| list_sessions | sessions --limit N [--include-folded] |
+| list_contacts | contacts [--query QUERY] --limit N |
+| get_chat_members | members CHAT |
+| get_unread | unread --limit N |
+| get_messages | history CHAT --cursor C --limit N [--since DATE --until DATE --type TYPE --transcribe] |
+| search_messages | search KEYWORD [--in CHAT --since DATE --until DATE --cursor C] --limit N |
+| sync_pull | sync pull --consumer NAME --limit N [--transcribe] |
+| sync_ack | sync ack --consumer NAME --cursor C |
+| sync_status | sync status |
+| transcribe_voice | voice transcribe CHAT MSG_KEY_OR_SERVER_ID |
+
+MCP 最多 200 条消息/约 256 KiB 信封。truncated 警告时使用 next_cursor 继续；无游标工具超限返回 response_too_large。mcp.allow_chats / deny_chats 生效时，含禁止会话的整批结果返回 chat_not_allowed，不静默省略。keychain_auth_required 时让用户在本机终端执行 `wx keychain authorize`。MCP 不提供任何取钥、sudo、reset 或 baseline 操作。
+
+MCP 补充错误：`chat_not_allowed` 表示隐私策略拒绝整批结果，应限定允许的 chat；`response_too_large` 表示无游标结果或单条消息超过上限，应缩小查询范围；`keychain_auth_required` 需要本机终端授权，不能通过 MCP 取钥。
