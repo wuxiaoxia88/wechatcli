@@ -5,8 +5,16 @@ Rust 构建的 ad-hoc 签名会随编译产物变化，旧钥匙串授权可能�
 程序重新编译或升级后可能需要再次授权。后台与无 TTY 命令禁止弹框，
 需要授权时返回 `keychain_auth_required`；兜底读取超时为 10 秒。
 
-可选：用户在 macOS“钥匙串访问”的证书助理中创建自签名证书，证书类型选择
-“代码签名”。使用同一个证书和 identifier 签名，可使授权跨编译保持；仍需本机验证。
+**本机验证结论（2026-11-12，macOS 27.2）：自签名证书无效。** 用自签名“代码签名”证书
+（`install.sh --sign '<证书名>'`）签名后，designated requirement 稳定为
+`identifier "com.wechatcli.wx" and certificate leaf = H"…"`。但修改源码重编译后，
+非交互读取仍返回 `keychain_auth_required`。原因是登录钥匙串条目的 partition list：
+没有 Apple Team ID 的程序按二进制 cdhash 记入，每次编译都会变化。源码不变的确定性重编译，
+cdhash 相同，不需要重新授权。
+
+要让授权跨编译保持，需要带 Team ID 的证书：在 Xcode → Settings → Accounts 登录 Apple ID
+（免费 Personal Team 即可），Manage Certificates 中新建 “Apple Development” 证书，
+然后 `sh scripts/install.sh --sign 'Apple Development: …'`（尚未在本机验证）。
 脚本不创建证书、不修改系统设置，也不签名微信。
 
 ```sh
