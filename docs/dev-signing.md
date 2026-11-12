@@ -14,7 +14,15 @@ cdhash 相同，不需要重新授权。
 
 要让授权跨编译保持，需要带 Team ID 的证书：在 Xcode → Settings → Accounts 登录 Apple ID
 （免费 Personal Team 即可），Manage Certificates 中新建 “Apple Development” 证书，
-然后 `sh scripts/install.sh --sign 'Apple Development: …'`（尚未在本机验证）。
+然后 `sh scripts/install.sh --sign '<证书 SHA-1 或完整名称>'`。
+
+**已在本机验证（2026-11-12）：** 使用 Apple Development 证书签名后，修改源码重编译（二进制哈希已变化），
+非交互读取钥匙串仍然成功，不弹框。designated requirement 为
+`anchor apple generic and certificate leaf[subject.CN] = "Apple Development: …"`，证书续期后仍保持一致。
+如果 `security find-identity -v -p codesigning` 显示 0 个有效身份、codesign 报
+`unable to build chain`，说明缺少 G3 中间证书。Xcode 自带此证书，可直接导入：
+`security import /Applications/Xcode.app/Contents/SharedFrameworks/DVTFoundation.framework/Versions/A/Resources/AppleWWDRCA-2030.cer -k ~/Library/Keychains/login.keychain-db`。
+多台 Mac：在一台机器上签名后复制同一个二进制即可；各台首次使用时授权一次。
 脚本不创建证书、不修改系统设置，也不签名微信。
 
 ```sh
