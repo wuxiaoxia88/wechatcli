@@ -1,16 +1,14 @@
 //! 消息分片时间元数据：避免 history/search 对每个 message_N.db 全量解密。
 //!
-//! 持久化到 `~/.wx-cli/shard-meta.json`。
+//! 持久化到 `state.db.query_meta`，按账号隔离。
 //! **按 talker 表（Msg_<md5>）分别记录 min/max**，避免用 A 会话的时间窗错误跳过仍含 B 会话消息的分片。
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
+use std::time::UNIX_EPOCH;
 
 use crate::config;
-
-const META_FILE: &str = "shard-meta.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TableBound {
@@ -50,40 +48,44 @@ pub struct ShardMetaFile {
     pub written_at_ns: u128,
 }
 
-pub fn meta_path() -> PathBuf {
-    config::cli_dir().join(META_FILE)
+fn state() -> anyhow::Result<crate::state::State> {
+    let cfg = config::load_config()?;
+    crate::state::State::open(
+        &config::cli_dir().join("state.db"),
+        &crate::keystore::account_hash(&cfg.db_dir),
+    )
 }
-
 pub fn load() -> ShardMetaFile {
-    let path = meta_path();
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return ShardMetaFile::default();
-    };
-    serde_json::from_str(&text).unwrap_or_default()
+    use rusqlite::OptionalExtension;
+    let result = (|| -> anyhow::Result<ShardMetaFile> {
+        let state = state()?;
+        let text: Option<String> = state
+            .conn
+            .query_row(
+                "SELECT value FROM query_meta WHERE account_id=?1",
+                [&state.account],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(text
+            .map(|s| serde_json::from_str(&s))
+            .transpose()?
+            .unwrap_or_default())
+    })();
+    result.unwrap_or_else(|_| {
+        crate::query::observe::warn();
+        ShardMetaFile::default()
+    })
 }
-
 pub fn save(meta: &ShardMetaFile) {
-    let path = meta_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(bytes) = std::fs::read(&path) {
-        if let Ok(mut old) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-            let mut current = serde_json::to_value(meta).unwrap_or_default();
-            old.as_object_mut().map(|v| v.remove("written_at_ns"));
-            current.as_object_mut().map(|v| v.remove("written_at_ns"));
-            if old == current {
-                return;
-            }
-        }
-    }
-    let mut out = meta.clone();
-    out.written_at_ns = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    if let Ok(json) = serde_json::to_string_pretty(&out) {
-        let _ = crate::disk::atomic_write(&path, json);
+    let result = (|| -> anyhow::Result<()> {
+        let state = state()?;
+        let value = serde_json::to_string(meta)?;
+        state.conn.execute("INSERT INTO query_meta VALUES (?1,?2) ON CONFLICT(account_id) DO UPDATE SET value=excluded.value WHERE value<>excluded.value",rusqlite::params![state.account,value])?;
+        Ok(())
+    })();
+    if result.is_err() {
+        crate::query::observe::warn();
     }
 }
 
@@ -205,7 +207,7 @@ mod tests {
     #[test]
     fn table_bounds_do_not_poison_other_talkers() {
         let mut meta = ShardMetaFile::default();
-        let path = PathBuf::from("/tmp/nonexistent-for-meta-test");
+        let path = std::path::PathBuf::from("/tmp/nonexistent-for-meta-test");
         record_open(
             &mut meta,
             "message/message_0.db",

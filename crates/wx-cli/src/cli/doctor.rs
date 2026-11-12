@@ -18,7 +18,12 @@ struct Check {
 
 pub fn cmd_doctor(json: bool, fix: bool, disk: bool) -> Result<()> {
     if disk {
-        let audit = crate::disk::audit(&config::cli_dir())?;
+        let mut audit = crate::disk::audit(&config::cli_dir())?;
+        let path = config::cli_dir().join("state.db");
+        if path.exists() {
+            let conn = wx_core::state::journal_rows(&path)?;
+            audit.journal_rows = Some(conn);
+        }
         let ok = audit.unexpected.is_empty() && !audit.logs_over_quota && !audit.data_over_quota;
 
         if !ok {

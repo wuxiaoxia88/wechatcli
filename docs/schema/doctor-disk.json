@@ -30,6 +30,7 @@
         "data_over_quota",
         "items",
         "logs_over_quota",
+        "state_db_bytes",
         "total_bytes",
         "unexpected"
       ],
@@ -45,8 +46,21 @@
             "minimum": 0.0
           }
         },
+        "journal_rows": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "logs_over_quota": {
           "type": "boolean"
+        },
+        "state_db_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
         },
         "total_bytes": {
           "type": "integer",

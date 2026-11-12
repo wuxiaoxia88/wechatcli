@@ -1,0 +1,1011 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "ListResponse_for_SyncEvent",
+  "type": "object",
+  "required": [
+    "data",
+    "meta"
+  ],
+  "properties": {
+    "data": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/SyncEvent"
+      }
+    },
+    "meta": {
+      "$ref": "#/definitions/Meta"
+    },
+    "next_cursor": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "definitions": {
+    "ChatKind": {
+      "type": "string",
+      "enum": [
+        "private",
+        "group",
+        "official",
+        "folded",
+        "other"
+      ]
+    },
+    "ChatRef": {
+      "type": "object",
+      "required": [
+        "display_name",
+        "kind",
+        "username"
+      ],
+      "properties": {
+        "display_name": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/definitions/ChatKind"
+        },
+        "username": {
+          "type": "string"
+        }
+      }
+    },
+    "ForwardItem": {
+      "type": "object",
+      "required": [
+        "children"
+      ],
+      "properties": {
+        "children": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ForwardItem"
+          }
+        },
+        "create_time": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "datatype": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "md5": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_username": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "Message": {
+      "type": "object",
+      "required": [
+        "chat",
+        "content",
+        "create_time",
+        "is_self",
+        "key",
+        "kind",
+        "sender",
+        "server_id",
+        "sort_seq",
+        "time",
+        "type_code"
+      ],
+      "properties": {
+        "attachment_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "chat": {
+          "$ref": "#/definitions/ChatRef"
+        },
+        "content": {
+          "$ref": "#/definitions/MessageContent"
+        },
+        "create_time": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "is_self": {
+          "type": "boolean"
+        },
+        "key": {
+          "$ref": "#/definitions/MsgKey"
+        },
+        "kind": {
+          "$ref": "#/definitions/MessageKind"
+        },
+        "sender": {
+          "$ref": "#/definitions/SenderRef"
+        },
+        "server_id": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "sort_seq": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "sub_type": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "time": {
+          "type": "string"
+        },
+        "type_code": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "voice": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/VoiceRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "MessageContent": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "text"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "text"
+              ]
+            },
+            "text": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "raw"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "image"
+              ]
+            },
+            "md5": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "raw": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "raw"
+          ],
+          "properties": {
+            "duration_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "voice"
+              ]
+            },
+            "raw": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "raw"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "video"
+              ]
+            },
+            "md5": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "raw": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "raw"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "file"
+              ]
+            },
+            "md5": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "raw": {
+              "type": "string"
+            },
+            "size": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "raw"
+          ],
+          "properties": {
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "link"
+              ]
+            },
+            "raw": {
+              "type": "string"
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "url": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "raw"
+          ],
+          "properties": {
+            "content": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "quote"
+              ]
+            },
+            "raw": {
+              "type": "string"
+            },
+            "sender": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "server_id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "items",
+            "kind",
+            "raw"
+          ],
+          "properties": {
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/ForwardItem"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "forward"
+              ]
+            },
+            "raw": {
+              "type": "string"
+            },
+            "record": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "raw"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "card"
+              ]
+            },
+            "nickname": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "raw": {
+              "type": "string"
+            },
+            "username": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "raw"
+          ],
+          "properties": {
+            "city": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "location"
+              ]
+            },
+            "label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "latitude": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            },
+            "longitude": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            },
+            "raw": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "raw"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "emoji"
+              ]
+            },
+            "raw": {
+              "type": "string"
+            },
+            "url": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "raw"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "call"
+              ]
+            },
+            "raw": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "raw"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "system"
+              ]
+            },
+            "raw": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "raw"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "revoked"
+              ]
+            },
+            "raw": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "raw"
+          ],
+          "properties": {
+            "app_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "miniapp"
+              ]
+            },
+            "path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "raw": {
+              "type": "string"
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "url": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "username": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "raw"
+          ],
+          "properties": {
+            "amount": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "transfer"
+              ]
+            },
+            "memo": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "pay_sub_type": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            },
+            "raw": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "raw"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "redpacket"
+              ]
+            },
+            "raw": {
+              "type": "string"
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "raw"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "unknown"
+              ]
+            },
+            "raw": {
+              "type": "string"
+            }
+          }
+        }
+      ]
+    },
+    "MessageKind": {
+      "type": "string",
+      "enum": [
+        "text",
+        "image",
+        "voice",
+        "video",
+        "file",
+        "link",
+        "quote",
+        "forward",
+        "card",
+        "location",
+        "emoji",
+        "call",
+        "system",
+        "revoked",
+        "miniapp",
+        "transfer",
+        "redpacket",
+        "unknown"
+      ]
+    },
+    "Meta": {
+      "type": "object",
+      "required": [
+        "complete",
+        "sources",
+        "warnings"
+      ],
+      "properties": {
+        "complete": {
+          "type": "boolean"
+        },
+        "context": true,
+        "freshness": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Meta2"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sources": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Warning"
+          }
+        }
+      }
+    },
+    "Meta2": {
+      "description": "每条 q_* 响应附带的\"新鲜度元数据\"。\n\n序列化为 JSON 时，所有 `Option` 字段在 `None` 时省略，让最常见的命令调用 输出尽量短；重负载字段（per_shard_*、shard_paths）默认不填，由 CLI 层 通过 `--debug-source` 等开关显式请求时才放进来。",
+      "type": "object",
+      "required": [
+        "shards_hit",
+        "shards_scanned",
+        "status",
+        "unknown_shards"
+      ],
+      "properties": {
+        "cache_mode_per_shard": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "chat_latest_db": {
+          "description": "上面那条最新消息所在的分片 rel_key（`message/message_3.db`）。 让 agent 一眼看出\"当前命中的最新数据来自哪个分片\"。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "chat_latest_timestamp": {
+          "description": "命中数据中最新一条的 create_time（unix 秒）。 `q_history` / `q_search` / `q_new_messages` 等基于 Msg_ 表的查询都应填。 `q_sessions` / `q_unread` 这类基于 SessionTable 的查询填会话维度的最新 ts。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "per_shard_latest": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "session_last_timestamp": {
+          "description": "该 chat 在 `session.db.SessionTable.last_timestamp` 里的值（如果可读）。 这是 WeChat 自己写的\"最近一条消息时间\"，与上面 `chat_latest_timestamp` 比较 即可发现\"session 说有更新但 history 没读到\" → 漏分片。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "shard_paths": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "shards_hit": {
+          "description": "本次查询里至少返回了 1 行的分片数。",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "shards_scanned": {
+          "description": "本次查询实际遍历的分片数（即 `names.msg_db_keys.len()` 的子集；包括命中 0 行的）。",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "status": {
+          "description": "由上述字段派生出的总体状态，CLI / agent 主要看这一个。",
+          "allOf": [
+            {
+              "$ref": "#/definitions/MetaStatus"
+            }
+          ]
+        },
+        "unknown_shards": {
+          "description": "磁盘上存在但 daemon 没有 enc_key 的分片 rel_key 列表。 非空 ⇒ `wx init` 之后 WeChat 又分裂了新分片 → 必须重跑 `wx init`。",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "MetaStatus": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "ok"
+          ]
+        },
+        {
+          "description": "`session.db` 的最新时间明显领先于本次消息查询结果，说明数据可能过期或不完整。",
+          "type": "string",
+          "enum": [
+            "possibly_stale"
+          ]
+        },
+        {
+          "description": "最强信号：磁盘上出现 daemon 不认识的新分片，通常必须重跑 key extract（见 `RECOMMENDED_KEY_EXTRACT`）。",
+          "type": "string",
+          "enum": [
+            "possibly_stale_unknown_shards"
+          ]
+        },
+        {
+          "description": "调用方主动传了 `since` / `until` / `offset` 等窗口条件，结果天然是局部视图。",
+          "type": "string",
+          "enum": [
+            "windowed"
+          ]
+        }
+      ]
+    },
+    "MsgKey": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_]+:Msg_[0-9a-fA-F]{32}:[1-9][0-9]*$"
+    },
+    "SenderRef": {
+      "type": "object",
+      "required": [
+        "display_name",
+        "username"
+      ],
+      "properties": {
+        "display_name": {
+          "type": "string"
+        },
+        "username": {
+          "type": "string"
+        }
+      }
+    },
+    "SyncEvent": {
+      "type": "object",
+      "required": [
+        "event",
+        "key",
+        "seq"
+      ],
+      "properties": {
+        "event": {
+          "type": "string"
+        },
+        "key": {
+          "$ref": "#/definitions/MsgKey"
+        },
+        "message": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Message"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "seq": {
+          "type": "integer",
+          "format": "int64"
+        }
+      }
+    },
+    "VoiceRef": {
+      "type": "object",
+      "required": [
+        "available",
+        "server_id"
+      ],
+      "properties": {
+        "available": {
+          "type": "boolean"
+        },
+        "duration_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "server_id": {
+          "type": "integer",
+          "format": "int64"
+        }
+      }
+    },
+    "Warning": {
+      "type": "object",
+      "required": [
+        "code",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "source": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    }
+  }
+}

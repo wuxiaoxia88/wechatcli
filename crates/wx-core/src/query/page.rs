@@ -202,6 +202,7 @@ async fn messages_page_inner(
                 cursor.as_ref(),
                 cap,
                 &mut meta,
+                None,
             );
             match result {
                 Ok(rows) => messages.extend(rows),
@@ -291,8 +292,12 @@ fn read_table(
     cursor: Option<&SortKey>,
     cap: usize,
     meta: &mut ResponseMeta,
+    local_id: Option<i64>,
 ) -> Result<Vec<Message>> {
     let mut clauses = vec!["1=1".to_owned()];
+    if let Some(id) = local_id {
+        clauses.push(format!("local_id={id}"));
+    }
     let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
     if let Some(s) = opts.since {
         clauses.push("create_time>=?".into());
@@ -523,6 +528,86 @@ pub(crate) async fn voice_available(db: &DbCache, id: i64, meta: &mut ResponseMe
         }
     }
     found
+}
+
+/// Read precisely one journal key using the same decoder and DTO builder as history.
+pub async fn message_by_key(
+    db: &DbCache,
+    names: &Names,
+    key: &model::MsgKey,
+    meta: &mut ResponseMeta,
+) -> Result<Option<Message>> {
+    if !msg_table_re().is_match(&key.table) {
+        return Err(crate::Error::new("invalid_message_key", "消息表名无效").into());
+    }
+    let rel = format!("message/{}.db", key.shard);
+    let username = names
+        .md5_to_uname
+        .get(&key.table[4..])
+        .cloned()
+        .unwrap_or_default();
+    if username.is_empty() {
+        meta.warn(
+            "chat_unknown",
+            Some(key.to_string()),
+            "无法解析会话，保留消息键",
+        );
+    }
+    let mut rows = {
+        let conn = db
+            .open_query_conn(&rel)
+            .await?
+            .ok_or_else(|| crate::Error::new("db_open_failed", "分片不可用"))?
+            .0;
+        read_table(
+            &conn,
+            &key.shard,
+            &key.table,
+            &username,
+            names,
+            None,
+            &PageOptions::default(),
+            None,
+            1,
+            meta,
+            Some(key.local_id),
+        )?
+    };
+    if let Some(message) = rows.first_mut() {
+        if matches!(message.chat.kind, model::ChatKind::Group) {
+            match load_group_nicknames(db, &username).await {
+                Ok(map) => {
+                    if let Some(nick) = map.get(&message.sender.username) {
+                        message.sender.display_name = nick.clone();
+                    }
+                }
+                Err(_) => meta.warn("member_names_unavailable", None, "群昵称不可读"),
+            }
+            let sender = &message.sender.username;
+            message.is_self = !sender.is_empty()
+                && db
+                    .db_dir()
+                    .ancestors()
+                    .filter_map(|p| p.file_name())
+                    .filter_map(|s| s.to_str())
+                    .any(|s| {
+                        s == sender
+                            || s.strip_prefix(sender)
+                                .is_some_and(|suffix| suffix.starts_with('_'))
+                    });
+        }
+        if let Some(voice) = message.voice.as_mut() {
+            voice.available = voice_available(db, message.server_id, meta).await;
+            if !voice.available {
+                meta.warn(
+                    "voice_not_found",
+                    Some(key.to_string()),
+                    "语音未匹配到媒体数据",
+                );
+            }
+        }
+    }
+    Ok(rows.pop())
 }
 
 #[cfg(test)]

@@ -218,38 +218,6 @@ pub(crate) fn meta_for_shards(
     }
 }
 
-pub(crate) fn meta_for_global_query(
-    scanned: usize,
-    hit: usize,
-    unknown_shards: Vec<String>,
-    windowed: bool,
-    with_meta: bool,
-    debug_source: bool,
-    cache_modes: Option<HashMap<String, String>>,
-    shard_paths: Option<HashMap<String, String>>,
-) -> Meta {
-    Meta {
-        chat_latest_timestamp: None,
-        chat_latest_db: None,
-        session_last_timestamp: None,
-        shards_scanned: scanned,
-        shards_hit: hit,
-        unknown_shards: unknown_shards.clone(),
-        status: derive_status(None, None, &unknown_shards, windowed),
-        per_shard_latest: if with_meta || debug_source {
-            Some(HashMap::new())
-        } else {
-            None
-        },
-        cache_mode_per_shard: if with_meta || debug_source {
-            cache_modes
-        } else {
-            None
-        },
-        shard_paths: if debug_source { shard_paths } else { None },
-    }
-}
-
 pub(crate) async fn session_last_timestamp(db: &DbCache, username: &str) -> Option<i64> {
     let path = match db.get("session/session.db").await {
         Ok(Some(path)) => path,
@@ -467,7 +435,7 @@ pub async fn resolve_username(db: &DbCache, chat: &str, names: &Names) -> Result
 //
 // 优化点（对齐 other-wx-cli / 用户反馈）：
 // 1. 加密源 mtime 降序：优先热分片，避免先解密冷库
-// 2. `shard-meta.json` **按表** 时间窗过滤：since/until 可跳过不重叠分片
+// 2. `state.db.query_meta` **按表** 时间窗过滤：since/until 可跳过不重叠分片
 // 3. 打开后写回 per-table min/max create_time + Timestamp 表
 pub(crate) async fn find_msg_shards(
     db: &DbCache,

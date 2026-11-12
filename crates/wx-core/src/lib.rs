@@ -13,6 +13,8 @@ pub mod meta;
 pub mod query;
 pub mod scanner;
 pub mod shard_meta;
+pub mod state;
+pub mod sync;
 #[cfg(test)]
 mod testutil;
 

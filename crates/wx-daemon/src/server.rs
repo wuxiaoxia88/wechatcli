@@ -6,6 +6,36 @@ use super::cache::DbCache;
 use super::query::Names;
 use crate::ipc::{Request, Response};
 
+static SYNC: std::sync::OnceLock<tokio::sync::Mutex<wx_core::sync::Sync>> =
+    std::sync::OnceLock::new();
+pub async fn start_sync(db: Arc<DbCache>) -> Result<()> {
+    let state = wx_core::state::State::open(
+        &crate::config::cli_dir().join("state.db"),
+        &wx_core::keystore::account_hash(db.db_dir()),
+    )?;
+    let mut engine = wx_core::sync::Sync::new(state);
+    let settings = crate::config::load_config()?.sync;
+    engine.journal_limit = settings.journal_limit;
+    engine.tail_limit = settings.tail_rows;
+    engine.poll(&db).await?;
+    SYNC.set(tokio::sync::Mutex::new(engine))
+        .map_err(|_| anyhow::anyhow!("sync already initialized"))?;
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(settings.poll_ms)).await;
+            let result = { SYNC.get().unwrap().lock().await.poll(&db).await };
+            if let Err(e) = result {
+                SYNC.get().unwrap().lock().await.record_failure();
+                crate::event!(
+                    "[sync] ingest failed: {}",
+                    wx_core::Error::from_anyhow(&e).code
+                );
+            }
+        }
+    });
+    Ok(())
+}
+
 /// 启动 IPC server（Unix socket / Windows named pipe）
 pub async fn serve(db: Arc<DbCache>, names: Arc<tokio::sync::RwLock<Arc<Names>>>) -> Result<()> {
     #[cfg(unix)]
@@ -145,7 +175,64 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
         Arc::clone(&*guard)
     };
 
+    if matches!(
+        req,
+        SyncPull { .. }
+            | SyncAck { .. }
+            | SyncStatus
+            | SyncReset { .. }
+            | SyncBaseline { .. }
+            | NewMessages { .. }
+    ) {
+        let result: Result<serde_json::Value> = async {
+            let mut sync = SYNC
+                .get()
+                .ok_or_else(|| anyhow::anyhow!("sync unavailable"))?
+                .lock()
+                .await;
+            sync.poll(db).await?;
+            match req {
+                SyncPull {
+                    consumer,
+                    after,
+                    limit,
+                } => Ok(serde_json::to_value(
+                    sync.pull(db, &names_arc, consumer.as_deref(), after.as_deref(), limit)
+                        .await?,
+                )?),
+                SyncAck { consumer, cursor } => sync.ack(&consumer, &cursor),
+                SyncStatus => sync.status(),
+                SyncReset {
+                    consumer,
+                    delete,
+                    all,
+                } => sync.reset(consumer.as_deref(), delete, all),
+                SyncBaseline { backfill_days } => {
+                    sync.baseline(db, backfill_days).await?;
+                    let mut response = sync.status()?;
+                    response["next_cursor"] = serde_json::json!(sync.cursor(0)?);
+                    Ok(response)
+                }
+                NewMessages { limit, .. } => {
+                    let response = sync
+                        .pull(db, &names_arc, Some("__new_messages__"), None, limit)
+                        .await?;
+                    sync.ack("__new_messages__", response.next_cursor.as_deref().unwrap())?;
+                    Ok(serde_json::to_value(response)?)
+                }
+                _ => unreachable!(),
+            }
+        }
+        .await;
+        return match result {
+            Ok(v) => Response::ok(v),
+            Err(e) => Response::from_error(&e),
+        };
+    }
     match req {
+        SyncPull { .. } | SyncAck { .. } | SyncStatus | SyncReset { .. } | SyncBaseline { .. } => {
+            unreachable!()
+        }
         Ping => Response::ok(serde_json::json!({ "pong": true })),
         Sessions {
             include_folded,
@@ -268,18 +355,7 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
             Ok(v) => Response::ok(v),
             Err(e) => Response::from_error(&e),
         },
-        NewMessages {
-            state,
-            limit,
-            with_meta,
-            debug_source,
-        } => {
-            match query::q_new_messages(db, &names_arc, state, limit, with_meta, debug_source).await
-            {
-                Ok(v) => Response::ok(v),
-                Err(e) => Response::from_error(&e),
-            }
-        }
+        NewMessages { .. } => unreachable!(),
         Favorites {
             limit,
             fav_type,
@@ -438,6 +514,13 @@ async fn reload_config(
     use crate::config;
 
     let cfg = config::load_config()?;
+    if cfg.db_dir != db.db_dir() {
+        return Err(wx_core::Error::new(
+            "account_changed",
+            "账号目录已变化，请重启 daemon 以切换同步账号",
+        )
+        .into());
+    }
     let all_keys: std::collections::HashMap<String, String> =
         wx_core::keystore::load_keys(&cfg.db_dir)?
             .into_iter()

@@ -1,6 +1,6 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "title": "ListResponse_for_Message",
+  "title": "ListResponse_for_SyncEvent",
   "type": "object",
   "required": [
     "data",
@@ -10,7 +10,7 @@
     "data": {
       "type": "array",
       "items": {
-        "$ref": "#/definitions/Message"
+        "$ref": "#/definitions/SyncEvent"
       }
     },
     "meta": {
@@ -930,6 +930,36 @@
         },
         "username": {
           "type": "string"
+        }
+      }
+    },
+    "SyncEvent": {
+      "type": "object",
+      "required": [
+        "event",
+        "key",
+        "seq"
+      ],
+      "properties": {
+        "event": {
+          "type": "string"
+        },
+        "key": {
+          "$ref": "#/definitions/MsgKey"
+        },
+        "message": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Message"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "seq": {
+          "type": "integer",
+          "format": "int64"
         }
       }
     },

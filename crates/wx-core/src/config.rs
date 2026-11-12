@@ -31,11 +31,30 @@ mod recommended_cmd_tests {
 pub struct Config {
     #[serde(default)]
     pub wechat_version: String,
+    #[serde(default)]
+    pub sync: SyncConfig,
     pub db_dir: PathBuf,
     pub keys_file: PathBuf,
     pub decrypted_dir: PathBuf,
     #[serde(default)]
     pub wechat_process: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SyncConfig {
+    pub journal_limit: usize,
+    pub tail_rows: usize,
+    pub poll_ms: u64,
+}
+impl Default for SyncConfig {
+    fn default() -> Self {
+        Self {
+            journal_limit: 500_000,
+            tail_rows: 50,
+            poll_ms: 1500,
+        }
+    }
 }
 
 /// 从当前工作目录 / <exe_dir> / $HOME/.wx-cli 加载配置
@@ -86,7 +105,19 @@ pub fn load_config() -> Result<Config> {
         .unwrap_or(default_wechat_process())
         .to_string();
 
+    let sync: SyncConfig = raw
+        .get("sync")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
+    if sync.journal_limit == 0 || sync.tail_rows == 0 || sync.poll_ms < 200 {
+        anyhow::bail!(
+            "invalid sync config: journal_limit/tail_rows must be positive, poll_ms >= 200"
+        );
+    }
     Ok(Config {
+        sync,
         wechat_version: raw
             .get("wechat_version")
             .and_then(|v| v.as_str())

@@ -14,11 +14,34 @@ pub struct KeyInfo {
 }
 pub fn command_schemas() -> BTreeMap<&'static str, RootSchema> {
     BTreeMap::from([
+        (
+            "sync-pull",
+            schema_for!(ListResponse<crate::sync::SyncEvent>),
+        ),
+        (
+            "sync-ack",
+            schema_for!(ListResponse<crate::sync::AckResult>),
+        ),
+        (
+            "sync-status",
+            schema_for!(ListResponse<crate::sync::SyncStatus>),
+        ),
+        (
+            "sync-reset",
+            schema_for!(ListResponse<crate::sync::ResetResult>),
+        ),
+        (
+            "sync-baseline",
+            schema_for!(ListResponse<crate::sync::SyncStatus>),
+        ),
         ("history", schema_for!(ListResponse<Message>)),
         ("search", schema_for!(ListResponse<SearchHit>)),
         ("timeline", schema_for!(ListResponse<Message>)),
-        ("new-messages", schema_for!(ListResponse<Message>)),
-        ("watch", schema_for!(ListResponse<Message>)),
+        (
+            "new-messages",
+            schema_for!(ListResponse<crate::sync::SyncEvent>),
+        ),
+        ("watch", schema_for!(ListResponse<crate::sync::SyncEvent>)),
         ("export", schema_for!(ListResponse<Message>)),
         ("sessions", schema_for!(ListResponse<Session>)),
         ("unread", schema_for!(ListResponse<Session>)),

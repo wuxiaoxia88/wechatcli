@@ -19,6 +19,7 @@ pub mod sns_feed;
 pub mod sns_notifications;
 pub mod sns_search;
 pub mod stats;
+pub mod sync;
 pub mod timeline;
 pub mod transport;
 pub mod unread;
@@ -54,6 +55,11 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// 增量同步：pull → 处理 → ack
+    Sync {
+        #[command(subcommand)]
+        command: sync::SyncCommand,
+    },
     /// 初始化：检测数据目录并扫描加密密钥
     Init {
         /// 强制重新扫描（与已有有效密钥合并，不会因部分失败而清空）
@@ -596,6 +602,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             },
         ),
         Commands::Members { chat, json } => members::cmd_members(chat, json),
+        Commands::Sync { command } => sync::run(command),
         Commands::NewMessages { limit, json } => new_messages::cmd_new_messages(
             limit,
             OutputOpts {

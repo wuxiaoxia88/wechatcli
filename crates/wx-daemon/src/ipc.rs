@@ -7,6 +7,27 @@ use std::collections::HashMap;
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
     Ping,
+    SyncPull {
+        consumer: Option<String>,
+        after: Option<String>,
+        #[serde(default = "default_limit_100")]
+        limit: usize,
+    },
+    SyncAck {
+        consumer: String,
+        cursor: String,
+    },
+    SyncStatus,
+    SyncReset {
+        consumer: Option<String>,
+        #[serde(default)]
+        delete: bool,
+        #[serde(default)]
+        all: bool,
+    },
+    SyncBaseline {
+        backfill_days: Option<u32>,
+    },
     Sessions {
         #[serde(default)]
         include_folded: bool,
@@ -82,8 +103,7 @@ pub enum Request {
         chat: String,
     },
     NewMessages {
-        /// 上次检查时各会话的 last_timestamp 快照（username -> ts）
-        /// None 表示首次运行，会返回 new_state 供下次使用
+        /// Deprecated wire field; ignored. Incremental state lives in state.db.
         #[serde(skip_serializing_if = "Option::is_none")]
         state: Option<HashMap<String, i64>>,
         #[serde(default = "default_limit_200")]
@@ -270,6 +290,10 @@ fn default_limit_200() -> usize {
 }
 fn is_false(v: &bool) -> bool {
     !*v
+}
+
+fn default_limit_100() -> usize {
+    100
 }
 
 #[cfg(test)]

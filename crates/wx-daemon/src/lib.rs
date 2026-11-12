@@ -110,6 +110,8 @@ async fn async_run() -> Result<()> {
     // 用 tokio::sync::RwLock 允许 guard 跨 await（当前不跨，为未来 reload 留余地）。
     let names_arc = Arc::new(tokio::sync::RwLock::new(Arc::new(names)));
 
+    server::start_sync(Arc::clone(&db)).await?;
+
     // 启动 IPC server（阻塞）
     let serve_result = server::serve(Arc::clone(&db), Arc::clone(&names_arc)).await;
     cleanup_ipc_files();

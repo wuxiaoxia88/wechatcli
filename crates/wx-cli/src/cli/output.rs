@@ -56,7 +56,17 @@ fn print_text(value: &serde_json::Value) -> anyhow::Result<()> {
         .or_else(|| value.as_array())
     {
         for row in rows {
-            if row.get("key").is_some() || row.get("message").is_some() {
+            if row.get("event").is_some() {
+                println!(
+                    "{}  {}  {}",
+                    row["seq"],
+                    row["event"].as_str().unwrap_or(""),
+                    row["key"].as_str().unwrap_or("")
+                );
+                if let Some(m) = row.get("message").filter(|m| m.is_object()) {
+                    println!("{}", m["text"].as_str().unwrap_or(""));
+                }
+            } else if row.get("key").is_some() || row.get("message").is_some() {
                 let m = row.get("message").unwrap_or(row);
                 println!(
                     "{}  {}  {}",

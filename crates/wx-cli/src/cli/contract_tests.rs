@@ -109,9 +109,11 @@ fn typed_response<T: serde::de::DeserializeOwned + serde::Serialize>(
 fn handler_response(name: &str, row: serde_json::Value) -> serde_json::Value {
     use wx_core::model::*;
     match name {
-        "history" | "timeline" | "new-messages" | "watch" | "export" => {
-            typed_response::<Message>(row)
-        }
+        "history" | "timeline" | "export" => typed_response::<Message>(row),
+        "new-messages" | "watch" | "sync-pull" => typed_response::<wx_core::sync::SyncEvent>(row),
+        "sync-ack" => typed_response::<wx_core::sync::AckResult>(row),
+        "sync-reset" => typed_response::<wx_core::sync::ResetResult>(row),
+        "sync-status" | "sync-baseline" => typed_response::<wx_core::sync::SyncStatus>(row),
         "search" => typed_response::<SearchHit>(row),
         "sessions" | "unread" => typed_response::<Session>(row),
         "contacts" => typed_response::<Contact>(row),
@@ -127,6 +129,8 @@ fn handler_response(name: &str, row: serde_json::Value) -> serde_json::Value {
         "doctor-disk" => wx_core::query::contract::typed_list(
             vec![wx_core::disk::Audit {
                 total_bytes: 0,
+                state_db_bytes: 0,
+                journal_rows: Some(0),
                 items: Default::default(),
                 unexpected: vec![],
                 logs_over_quota: false,
@@ -175,6 +179,9 @@ fn every_schema_data_command_keeps_nonempty_envelope() {
             // output boundary with synthetic typed output, avoiding OS access.
             "doctor" | "doctor-disk" | "key-list" => {
                 output::print_value(&response, &output::resolve(true)).unwrap()
+            }
+            "sync-pull" | "sync-ack" | "sync-reset" | "sync-status" | "sync-baseline" => {
+                output::print_response(&response, &opts).unwrap()
             }
             "watch" => watch::print_event(&response, &opts).unwrap(),
             "new-messages" => {

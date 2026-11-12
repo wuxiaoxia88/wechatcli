@@ -16,13 +16,12 @@ const ALLOWED: &[&str] = &[
     "daemon.lock",
     "daemon.status",
     "daemon.sock",
-    "last_check.json",
-    "watch_state.json",
-    "shard-meta.json",
 ];
 #[derive(Serialize, schemars::JsonSchema)]
 pub struct Audit {
     pub total_bytes: u64,
+    pub state_db_bytes: u64,
+    pub journal_rows: Option<u64>,
     pub items: std::collections::BTreeMap<String, u64>,
     pub unexpected: Vec<String>,
     pub logs_over_quota: bool,
@@ -43,6 +42,8 @@ fn size(path: &Path) -> Result<u64> {
 pub fn audit(root: &Path) -> Result<Audit> {
     let mut a = Audit {
         total_bytes: 0,
+        state_db_bytes: 0,
+        journal_rows: None,
         items: Default::default(),
         unexpected: vec![],
         logs_over_quota: false,
@@ -66,6 +67,8 @@ pub fn audit(root: &Path) -> Result<Audit> {
         .total_bytes
         .saturating_sub(a.items.get("models").copied().unwrap_or(0))
         > DATA_LIMIT;
+    a.state_db_bytes = a.items.get("state.db").copied().unwrap_or(0);
+    // Do not open SQLite in the quota hot path: it can touch shm even for reads.
     a.unexpected.sort();
     Ok(a)
 }

@@ -29,16 +29,52 @@ wx doctor --disk --json
 
 占位文件夹的 `chat.kind=folded`、`is_placeholder=true`；对其查询 history/members 会返回 `folded_session`。使用 `wx sessions --include-folded --json` 补列联系人中的公众号和群，再选择具体 username。补列项没有最近会话数据时，时间和未读数为 0；该选项不推断文件夹归属。
 
-M3 增量同步、M4 转写和 M5 MCP 尚未实现。旧 `new-messages` / `watch` 是秒级时间戳轮询，不提供可靠增量消费保证。
+M3 增量同步已实现；M4 转写和 M5 MCP 尚未实现。
+
+## 推荐增量流程
+
+每个 Agent 使用固定且独立的 consumer 名称。首次启动 daemon 建立当前基线，不自动导入历史；首次使用 consumer 也从 journal 当前头部开始。因此先注册 consumer，再等待新消息：
+
+```sh
+wx sync pull --consumer my-agent --limit 100 --json
+# 处理 data；持久保存处理结果后，确认本次返回的 next_cursor
+wx sync ack --consumer my-agent --cursor '<next_cursor>' --json
+wx sync status --json
+```
+
+持续执行 pull → 处理 → ack。不 ack 会重拉同一批事件；按 `(account_id, key)` 幂等去重（account_id 从 sync status 获取）。每项为 `{seq,event,key,message}`：`message` 事件的正文在消费时在线读取；`revoked` 事件用原 key 删除或标记已同步内容。事件按 journal seq 消费，不要按 create_time 过滤，迟到消息的时间可能更早。
+
+`message=null` 或 `meta.complete=false` 时必须检查 warnings，不能当作无消息。缺密钥的分片不会推进高水位，修复后会补读；源行已删除时会保留键并报告 `message_missing`。`chat_unknown` 表示新表尚无法解析会话，消息仍保留。`table_reset` 表示源表序列回退，该表已重新建立基线，需要 history 补数据；该警告在下一次成功 pull 中报告一次。
+
+撤回检测仅覆盖每张表最近 50 行（可配置）。daemon 停止期间的新增消息可在重启后补齐；撤回只在旧、新 tail 重叠范围内可被发现，不能保证发现很久以前消息的撤回。首次基线之前已发生的撤回不会生成事件。
+
+`cursor_expired` 表示位置落后于裁剪点（默认保留 50 万行）：先用 history 补齐缺失区间并按 key 去重，再执行 `wx sync reset --consumer my-agent --json` 移到当前头部。恢复期间应协调暂停处理，避免把补齐期间的新事件跳过；需要精确追赶时，先注册独立恢复 consumer 固定当前起点，再用 history 补到此起点，然后消费恢复 consumer。不要在不补数据的情况下无声 reset。`invalid_cursor` 可能由账号切换、重建基线、reset --all 或游标越界引起，核对账号后采用同样的恢复流程。
+
+其他用法：
+
+```sh
+wx sync pull --after '<next_cursor>' --limit 100 --json  # 无状态，不读写 consumer
+wx sync reset --consumer my-agent --delete --json       # 删除该 consumer
+wx sync baseline --backfill-days 7 --json               # 重建当前账号 epoch 和基线，回灌近 7 天
+wx sync reset --all --json                              # 仅重置当前账号，不删除其他账号数据
+```
+
+`baseline` 会清除当前账号的 journal/consumer、高水位和 tail，并使旧游标失效。其返回的 next_cursor 指向回灌起点，可传给 `pull --after` 读取回灌；在回灌后新建 consumer 仍从当前头部开始。若回灌超过 journal 上限，起点游标也会明确返回 cursor_expired，应缩小回灌窗口或用 history。
+
+`new-messages` 保留原参数，使用内置 `__new_messages__` consumer，并在服务端自动 ack；需要处理成功后才确认的场景应使用 sync。`watch` 保留原参数，使用独立 `__watch__` consumer，输出成功后 ack，逐批输出完整 M2 信封。两个内置名称应留给对应命令；多个 watch 进程共享同一消费位置。
+
+旧 JSON 状态首次启动时导入 state.db 后删除。旧时间戳只能保守重放边界秒，可能包含之前已读的消息，应按 key 去重。
+
+可在 config.json 中加入 `"sync":{"journal_limit":500000,"tail_rows":50,"poll_ms":1500}`；正整数，poll_ms 至少 200，修改后重启 daemon。换账号目录后也须重启 daemon，确保 Keychain、查询连接和同步身份一致。
 
 ## JSON 契约
 
 成功列表统一为 `{"data": [...], "meta": {"complete": true, "warnings": [], "sources": {}}, "next_cursor": null}`。
 
 - 必须检查 `meta.complete`。为 false 时，warnings 会说明分片缺密钥、表读取失败、内容解码失败或语音未匹配等原因；不能把空 data 当成“没有消息”。
-- `sources` 是本次实际打开的数据源及读取方式。辅助命令的新鲜度信息在 `meta.freshness`；旧轮询状态在 `meta.context.new_state`。
+- `sources` 是本次实际打开的数据源及读取方式。辅助命令的新鲜度信息在 `meta.freshness`；新 consumer 的起始提示在 `meta.context`。
 - sessions / unread 的每项包含 `is_placeholder`、`chat`、`unread`、`create_time`、`summary`、`sender`。联系人使用 `username`、`display_name`、`kind`；成员还含 `nickname`、`is_owner`、`contact_display_name`。
-- history / timeline / new-messages 的每项是 Message；search 的每项是 `{"message": Message}`。
+- history / timeline 的每项是 Message；sync pull / new-messages / watch 每项是同步事件；search 的每项是 `{"message": Message}`。
 - Message 稳定键 `key` 是 `<分片名>:Msg_<32位哈希>:local_id` 字符串。不能只用 local_id 去重；它会跨分片、跨表重复。
 - Message 始终有 `server_id`、`sort_seq`、`create_time`（Unix 秒）、`time`（本地时区 RFC3339）、`chat`、`sender`、`is_self`、`kind`、`type_code`、`sub_type`、`text`、`content`、`voice`、`attachment_id`。可空字段输出 null。
 - `content` 是带 kind 标签的结构化对象。引用有被引用消息的 server_id；合并转发有 items；无法解析的 XML 保留在 raw。解压失败的原字节以 `base64:` 形式保留，并标记不完整。
@@ -61,8 +97,10 @@ JSON 错误在 stdout 输出 `{"error":{"code":"...","message":"中文说明","h
 | missing_key | 提示用户在本机补密钥 |
 | db_open_failed | 检查源库可读性和密钥；禁止解密落盘回退 |
 | permission_denied | 提示用户检查终端的完全磁盘访问权限 |
-| invalid_cursor | 使用相同条件从第一页重查 |
-| invalid_argument | 修正参数；limit 范围 1–10000 |
+| invalid_cursor | history/search 重新从第一页查询；sync 核对账号和 epoch 后按增量恢复流程处理 |
+| cursor_expired | 使用 history 补齐，再重建 consumer 基线，禁止静默跳过 |
+| account_changed | 重启 daemon 后核对 sync status 中的账号身份 |
+| invalid_argument | 修正参数；history/search 的 limit 范围 1–10000；sync 为 1–1000 |
 | daemon_unavailable | 检查 daemon 状态与本机日志 |
 | internal | 保留错误码，向用户报告失败 |
 
