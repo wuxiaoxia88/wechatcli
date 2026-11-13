@@ -10,6 +10,8 @@ SQLCipher 在线只读访问加密库，不解密整库落盘；密钥进入 mac
 
 ## 要求与安装
 
+微信升级后恢复：在系统自带“终端”运行 `sh scripts/wechat-after-upgrade.sh --check`；本人使用 `--fix` 逐步确认，详见 [部署清单](docs/deploy-new-mac.md#2-系统权限与微信重签名你在新-mac-上做)。
+
 部署到另一台 Mac：按 [新 Mac 部署清单](docs/deploy-new-mac.md) 逐项执行。
 给 AI Agent 对接：把 [Agent 对接手册](docs/AGENT_GUIDE.md) 交给 Agent 阅读。
 

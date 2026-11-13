@@ -96,6 +96,16 @@ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc
 
 ## 2. 系统权限与微信重签名（你在新 Mac 上做）
 
+推荐先在系统自带“终端”App 中运行恢复脚本（需要 `python3`，脚本可独立复制）：
+
+```bash
+sh scripts/wechat-after-upgrade.sh --check    # 默认只检查
+sh scripts/wechat-after-upgrade.sh --dry-run  # 查看命令，不执行
+sh scripts/wechat-after-upgrade.sh --fix      # 每步确认，可跳过；由你本人执行
+```
+
+`WX` 可覆盖默认的 `~/.local/bin/wx` 路径。脚本不自动取钥；TCC 无法读取时会明确提示。微信已由系统正常启动时，隔离标记和权限无需处理；未运行时先双击启动再检查。runtime 签名仍需重签名。SSH 中钥匙串访问失败不计入脚本退出状态，最终诊断请在本机终端进行。以下手动步骤保留作为备选。
+
 ### 2.1 给“终端”开完全磁盘访问权限
 
 系统设置 → 隐私与安全性 → **完全磁盘访问权限** → 添加“终端”App → 完全退出终端（⌘Q）后重新打开。
@@ -271,7 +281,7 @@ python3 scripts/acceptance.py "$HOME/.local/bin/wx" --chat '<会话>' --group '<
 
 | 事件 | 要做的事 |
 |---|---|
-| **微信升级** | 升级会恢复官方签名，需要重做 **2.2 重签名 → 2.3 两步修复**。密钥通常继续有效；运行 `wx doctor --json`，如果“关键分片密钥”失败，再做第 3 节 |
+| **微信升级** | 在系统自带“终端”运行 `sh scripts/wechat-after-upgrade.sh --check`，按检查建议由本人运行 `--fix` 逐步确认恢复（系统正常启动时无需处理隔离标记和权限）；可先用 `--dry-run` 查看命令。手动备选见 **2.2 → 2.3**；关键分片缺钥时见第 3 节 |
 | **wx 升级** | 构建机签名安装后，按 1A 第 ② ③ 步推送；不需要重新授权 |
 | **证书到期（每年）** | 已安装的 wx 不受影响。下次更新 wx 前，在构建机上续期证书，步骤见 [dev-signing.md 的“证书续期”](dev-signing.md#证书续期) |
 | **换微信账号** | 新账号重做第 3、4 节。每个账号的钥匙串条目独立，互不影响 |
