@@ -27,7 +27,7 @@
 
 仅支持 macOS（Apple Silicon；Intel 构建与语音原生库兼容性需本机验证）。
 所有 crate 统一版本 0.7.0；改版本运行 cargo update --workspace。
-无远程发布流程，不提交、不 push。refs/ 只读且不进入产物。
+有私有 GitHub 远程 `wuxiaoxia88/wechatcli`；Codex 不提交、不 push，提交和推送由 Claude 在用户要求时执行。没有公开 release / npm 发布。refs/ 只读且不进入产物。
 Codex 分步实现，每步 cargo test，最终 fmt/clippy/test/release 并写报告；
 Claude 在本机执行安装、真实 Keychain/微信查询、MCP 与卸载验收。
 替换任何 wx 产物前先 rm -f，再复制。禁止 sudo、系统设置修改或微信重签名；

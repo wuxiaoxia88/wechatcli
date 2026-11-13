@@ -34,6 +34,17 @@ pub fn is_alive() -> bool {
     }
 }
 
+/// Read-only status; never starts a daemon or exposes paths/account identifiers.
+pub fn daemon_status() -> serde_json::Value {
+    let socket_ok = is_alive();
+    let pid = read_pid_file(&config::pid_path())
+        .ok()
+        .flatten()
+        .filter(|p| pid_belongs_to_daemon(p).unwrap_or(false))
+        .map(|p| p.pid);
+    serde_json::json!({"running": socket_ok || pid.is_some(), "pid": pid, "socket_ok": socket_ok})
+}
+
 /// 确保 daemon 运行，必要时自动启动
 pub fn ensure_daemon() -> Result<()> {
     if is_alive() {

@@ -62,6 +62,18 @@ fn probe(tool: &str) -> bool {
     child.wait().unwrap();
     drop(input);
     reader.join().unwrap();
+    // The detached daemon inherits the startup lock. Hold it while deleting so
+    // startup failure reporting cannot race directory removal after MCP exits.
+    use std::os::fd::AsRawFd;
+    std::fs::create_dir_all(home.join(".wechatcli")).unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(home.join(".wechatcli/daemon.lock"))
+        .unwrap();
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
     std::fs::remove_dir_all(home).unwrap();
     success
 }

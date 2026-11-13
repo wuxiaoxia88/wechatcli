@@ -5,25 +5,21 @@ use anyhow::Result;
 
 pub fn cmd_daemon(cmd: DaemonCommands) -> Result<()> {
     match cmd {
-        DaemonCommands::Status => cmd_status(),
+        DaemonCommands::Status { json } => cmd_status(json),
         DaemonCommands::Stop => cmd_stop(),
         DaemonCommands::Logs { follow, lines } => cmd_logs(follow, lines),
     }
 }
 
-fn cmd_status() -> Result<()> {
-    if transport::is_alive() {
-        let pid_path = config::pid_path();
-        let pid = std::fs::read_to_string(&pid_path)
-            .map(|s| {
-                serde_json::from_str::<serde_json::Value>(&s)
-                    .ok()
-                    .and_then(|v| v.get("pid").and_then(|p| p.as_u64()))
-                    .map(|pid| pid.to_string())
-                    .unwrap_or_else(|| s.trim().to_string())
-            })
-            .unwrap_or_else(|_| "?".into());
-        println!("wx-daemon 运行中 (PID {})", pid);
+fn cmd_status(json: bool) -> Result<()> {
+    let status = transport::daemon_status();
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"data": [status], "meta": {"complete": true, "warnings": [], "sources": {}}, "next_cursor": null})
+        );
+    } else if status["running"] == true {
+        println!("wx-daemon 运行中 (PID {})", status["pid"]);
     } else {
         println!("wx-daemon 未运行");
     }

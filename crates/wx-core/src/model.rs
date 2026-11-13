@@ -425,6 +425,7 @@ pub struct Statistics {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DoctorCheck {
     pub name: String,
+    /// 检查正常。daemon 未运行（下次查询自动启动）也为 true；运行但无响应为 false。
     pub ok: bool,
     pub detail: String,
     pub fix: Option<String>,

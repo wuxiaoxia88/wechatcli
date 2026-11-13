@@ -33,6 +33,10 @@ if sys.argv[1] != "mcp":
         value["meta"] = dict(complete=False, warnings=[dict(code="missing_key", source="favorite/favorite.db")])
     if sys.argv[1] == "doctor" and "doctorgap" in sys.argv[0]:
         value["data"] = [dict(ok=False, known_key_gap=True, missing_sources=["message/biz_message_0.db"])]
+    if sys.argv[1] == "doctor" and "stopped" in sys.argv[0]:
+        value["data"] = [dict(name="daemon socket", ok=True, detail="not running; starts on query")]
+    if sys.argv[1] == "doctor" and "badsocket" in sys.argv[0]:
+        value["data"] = [dict(name="daemon socket", ok=False, detail="unresponsive")]
     print(json.dumps(value))
 else:
     for line in sys.stdin:
@@ -56,8 +60,8 @@ else:
     (root/".wechatcli").mkdir()
     (root/"source").mkdir()
     (root/".wechatcli"/"config.json").write_text(json.dumps(dict(db_dir=str(root/"source"))))
-    for name in ("wx", "partial-wx", "gap-wx", "doctorgap-wx"):
-        partial = name == "partial-wx"
+    for name in ("wx", "partial-wx", "gap-wx", "doctorgap-wx", "stopped-wx", "badsocket-wx"):
+        partial = name in ("partial-wx", "badsocket-wx")
         active = root/name
         if name != "wx":
             active.write_bytes(binary.read_bytes())
@@ -71,7 +75,7 @@ else:
         assert "PRIVATE_MARKER" not in output.getvalue()
     (root/".wechatcli"/"unknown").symlink_to(root)
     assert snapshot(root/".wechatcli")["unexpected_file_count"] == 1
-print("synthetic checks: 5 passed")
+print("synthetic checks: 7 passed")
 
 # Disk sampler: read a synthetic journal, reject data-directory output, preserve data.
 import sqlite3

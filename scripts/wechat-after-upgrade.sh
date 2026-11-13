@@ -116,7 +116,7 @@ def doctor():
     if '关键分片密钥' in failed:
         print('取钥指引：见 docs/deploy-new-mac.md 第 3 节。先停在登录界面，在终端手动运行：')
         print('sudo "$WX" key extract --hook-seconds 180（WX 指向 wx；默认 ~/.local/bin/wx）')
-        print('等待开始后登录；再以普通用户运行 wx key list --json 迁入钥匙串。冷分片用 600 秒等待并翻旧记录、播放语音；不自动取钥。')
+        print('看到“LLDB 正在附加，等待 180s（到期自动 detach）…”后登录（仅表示子进程已启动，若随后报错需处理后重试）；再以普通用户运行 wx key list --json 迁入钥匙串。冷分片用 600 秒等待并翻旧记录、播放语音；不自动取钥。')
     if os.environ.get('SSH_CONNECTION') or os.environ.get('SSH_TTY'):
         print('SSH 会话中钥匙串相关检查必然失败，属于正常现象；钥匙串访问失败不计入退出状态，请在本机终端验收。')
         failed = [name for name in failed if name not in ('钥匙串访问', 'Keychain')]

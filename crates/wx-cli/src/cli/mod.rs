@@ -177,8 +177,11 @@ enum Commands {
         #[arg(short = 'n', long, default_value = "500")]
         limit: usize,
         /// 输出格式 [markdown|txt|json|yaml]
-        #[arg(short = 'f', long, default_value = "markdown", value_parser = ["markdown", "txt", "json", "yaml"])]
-        format: String,
+        #[arg(short = 'f', long, value_parser = ["markdown", "txt", "json", "yaml"])]
+        format: Option<String>,
+        /// 输出标准 JSON 信封
+        #[arg(long)]
+        json: bool,
         /// 输出文件（默认 stdout）
         #[arg(short = 'o', long)]
         output: Option<String>,
@@ -470,7 +473,10 @@ enum MediaAction {
 #[derive(Subcommand)]
 pub enum DaemonCommands {
     /// 查看 daemon 运行状态
-    Status,
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
     /// 停止 daemon
     Stop,
     /// 查看 daemon 日志
@@ -591,8 +597,16 @@ fn dispatch(cli: Cli) -> Result<()> {
             until,
             limit,
             format,
+            json,
             output,
         } => {
+            if json && format.as_deref().is_some_and(|f| f != "json") {
+                let mut error = wx_core::Error::new("invalid_argument", "--json 与导出格式冲突");
+                error.hint =
+                    Some("使用 --json 或 -f json；不要同时指定 -f markdown|txt|yaml".into());
+                return Err(error.into());
+            }
+            let format = format.unwrap_or_else(|| if json { "json" } else { "markdown" }.into());
             let export_json = format == "json";
             export::cmd_export(
                 chat,
@@ -831,9 +845,9 @@ impl Cli {
             self.command,
             Commands::Asr { .. }
                 | Commands::Daemon {
-                    cmd: DaemonCommands::Stop
+                    cmd: DaemonCommands::Stop | DaemonCommands::Status { .. }
                 }
                 | Commands::Doctor { disk: true, .. }
-        )
+        ) || matches!(&self.command, Commands::Export { json: true, format: Some(f), .. } if f != "json")
     }
 }

@@ -10,7 +10,7 @@
 1. **只读**：本项目不能发送消息，不能修改、删除微信里的任何内容。
 2. **两种接入方式**：支持 MCP 的客户端用 MCP 工具（第 2 节）；其他情况用命令行 `wx <命令> --json`（第 3 节）。两者返回的 JSON 结构完全相同。
 3. **程序路径**：`wx` 安装在 `$HOME/.local/bin/wx`。在配置文件、子进程调用里一律写**绝对路径**（例如 `/Users/<用户名>/.local/bin/wx`）。
-4. **命令行必须加 `--json`**，否则输出的是给人看的文本。例外：`export` 不接受 `--json`，用 `-f json` 输出同样的 JSON 信封；`daemon status` 只有文本输出。
+4. **命令行必须加 `--json`**，否则输出的是给人看的文本。`export --json` 等同于 `-f json`；`daemon status --json` 返回状态信封。
 5. **每次都检查 `meta.complete`**。为 `false` 时必须读 `meta.warnings`，不能把空的 `data` 当成“没有消息”。`complete=true` 时也可能带 warnings（例如个别消息 XML 解析失败、发送人未知），这类是提示性的：结果可以使用，但相关消息的字段可能不全。
 6. **出错看 `error.code`**，按第 7 节的表格处理，不要靠猜。
 7. **翻页只用 `next_cursor`**：原样传回，直到它为 `null`。不要自己拼游标，也不要解码。
@@ -153,7 +153,7 @@ args = ["mcp"]
 | `search <关键词>` | 搜索消息 | `--in <会话>`（可重复），`-n`（默认 20），`--cursor`，`--since`，`--until`，`--type` |
 | `timeline` | 跨会话按时间合并的消息流（从新到旧） | `-n`（默认 50），`--cursor`，`--offset`，`--since`，`--until`，`--after`，`--type`；翻页见 5.5 节 |
 | `stats <会话>` | 统计：总数、按类型、按小时、发言最多的人 | `--since`，`--until` |
-| `export <会话>` | 导出聊天记录（不接受 `--json`） | `-f markdown\|txt\|json\|yaml`，`-n`（默认 500），`-o 文件`，`--since`，`--until` |
+| `export <会话>` | 导出聊天记录 | `-f markdown\|txt\|json\|yaml`，`-n`（默认 500），`-o 文件`，`--since`，`--until` |
 | `attachments <会话>` | 列出图片附件，返回 `attachment_id` | `-n`，`--offset`，`--since`，`--until` |
 | `extract <attachment_id> -o <路径>` | 把一张图片解密写到指定文件 | `--overwrite` |
 | `voice transcribe <会话> <key或server_id>` | 单条语音转文字 | — |
@@ -182,7 +182,7 @@ args = ["mcp"]
 | `doctor --disk --json` | 磁盘占用与白名单审计 |
 | `asr status --json` | 语音模型是否已安装 |
 | `key list --json` | 已有密钥覆盖哪些库（不输出密钥本身） |
-| `daemon status` / `daemon logs -n 50` | 后台服务状态与日志 |
+| `daemon status --json` / `daemon logs -n 50` | 后台服务状态与日志 |
 
 ### 3.3 时间格式
 
@@ -403,10 +403,12 @@ timeline 推荐用 `--cursor <next_cursor>` 翻页，原样回传直到为 null�
 
 ```bash
 "$WX" export '<会话>' -f markdown -n 1000 -o ~/Desktop/chat.md
-"$WX" export '<会话>' -f json --since '2026-11-01' -n 5000 -o /tmp/chat.json
+"$WX" export '<会话>' --json --since '2026-11-01' -n 5000 -o /tmp/chat.json
 ```
 
-不加 `-o` 时，结果输出到 stdout。`export` 不接受 `--json` 参数，加了会报参数错误；`-f json` 输出的就是标准 JSON 信封 `{data, meta, next_cursor}`。
+`--json` 不能与 `-f markdown|txt|yaml` 同时使用。
+
+不加 `-o` 时，结果输出到 stdout。`--json` 或 `-f json` 输出标准 JSON 信封 `{data, meta, next_cursor}`。
 
 ### 5.10 朋友圈、收藏、公众号
 
@@ -552,11 +554,11 @@ MCP 版本：循环调用 `sync_pull({"consumer": "my-agent", "limit": 100})`，
 "$WX" sync status --json     # 同步是否在推进、各 consumer 的位置
 "$WX" asr status --json      # 语音模型是否已安装
 "$WX" key list --json        # 哪些数据库有密钥（不含密钥本身）
-"$WX" daemon status
+"$WX" daemon status --json
 "$WX" daemon logs -n 50
 ```
 
-`doctor` 中的“daemon socket”失败通常只表示后台服务当前没在运行，下一次查询会自动启动它。
+后台服务未运行时，“daemon socket”检查正常，下一次查询会自动启动；进程运行但无响应才报告失败。
 
 ---
 

@@ -24,6 +24,8 @@ wx search '<keyword>' --in '<chat>' --json -n 20 --cursor '<next_cursor>'
 wx timeline --json -n 50
 wx timeline --json -n 50 --cursor '<next_cursor>'
 wx attachments '<chat>' --json
+wx export '<chat>' --json
+wx daemon status --json
 wx doctor --json
 wx doctor --disk --json
 ```
@@ -152,3 +154,5 @@ MCP 补充错误：`chat_not_allowed` 表示隐私策略拒绝整批结果，应
 CLI 与 MCP 使用相同时间解析入口。`process_access_denied` 表示签名预检或进程访问被拒绝，请用户按 hint 检查 sudo / 签名及风险；`permission_denied` 请用户在系统自带“终端”App 中运行并确认完全磁盘访问权限。Agent 不执行 sudo 或重签。
 
 extract 输出目录必须已存在且可写；无效或过期 attachment_id、目录不存在返回 invalid_argument，权限不足返回 permission_denied。输出采用同目录临时文件和原子 rename，失败清理临时文件。timeline 的 --cursor 不可与 --offset（包括 0）或 --after 混用，返回 invalid_argument 及 hint。
+
+`export --json` 等同于 `-f json`，不能与 `-f markdown|txt|yaml` 混用。daemon 未运行是正常状态，下次查询自动启动。

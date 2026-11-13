@@ -210,9 +210,19 @@ fn every_schema_data_command_keeps_nonempty_envelope() {
         let rows = output::TEST_OUTPUT.with(|v| v.borrow_mut().take().unwrap());
         assert_eq!(
             rows,
-            vec![response],
+            vec![response.clone()],
             "{name} must preserve the handler envelope"
         );
+        if name == "export" {
+            for flags in [vec!["--json"], vec!["--json", "-f", "json"]] {
+                output::TEST_OUTPUT.with(|v| *v.borrow_mut() = Some(vec![]));
+                let mut args = vec!["wx", "export", "synthetic"];
+                args.extend(flags);
+                dispatch(Cli::try_parse_from(args).unwrap()).unwrap();
+                let rows = output::TEST_OUTPUT.with(|v| v.borrow_mut().take().unwrap());
+                assert_eq!(rows, vec![response.clone()]);
+            }
+        }
         transport::TEST_RESPONSE.with(|v| *v.borrow_mut() = None);
     }
 }

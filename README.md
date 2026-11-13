@@ -63,7 +63,8 @@ SQLCipher 在线只读访问加密库，不解密整库落盘；密钥进入 mac
     sudo "$HOME/.local/bin/wx" key extract --hook-seconds 120
     wx keychain authorize
 
-已打开的数据库不会重新触发 hook：先停留在微信登录界面，启动提取等待，再登录；
+已打开的数据库不会重新触发 hook：先停留在微信登录界面，启动提取，看到“LLDB 正在附加，等待 120s（到期自动 detach）…”后再登录；
+该提示仅表示子进程已启动，若随后报告附加错误，需处理后重试。
 必要时在等待期间打开相关会话。不要假定 SSH 与本机终端的取钥权限相同。
 升级或重新构建的 ad-hoc 签名可能使 Keychain 授权失效，再运行
 wx keychain authorize 并选择“始终允许”。稳定证书签名见
@@ -179,4 +180,4 @@ D4 由合成回归测试验证，真实 24h 观测仍需本机执行。
 默认 target 路径含空格会影响 vendored OpenSSL。
 如需仓库内产物，先 rm -f target/release/wx 再复制，直接覆盖可能导致 macOS SIGKILL。
 [架构](docs/ARCHITECTURE.md) · [第三方许可](THIRD_PARTY_NOTICES.md)
-本地项目无远程发布流程，不提交或 push；refs/ 只读，不进入构建产物。
+项目有私有 GitHub 远程 `wuxiaoxia88/wechatcli`；Codex 不提交、不 push，提交和推送由 Claude 在用户要求时执行；没有公开 release / npm 发布；refs/ 只读，不进入构建产物。

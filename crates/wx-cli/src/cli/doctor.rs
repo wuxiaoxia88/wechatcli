@@ -413,21 +413,42 @@ fn run_checks() -> Vec<Check> {
         });
     }
 
-    // daemon sock
-    let sock = config::sock_path();
-    out.push(Check {
-        missing_sources: Vec::new(),
-        name: "daemon socket".into(),
-        ok: sock.exists(),
-        detail: if sock.exists() {
-            sock.display().to_string()
-        } else {
-            "未运行（首次查询会自动启动）".into()
-        },
-        fix: Some("wx sessions 或 wx daemon start".into()),
-    });
+    let status = super::transport::daemon_status();
+    out.push(daemon_check(
+        status["running"] == true,
+        status["socket_ok"] == true,
+    ));
 
     out
+}
+
+fn daemon_check(running: bool, socket_ok: bool) -> Check {
+    let ok = !running || socket_ok;
+    Check {
+        missing_sources: Vec::new(),
+        name: "daemon socket".into(),
+        ok,
+        detail: if !running {
+            "未运行（下次查询自动启动）"
+        } else if socket_ok {
+            "运行中，响应正常"
+        } else {
+            "进程运行中但 socket 无响应"
+        }
+        .into(),
+        fix: (!ok).then(|| "运行 wx daemon stop 后重试查询；检查 wx daemon logs -n 50".into()),
+    }
+}
+
+#[test]
+fn daemon_health_states() {
+    for socket in [false, true] {
+        assert!(daemon_check(false, socket).ok);
+    }
+    assert!(daemon_check(true, true).ok);
+    let failed = daemon_check(true, false);
+    assert!(!failed.ok);
+    assert!(failed.fix.is_some());
 }
 
 fn load_known_entries(db_dir: &Path) -> (usize, Vec<KeyEntry>) {

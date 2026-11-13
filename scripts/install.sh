@@ -1,5 +1,7 @@
 #!/bin/sh
 set -eu
+deployed=false
+[ ! -f "$HOME/.wechatcli/config.json" ] || deployed=true
 certificate=
 case "${1-}" in
   --sign) [ "$#" -eq 2 ] || { echo 'Usage: scripts/install.sh [--sign certificate]' >&2; exit 2; }; certificate=$2 ;;
@@ -27,8 +29,19 @@ cp "$CARGO_TARGET_DIR/release/wx" "$HOME/.local/bin/wx"
 case ":${PATH}:" in *":$HOME/.local/bin:"*) ;; *)
   echo '请自行在 shell 配置中添加：export PATH="$HOME/.local/bin:$PATH"' ;;
 esac
+if [ "$deployed" = true ]; then
+  echo "升级完成：$("$HOME/.local/bin/wx" --version)"
+  if [ -n "$certificate" ]; then
+    echo '已使用 --sign 签名。'
+  else
+    echo '未使用 --sign：每次改代码重编译都要重新授权钥匙串。'
+    echo '建议使用 scripts/install.sh --sign "<certificate>"；详见 docs/dev-signing.md。'
+  fi
+  echo '建议运行："$HOME/.local/bin/wx" doctor --json'
+  exit 0
+fi
 cat <<'NEXT'
-安装完成。下一步由你在本机操作（详见 README）：
+安装完成。下一步由你在本机操作（详见 README 和 docs/deploy-new-mac.md）：
 1. 授予终端“完全磁盘访问权限”。
 2. 若 Hardened Runtime 阻止取钥，按 README 了解风险后重签名微信。
 3. sudo "$HOME/.local/bin/wx" init

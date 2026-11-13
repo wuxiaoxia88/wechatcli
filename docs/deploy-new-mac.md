@@ -162,11 +162,13 @@ sudo codesign --force --deep --sign - /Applications/WeChat.app
    ```bash
    sudo "$HOME/.local/bin/wx" key extract --hook-seconds 180
    ```
-3. 看到“等待 180s”后**再登录微信**。登录后打开一个公众号会话和“收藏”页。
+3. 看到“LLDB 正在附加，等待 180s（到期自动 detach）…”后**再登录微信**。登录后打开一个公众号会话和“收藏”页。
 4. 结束后，用普通用户运行一次，把临时密钥迁入钥匙串：
    ```bash
    ~/.local/bin/wx key list --json
    ```
+
+提示表示 LLDB 子进程已启动，尚不代表附加成功；若随后报错，请先处理错误再重试。
 
 ### 3.2 第二轮及以后：补齐冷分片
 
@@ -176,7 +178,7 @@ sudo codesign --force --deep --sign - /Applications/WeChat.app
 sudo "$HOME/.local/bin/wx" key extract --hook-seconds 600
 ```
 
-看到“等待 600s”后，在 10 分钟内做下面这些操作：
+看到“LLDB 正在附加，等待 600s（到期自动 detach）…”后，在 10 分钟内做下面这些操作：
 
 - **按日期跳到最早的记录**（最有效）：打开一个很老的会话 → 右上角“…” → 查找聊天记录 → **日期** → 选能选到的最早一天，再往上翻一些。对 5～10 个最老的私聊和群都做一遍。
 - **全局搜索**一个常见字，点“查看更多聊天记录”，点开列表最底部（最早）的几条。

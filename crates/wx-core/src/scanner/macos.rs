@@ -253,6 +253,7 @@ pub fn scan_keys_with_options(
                     .map(|(s, n)| ((*s).clone(), (*n).clone()))
                     .collect();
                 let hooked_entries = match_key_hexes(db_dir, &hooked, &[], &missing_salts);
+                drop(hooked); // Do not retain unmatched candidates after validation.
                 let mut by_name: std::collections::BTreeMap<String, KeyEntry> = entries
                     .into_iter()
                     .map(|e| (e.db_name.clone(), e))
@@ -536,112 +537,72 @@ fn hook_keys_via_lldb(pid: libc::pid_t, seconds: u64, allow_user: bool) -> Resul
     let lldb = find_lldb()
         .context("找不到 lldb。请安装 Xcode Command Line Tools：xcode-select --install")?;
 
-    let tmp_dir = std::env::temp_dir().join(format!("wx-cli-hook-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp_dir, std::fs::Permissions::from_mode(0o700));
-    }
-    let script_path = tmp_dir.join("wx_hook.py");
-    let keys_path = tmp_dir.join("keys.txt");
-    let done_path = tmp_dir.join("done");
-    let _ = std::fs::remove_file(&keys_path);
-    let _ = std::fs::remove_file(&done_path);
-    // 预先创建空 keys 文件并收紧权限，避免 lldb 以默认 umask 写出 world-readable 密钥
-    {
-        let _ = std::fs::File::create(&keys_path);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&keys_path, std::fs::Permissions::from_mode(0o600));
-        }
-    }
-    std::fs::write(
-        &script_path,
-        lldb_hook_script(
-            keys_path.to_string_lossy().as_ref(),
-            done_path.to_string_lossy().as_ref(),
-            seconds,
-        ),
-    )?;
-
     if !allow_user && unsafe { libc::geteuid() } != 0 {
         bail!("LLDB hook 需要 root 或 ad-hoc 签名的 WeChat");
     }
+    run_lldb_hook(&lldb, pid, seconds)
+}
 
-    let mut cmd = Command::new(&lldb);
-    cmd.args([
-        "-p",
-        &pid.to_string(),
-        "--batch",
-        "-o",
-        &format!("command script import {}", script_path.display()),
-        "-o",
-        "process continue",
-    ]);
-    cmd.stdin(Stdio::null());
-    cmd.stdout(Stdio::null());
-    cmd.stderr(Stdio::piped());
+const HOOK_KEY_PREFIX: &str = "[wx-cli hook] key ";
 
-    eprintln!(
-        "LLDB: {} -p {} （等待 {}s，到期自动 detach）",
-        lldb.display(),
-        pid,
-        seconds
-    );
-    let mut child = cmd.spawn().context("启动 lldb 失败")?;
+fn parse_hook_key(line: &str) -> Option<String> {
+    let key = line.strip_prefix(HOOK_KEY_PREFIX)?.trim();
+    (key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| key.to_ascii_lowercase())
+}
 
-    // 多等几秒给 detach/quit 收尾
-    let wait_budget = Duration::from_secs(seconds + 15);
-    let started = std::time::Instant::now();
-    loop {
-        if done_path.exists() {
-            // 给 quit 一点时间
-            std::thread::sleep(Duration::from_millis(500));
-            let _ = child.try_wait();
-            break;
-        }
-        if let Some(status) = child.try_wait()? {
-            if !status.success() && !keys_path.exists() {
-                let mut stderr = String::new();
-                if let Some(mut s) = child.stderr.take() {
-                    use std::io::Read;
-                    let _ = s.read_to_string(&mut stderr);
+fn run_lldb_hook(lldb: &std::path::Path, pid: libc::pid_t, seconds: u64) -> Result<Vec<String>> {
+    // Script contains no secrets and is passed in memory: no temporary files to
+    // leave behind on interruption. Never include debugger output in errors.
+    let script = serde_json::to_string(&lldb_hook_script(seconds))?;
+    let mut child = Command::new(lldb)
+        .args([
+            "-p",
+            &pid.to_string(),
+            "--batch",
+            "-o",
+            &format!("script exec({script})"),
+            "-o",
+            "process continue",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("启动 lldb 失败")?;
+    eprintln!("LLDB 正在附加，等待 {seconds}s（到期自动 detach）…");
+    let stdout = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader};
+        let mut keys = Vec::new();
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(key) = parse_hook_key(&line) {
+                if !keys.contains(&key) {
+                    keys.push(key);
                 }
-                let _ = std::fs::remove_dir_all(&tmp_dir);
-                bail!(
-                    "lldb 退出异常: {} {}",
-                    status,
-                    stderr.chars().take(400).collect::<String>()
-                );
             }
-            break;
         }
-        if started.elapsed() > wait_budget {
-            eprintln!("LLDB 超时，尝试终止…");
-            let _ = child.kill();
-            let _ = child.wait();
-            break;
+        keys
+    });
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() <= Duration::from_secs(seconds.saturating_add(15)) => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                break child.wait().context("回收 lldb 失败")?;
+            }
         }
-        std::thread::sleep(Duration::from_millis(250));
+    };
+    let keys = reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("读取 lldb 输出失败"))?;
+    if !status.success() && keys.is_empty() {
+        bail!("lldb 退出异常: {status}");
     }
-    // 确保子进程回收
-    let _ = child.wait();
-
-    let content = std::fs::read_to_string(&keys_path).unwrap_or_default();
-    let mut keys = Vec::new();
-    let mut seen = HashSet::new();
-    for line in content.lines() {
-        let line = line.trim().to_lowercase();
-        if line.len() == 64
-            && line.chars().all(|c| c.is_ascii_hexdigit())
-            && seen.insert(line.clone())
-        {
-            keys.push(line);
-        }
-    }
-    let _ = std::fs::remove_dir_all(&tmp_dir);
     Ok(keys)
 }
 
@@ -673,7 +634,7 @@ fn find_lldb() -> Option<PathBuf> {
     None
 }
 
-fn lldb_hook_script(keys_path: &str, done_path: &str, seconds: u64) -> String {
+fn lldb_hook_script(seconds: u64) -> String {
     // arm64 ABI:
     //   CCCryptorCreate(op, alg, options, key, keyLength, iv, cryptorRef)
     //     x3=key, x4=keyLength
@@ -685,18 +646,9 @@ import lldb
 import threading
 import time
 
-OUT = r"{keys_path}"
-DONE = r"{done_path}"
 SECONDS = {seconds}
 captured = set()
 _debugger = None
-
-def _save(hx):
-    try:
-        with open(OUT, "a") as f:
-            f.write(hx + "\n")
-    except Exception:
-        pass
 
 def _try_read(process, key_ptr, key_len):
     if key_len != 32 or not key_ptr:
@@ -710,7 +662,6 @@ def _try_read(process, key_ptr, key_len):
         return
     captured.add(hx)
     print("[wx-cli hook] key " + hx, flush=True)
-    _save(hx)
 
 def on_cc(frame, bp_loc, _dict):
     try:
@@ -741,10 +692,6 @@ def _finish():
             _debugger.HandleCommand("quit")
     except Exception as e:
         print("[wx-cli hook] detach err " + str(e), flush=True)
-    try:
-        open(DONE, "w").write("ok\n")
-    except Exception:
-        pass
 
 def __lldb_init_module(debugger, _internal_dict):
     global _debugger
@@ -765,10 +712,11 @@ def __lldb_init_module(debugger, _internal_dict):
         bp.SetScriptCallbackFunction(__name__ + ".on_cc")
         bp.SetAutoContinue(True)
         print("[wx-cli hook] " + name + " locs=" + str(n), flush=True)
-    open(OUT, "w").close()
-    print("[wx-cli hook] ready for %ds → %s" % (SECONDS, OUT), flush=True)
+    print("[wx-cli hook] ready", flush=True)
     t = threading.Thread(target=_finish, daemon=True)
     t.start()
+
+__lldb_init_module(lldb.debugger, dict())
 "#
     )
 }
@@ -780,6 +728,86 @@ pub(crate) fn search_pattern(buf: &[u8], results: &mut Vec<(String, String)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hook_pipe_is_private_and_deduplicated() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("wx-hook-synthetic-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let program = root.join("fake-lldb");
+        // Generate synthetic keys at runtime, including duplicates and stderr noise.
+        // The fake also checks during execution that no hook files were created.
+        std::fs::write(
+            &program,
+            r#"#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in *keys.txt*|*wx_hook.py*) exit 8;; esac
+done
+key=$(printf '%064d' 0)
+for file in "$(dirname "$0")"/*; do
+  if /usr/bin/grep -q "$key" "$file"; then exit 9; fi
+done
+printf 'noise\n[wx-cli hook] key invalid\n'
+printf '[wx-cli hook] key %064d\n' 0 0
+printf '%064d\n' 0 >&2
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let keys = run_lldb_hook(&program, 1, 0).unwrap();
+        assert_eq!(keys, vec!["0".repeat(64)]);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        assert!(!String::from_utf8(std::fs::read(&program).unwrap())
+            .unwrap()
+            .contains(&keys[0]));
+        assert!(parse_hook_key(&format!("noise {}", keys[0])).is_none());
+        assert_eq!(
+            parse_hook_key(&format!("{HOOK_KEY_PREFIX}{}", "AB".repeat(32))),
+            Some("ab".repeat(32))
+        );
+        std::fs::write(&program, "#!/bin/sh\nprintf '%064d\\n' 0 >&2\nexit 1\n").unwrap();
+        let error = run_lldb_hook(&program, 1, 0).unwrap_err().to_string();
+        assert!(!error.contains(&keys[0]));
+        let script = lldb_hook_script(1);
+        assert!(!script.contains("open("));
+        assert!(!script.contains("keys.txt"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hook_spawn_notice_stderr() {
+        const CHILD_ENV: &str = "WX_TEST_HOOK_NOTICE_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            // A harmless fake debugger: no real process is attached.
+            run_lldb_hook(std::path::Path::new("/usr/bin/true"), 987654321, 180).unwrap();
+            return;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "scanner::macos::tests::hook_spawn_notice_stderr",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(stderr, "LLDB 正在附加，等待 180s（到期自动 detach）…\n");
+        assert!(!stderr.contains("987654321"));
+        assert!(!stderr.contains("/usr/bin/true"));
+        assert!(!stderr.contains(&std::process::id().to_string()));
+    }
+
+    #[test]
+    #[ignore = "real hook requires local WeChat PID and explicit process access; run on host only"]
+    fn real_lldb_hook() {
+        let pid = std::env::var("WX_TEST_HOOK_PID")
+            .expect("set WX_TEST_HOOK_PID")
+            .parse()
+            .unwrap();
+        assert!(!hook_keys_via_lldb(pid, 10, true).unwrap().is_empty());
+    }
 
     #[test]
     fn access_errors_are_safe_and_actionable() {

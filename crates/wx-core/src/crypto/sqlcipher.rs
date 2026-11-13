@@ -1,6 +1,6 @@
 //! 用 SQLCipher 在线打开微信加密数据库（无需 full_decrypt）。
 //!
-//! 密钥来自 all_keys.json 的 32-byte raw page key（与我们的 AES 页解密一致）。
+//! 密钥来自 macOS Keychain 的 32-byte raw page key（与我们的 AES 页解密一致）。
 //! keyspec 使用 SQLCipher raw-key 语法：`x'<64hex>'`（跳过 PBKDF2）。
 
 use anyhow::{bail, Context, Result};
