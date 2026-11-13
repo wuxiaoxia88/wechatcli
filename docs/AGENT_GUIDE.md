@@ -10,11 +10,11 @@
 1. **只读**：本项目不能发送消息，不能修改、删除微信里的任何内容。
 2. **两种接入方式**：支持 MCP 的客户端用 MCP 工具（第 2 节）；其他情况用命令行 `wx <命令> --json`（第 3 节）。两者返回的 JSON 结构完全相同。
 3. **程序路径**：`wx` 安装在 `$HOME/.local/bin/wx`。在配置文件、子进程调用里一律写**绝对路径**（例如 `/Users/<用户名>/.local/bin/wx`）。
-4. **命令行必须加 `--json`**，否则输出的是给人看的文本。
-5. **每次都检查 `meta.complete`**。为 `false` 时必须读 `meta.warnings`，不能把空的 `data` 当成“没有消息”。
+4. **命令行必须加 `--json`**，否则输出的是给人看的文本。例外：`export` 不接受 `--json`，用 `-f json` 输出同样的 JSON 信封；`daemon status` 只有文本输出。
+5. **每次都检查 `meta.complete`**。为 `false` 时必须读 `meta.warnings`，不能把空的 `data` 当成“没有消息”。`complete=true` 时也可能带 warnings（例如个别消息 XML 解析失败、发送人未知），这类是提示性的：结果可以使用，但相关消息的字段可能不全。
 6. **出错看 `error.code`**，按第 7 节的表格处理，不要靠猜。
 7. **翻页只用 `next_cursor`**：原样传回，直到它为 `null`。不要自己拼游标，也不要解码。
-8. **去重键是 `key`**（形如 `message_0.db:Msg_<32位哈希>:<local_id>`），不是 `local_id`，也不是 `server_id`。
+8. **去重键是 `key`**（形如 `message_0:Msg_<32位哈希>:<local_id>`），不是 `local_id`，也不是 `server_id`。
 9. **隐私**：不要把聊天正文、联系人名、wxid 写进日志、调试输出或公开位置；只在完成用户任务所必需的范围内使用数据。
 10. **不要自行执行**以下操作，需要时请让用户自己在本机终端运行：`sudo`、`wx init`、`wx key extract`、`wx key set`、`wx keychain authorize`、`wx sync reset`、`wx sync baseline`、`wx asr install`。
 
@@ -101,9 +101,12 @@ args = ["mcp"]
 
 补充说明：
 
-- `types` 是数组，**目前最多只能填一种**，取值见 3.4 节；例如 `["voice"]`。
+- `limit` 超过上限时**不会报错**，而是按上限（默认 200，可由用户配置 `mcp.max_limit` 调低）返回，并带 `truncated` 警告；有 `next_cursor` 时继续翻页即可。
+- `types` 是数组，**目前最多只能填一种**，取值见 3.4 节，例如 `["voice"]`。填两种及以上会返回 `invalid_argument`。
 - `transcribe: true` 会把结果里语音消息的 `content.transcript` 填上转写文字（离线，较慢）。
 - 成功时，`structuredContent` 和唯一一条 text content 是相同的 JSON；失败时 `isError=true`，内容为 `{"error":{...}}`。
+- `wx_status` 返回一项，字段包括 `account_id`、`daemon_ready`、`keychain_authorized`、`keys_complete`、`missing_critical_key_count`、`missing_optional_key_count`、`last_ingest`、`consumers`、`shards`、`disk` 等，可以用来判断能否开始工作。
+- `transcribe_voice` 返回一项：`{text, lang, duration_ms, cached, elapsed_ms, model_id}`，转写文字在 `text`。
 - 单次返回的信封约 256 KiB 封顶。超过时会自动缩小本页，并带 `truncated` 警告和 `next_cursor`，继续翻页即可。没有游标的工具超限时返回 `response_too_large`。
 - MCP **不提供**取钥、sudo、reset、baseline、导出文件、附件解密这类操作；需要这些功能时改用命令行（第 3 节）。
 
@@ -148,9 +151,9 @@ args = ["mcp"]
 | `unread` | 有未读的会话 | `-n`，`--filter private,group,official,folded,all` |
 | `history <会话>` | 某个会话的消息（从新到旧） | `-n`（默认 50），`--cursor`，`--since`，`--until`，`--type`，`--transcribe` |
 | `search <关键词>` | 搜索消息 | `--in <会话>`（可重复），`-n`（默认 20），`--cursor`，`--since`，`--until`，`--type` |
-| `timeline` | 跨会话按时间合并的消息流 | `-n`（默认 50），`--since`，`--until`，`--after`，`--type` |
+| `timeline` | 跨会话按时间合并的消息流（从新到旧） | `-n`（默认 50），`--offset`，`--since`，`--until`，`--after`，`--type`；翻页见 5.5 节 |
 | `stats <会话>` | 统计：总数、按类型、按小时、发言最多的人 | `--since`，`--until` |
-| `export <会话>` | 导出聊天记录 | `-f markdown\|txt\|json\|yaml`，`-n`（默认 500），`-o 文件`，`--since`，`--until` |
+| `export <会话>` | 导出聊天记录（不接受 `--json`） | `-f markdown\|txt\|json\|yaml`，`-n`（默认 500），`-o 文件`，`--since`，`--until` |
 | `attachments <会话>` | 列出图片附件，返回 `attachment_id` | `-n`，`--offset`，`--since`，`--until` |
 | `extract <attachment_id> -o <路径>` | 把一张图片解密写到指定文件 | `--overwrite` |
 | `voice transcribe <会话> <key或server_id>` | 单条语音转文字 | — |
@@ -160,7 +163,7 @@ args = ["mcp"]
 | `sns-notifications` | 朋友圈互动通知（点赞、评论） | `-n`，`--since`，`--until`，`--include-read` |
 | `biz-articles` | 公众号文章推送 | `-n`，`--account`，`--since`，`--until`，`--unread` |
 
-**增量同步类**（见第 5 节）
+**增量同步类**（见第 6 节）
 
 | 命令 | 作用 |
 |---|---|
@@ -237,6 +240,7 @@ args = ["mcp"]
 | `sender` | 最后一条消息的发送人 `{username, display_name}` |
 
 联系人（`contacts`）：`{username, display_name, kind}`。
+`ambiguous_chat` 的候选项（`error.details.candidates[]`）：`{username, display_name, type, last_message_time}`。
 群成员（`members`）：`{username, display_name, nickname, contact_display_name, is_owner}`。
 
 ### 4.4 消息对象（`history` / `timeline` / `search` / 同步事件里的 `message`）
@@ -356,10 +360,13 @@ def read_all(chat, since=None, until=None, page=200):
 ### 5.5 跨会话时间线、未读、统计
 
 ```bash
-"$WX" timeline -n 100 --since '2026-11-12' --json   # 所有会话按时间合并
+"$WX" timeline -n 100 --since '2026-11-12' --json             # 所有会话按时间合并（从新到旧）
+"$WX" timeline -n 100 --offset 100 --since '2026-11-12' --json  # 第二页
 "$WX" unread --filter private,group --json           # 只看真人的未读
 "$WX" stats '<会话>' --since '2026-10-01' --json      # total / by_type / by_hour / top_senders
 ```
+
+timeline 翻页请用 `--offset`（每页递增 `-n`），并固定 `--since` / `--until`。timeline 返回的 `next_cursor` 目前**不能**回传：`--after` 只接受时间，传游标会报 `invalid_argument`。需要可靠地逐页读取单个会话时，优先用 `history`。
 
 ### 5.6 群成员
 
@@ -378,16 +385,18 @@ def read_all(chat, since=None, until=None, page=200):
 "$WX" voice transcribe '<会话>' '<key 或 server_id>' --json
 ```
 
-转写结果在 `content.transcript`。转写已有缓存，同一条语音重复转写很快。
+`history --transcribe` 的结果写在每条语音消息的 `content.transcript` 里；`voice transcribe` 的结果在 `data[0].text`（另有 `lang`、`duration_ms`、`cached`）。转写结果有缓存，同一条语音重复转写很快。
 
 ### 5.8 图片附件
 
 ```bash
 "$WX" attachments '<会话>' -n 20 --json                    # 拿到 attachment_id
-"$WX" extract '<attachment_id>' -o /tmp/wx-img-1.jpg --json  # 解密写到指定文件
+"$WX" extract '<attachment_id>' -o /tmp/wx-img-1 --json      # 解密写到指定文件
 ```
 
-只有在用户要求时才导出图片。导出的文件由 Agent 负责妥善保管，用完删除。
+- `extract` 返回一项：`{output, output_size, format, kind, md5, ...}`。实际图片格式看 `format` 字段（可能是 png、jpg 等），需要时按它重命名扩展名。
+- 目标文件已存在时，必须加 `--overwrite`，或者换一个新路径。否则当前版本会返回 `internal`。
+- 只有在用户要求时才导出图片。导出的文件由 Agent 负责妥善保管，用完删除。
 
 ### 5.9 导出聊天记录
 
@@ -396,7 +405,7 @@ def read_all(chat, since=None, until=None, page=200):
 "$WX" export '<会话>' -f json --since '2026-11-01' -n 5000 -o /tmp/chat.json
 ```
 
-不加 `-o` 时，结果输出到 stdout。
+不加 `-o` 时，结果输出到 stdout。`export` 不接受 `--json` 参数，加了会报参数错误；`-f json` 输出的就是标准 JSON 信封 `{data, meta, next_cursor}`。
 
 ### 5.10 朋友圈、收藏、公众号
 
@@ -421,7 +430,7 @@ def read_all(chat, since=None, until=None, page=200):
 |---|---|---|
 | `sync pull` + `sync ack`（**推荐**） | 可靠处理：处理成功后才确认，崩溃后能重拉 | 手动 ack |
 | `new-messages` | 简单看一眼“自上次以来的新消息” | 服务端自动确认，取走即算已读 |
-| `watch` | 需要常驻进程持续输出 | 输出后自动确认 |
+| `watch` | 需要常驻进程持续输出（阻塞运行；只有新消息到达时才输出，每批一个 JSON 信封） | 输出后自动确认 |
 | `sync pull --after C` | 自己保存游标，无状态 | 不用 ack |
 
 ### 6.2 推荐循环：pull → 处理 → ack
@@ -517,14 +526,14 @@ MCP 版本：循环调用 `sync_pull({"consumer": "my-agent", "limit": 100})`，
 | `source_not_found` / `media_read_failed` | 源文件或媒体读取失败 | 报告；必要时运行 `doctor` |
 | `internal` | 未分类的内部错误 | 保留错误码并报告；时间格式错误返回 `invalid_argument` |
 
-**常见 warnings**（伴随 `complete=false` 或单独出现）：`missing_key`（某分片缺密钥）、`sessions_incomplete`、`partial_read_failed`、`message_missing`、`member_names_unavailable`、`xml_parse_failed`、`xml_field_invalid`、`truncated`（MCP 已截断，继续翻页即可）、`official_accounts_not_synced`、`chat_unknown`、`table_reset`。
+**常见 warnings**（可能伴随 `complete=false`，也可能在 `complete=true` 时作为提示出现）：`missing_key`（某分片缺密钥）、`sender_unknown`（无法确认发送人）、`sessions_incomplete`、`partial_read_failed`、`message_missing`、`member_names_unavailable`、`xml_parse_failed`、`xml_field_invalid`、`truncated`（MCP 已截断，继续翻页即可）、`official_accounts_not_synced`、`chat_unknown`、`table_reset`。
 
 ---
 
 ## 8. 限制与注意事项
 
 - **数据范围**：只能读取本机微信客户端已下载到本地的数据。手机上有、电脑没同步过的历史消息读不到。
-- **上限**：MCP 单次最多 200 条，信封约 256 KiB；CLI 的 history / search `-n` 范围为 1–10000，sync 为 1–1000。
+- **上限**：MCP 单次最多 200 条（超过时自动截断并带 `truncated` 警告），信封约 256 KiB。CLI 的 history / search `-n` 范围为 1–10000，sync pull 为 1–1000，超出范围返回 `invalid_argument`；sessions / contacts 等列表没有硬上限。
 - **并发**：所有调用共享同一个后台服务，可以并发读取。语音转写比较耗 CPU，建议串行执行。
 - **隐私名单**：用户可以在 `~/.wechatcli/config.json` 中设置 `mcp.allow_chats`（只放行）或 `mcp.deny_chats`（拒绝）。命中拒绝名单时，整批结果返回 `chat_not_allowed`，不会悄悄省略。
 - **微信升级后**：可能需要重新签名微信、重新取钥，这些都要用户在本机操作。可以用 `doctor --json` 帮用户诊断。
