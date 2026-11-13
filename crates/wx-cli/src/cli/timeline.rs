@@ -19,7 +19,7 @@ pub fn cmd_timeline(
     let until_ts = until.as_deref().map(parse_time_end).transpose()?;
     let after_ts = after
         .as_deref()
-        .map(super::history::parse_time_or_unix)
+        .map(|s| super::history::parse_time_argument(s, "--after", false))
         .transpose()?;
     let type_val = match msg_type.as_deref() {
         Some(s) => Some(super::history::parse_msg_type_required(s)?),

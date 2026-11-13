@@ -270,7 +270,6 @@ fn time(value: Option<String>, end: bool) -> anyhow::Result<Option<i64>> {
             }
         })
         .transpose()
-        .map_err(|_| Error::new("invalid_argument", "时间格式无效").into())
 }
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerInfo {
@@ -578,5 +577,23 @@ mod policy_integration_tests {
         }
         client.cancel().await.unwrap();
         task.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod time_argument_tests {
+    #[test]
+    fn mcp_keeps_shared_time_error_and_hint() {
+        for end in [false, true] {
+            let err = super::time(Some("2026-13-01".into()), end).unwrap_err();
+            let e = wx_core::Error::from_anyhow(&err);
+            assert_eq!(e.code, "invalid_argument");
+            assert!(e.message.contains(if end { "until" } else { "since" }));
+            assert!(e.hint.unwrap().contains("Unix"));
+            assert_eq!(
+                super::time(Some("1794000000".into()), end).unwrap(),
+                Some(1794000000)
+            );
+        }
     }
 }

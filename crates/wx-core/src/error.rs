@@ -22,6 +22,11 @@ impl Error {
             },
         }
     }
+    pub fn permission_denied() -> Self {
+        let mut e = Self::new("permission_denied", "访问微信数据的权限不足");
+        e.hint = Some("请在系统自带的“终端”App 中运行，并确认终端已开启“完全磁盘访问权限”；IDE 或 Agent 内置终端面板通常没有这项权限，sudo 不会补足应用权限。".into());
+        e
+    }
     pub fn from_anyhow(err: &anyhow::Error) -> Self {
         if let Some(e) = err.downcast_ref::<Self>() {
             let mut e = e.clone();
@@ -33,7 +38,11 @@ impl Error {
         let text = format!("{err:#}");
         let (code, message) = if text.contains("missing_key") {
             ("missing_key", "数据库缺少密钥")
-        } else if text.contains("PermissionDenied") || text.contains("Permission denied") {
+        } else if err.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(1)
+        }) || text.contains("PermissionDenied")
+            || text.contains("Permission denied")
+        {
             ("permission_denied", "访问权限不足")
         } else if text.contains("online_open_failed") || text.contains("key_or_cipher_invalid") {
             ("db_open_failed", "无法打开数据库")
@@ -41,6 +50,9 @@ impl Error {
             ("internal", "查询失败")
         };
         let mut error = Self::new(code, message);
+        if code == "permission_denied" {
+            error.hint = Self::permission_denied().hint;
+        }
         if code == "internal" {
             error.details = serde_json::json!({"cause_kind": cause_kind(err)});
         }
@@ -86,6 +98,20 @@ fn cause_kind(err: &anyhow::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn permission_mapping_preserves_hint_and_privacy() {
+        for code in [1, 13] {
+            let e = anyhow::Error::new(std::io::Error::from_raw_os_error(code))
+                .context("PRIVATE_ACCOUNT");
+            let public = Error::from_anyhow(&e);
+            assert_eq!(public.code, "permission_denied");
+            assert!(public.hint.as_ref().unwrap().contains("完全磁盘访问权限"));
+            assert!(public.hint.as_ref().unwrap().contains("终端”App"));
+            assert!(!serde_json::to_string(&public)
+                .unwrap()
+                .contains("PRIVATE_ACCOUNT"));
+        }
+    }
     #[test]
     fn typed_cause_is_redacted_through_context() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();

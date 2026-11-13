@@ -53,7 +53,7 @@ args = ["mcp"]
 
 完整参数 schema 和中文说明见 [mcp-tools.json](schema/mcp-tools.json)。成功结果的 structuredContent 与唯一 text content 为相同 JSON；必须检查 `meta.complete` 和 warnings。失败返回 `isError=true` 和 `{error:{code,message,hint,details}}`，不能把错误当作空列表。重名会话返回 `ambiguous_chat`，选择候选 username 后重试。
 
-`get_messages` / `search_messages` 的 next_cursor 原样传给相同查询继续翻页；日期格式和 CLI 相同（本地时间 `YYYY-MM-DD` 或带时分秒）。`types` 当前最多一种，与 CLI `--type` 一致。默认最多 200 条，可用 `mcp.max_limit` 调低；消息信封最多约 256 KiB，超限会缩小页并返回 `truncated` 警告与对应游标。单条消息超限、或无游标工具响应超限时返回 `response_too_large`，不丢弃数据。sessions/contacts/unread 仅支持 limit，无游标；members/status/transcribe 无分页。
+`get_messages` / `search_messages` 的 next_cursor 原样传给相同查询继续翻页；日期格式和 CLI 相同（支持的全部格式见下方“时间参数与取钥错误”）。`types` 当前最多一种，与 CLI `--type` 一致。默认最多 200 条，可用 `mcp.max_limit` 调低；消息信封最多约 256 KiB，超限会缩小页并返回 `truncated` 警告与对应游标。单条消息超限、或无游标工具响应超限时返回 `response_too_large`，不丢弃数据。sessions/contacts/unread 仅支持 limit，无游标；members/status/transcribe 无分页。
 
 增量同步每个 Agent 使用独立固定的 consumer：
 
@@ -84,3 +84,9 @@ python3 scripts/acceptance.py \
 ```
 
 脚本先执行 CLI 查询与 pull → ack，再执行 MCP initialize、tools/list、全部工具及 pull → ack；只打印统计与错误码，不保存正文或标识。首次 consumer 可能得到空批次；发送合成测试消息后再运行以检查非空增量和撤回。确认语音模型已安装，语音属于 --chat。还需 Claude Code 实际连接验收，沙箱内均未验证。
+
+### 时间参数与取钥错误
+
+接受本地时间 `YYYY-MM-DD`、`YYYY-MM-DD HH:MM`、`YYYY-MM-DD HH:MM:SS`、`YYYY-MM-DDTHH:MM`、`YYYY-MM-DDTHH:MM:SS`，以及整数 Unix 秒（绝对时间）。拒绝 `Z`、`+08:00` 等时区后缀；非法或有歧义的本地时间返回 `invalid_argument`，message 指明参数，hint 列出格式。日期型 `until` 表示当天 23:59:59，其他日期边界从当天 00:00:00 开始。
+
+CLI 与 MCP 使用相同时间解析入口。`process_access_denied` 表示签名预检或进程访问被拒绝，请用户按 hint 检查 sudo / 签名及风险；`permission_denied` 请用户在系统自带“终端”App 中运行并确认完全磁盘访问权限。Agent 不执行 sudo 或重签。

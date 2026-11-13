@@ -140,3 +140,9 @@ MCP 启动命令为绝对路径 `wx mcp`，不需要 `--json`。所有工具的 
 MCP 最多 200 条消息/约 256 KiB 信封。truncated 警告时使用 next_cursor 继续；无游标工具超限返回 response_too_large。mcp.allow_chats / deny_chats 生效时，含禁止会话的整批结果返回 chat_not_allowed，不静默省略。keychain_auth_required 时让用户在本机终端执行 `wx keychain authorize`。MCP 不提供任何取钥、sudo、reset 或 baseline 操作。
 
 MCP 补充错误：`chat_not_allowed` 表示隐私策略拒绝整批结果，应限定允许的 chat；`response_too_large` 表示无游标结果或单条消息超过上限，应缩小查询范围；`keychain_auth_required` 需要本机终端授权，不能通过 MCP 取钥。
+
+### 时间参数与取钥错误
+
+接受本地时间 `YYYY-MM-DD`、`YYYY-MM-DD HH:MM`、`YYYY-MM-DD HH:MM:SS`、`YYYY-MM-DDTHH:MM`、`YYYY-MM-DDTHH:MM:SS`，以及整数 Unix 秒（绝对时间）。拒绝 `Z`、`+08:00` 等时区后缀；非法或有歧义的本地时间返回 `invalid_argument`，message 指明参数，hint 列出格式。日期型 `until` 表示当天 23:59:59，其他日期边界从当天 00:00:00 开始。
+
+CLI 与 MCP 使用相同时间解析入口。`process_access_denied` 表示签名预检或进程访问被拒绝，请用户按 hint 检查 sudo / 签名及风险；`permission_denied` 请用户在系统自带“终端”App 中运行并确认完全磁盘访问权限。Agent 不执行 sudo 或重签。

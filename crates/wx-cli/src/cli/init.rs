@@ -174,7 +174,9 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
         println!("[macOS] 说明：");
         println!("  · SIP 无需关闭；wx-cli 不会自动 ad-hoc 重签 WeChat.app。");
         println!("  · 官网部分 4.x 包本身已是 ad-hoc，可直接用户态 LLDB hook，无需 sudo 重签。");
-        println!("  · 官方 Hardened Runtime 包：内存扫描请 sudo；补冷分片用 --hook-seconds。");
+        println!(
+            "  · 官方 Hardened Runtime 包可能拒绝进程访问；请按 process_access_denied 提示处理。"
+        );
     }
 
     Ok(())
@@ -195,7 +197,7 @@ fn resolve_db_dir(config_path: &Path) -> Result<PathBuf> {
                             if e.kind() == std::io::ErrorKind::PermissionDenied
                                 || e.raw_os_error() == Some(1)
                             {
-                                bail!("没有权限读取已配置的微信数据目录；系统设置 → 隐私与安全性 → 完全磁盘访问权限：授权运行 wx 的终端并重启。Claude 终端面板通常无权限；sudo 子进程继承发起应用权限");
+                                return Err(wx_core::Error::permission_denied().into());
                             }
                         }
                     }

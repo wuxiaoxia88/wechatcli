@@ -604,7 +604,15 @@ pub fn container_root() -> PathBuf {
     cli_home_dir().join("Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files")
 }
 pub fn check_container() -> Result<()> {
-    std::fs::read_dir(container_root()).map(|_|()).map_err(|e| match e.raw_os_error() { Some(1)|Some(13) => anyhow::anyhow!("没有权限读取微信容器；隐私与安全性 → 完全磁盘访问权限：授权运行 wx 的终端。Claude 应用终端面板通常无权限；sudo 子进程继承发起应用权限"), _ if e.kind()==std::io::ErrorKind::NotFound => anyhow::anyhow!("微信数据目录不存在；请安装微信并登录"), _ => anyhow::anyhow!("微信数据目录读取失败：{}",e.kind()) })
+    std::fs::read_dir(container_root())
+        .map(|_| ())
+        .map_err(|e| match e.raw_os_error() {
+            Some(1) | Some(13) => anyhow::Error::new(crate::Error::permission_denied()),
+            _ if e.kind() == std::io::ErrorKind::NotFound => {
+                anyhow::anyhow!("微信数据目录不存在；请安装微信并登录")
+            }
+            _ => anyhow::anyhow!("微信数据目录读取失败：{}", e.kind()),
+        })
 }
 pub fn detect_db_dir_checked() -> Result<PathBuf> {
     check_container()?;

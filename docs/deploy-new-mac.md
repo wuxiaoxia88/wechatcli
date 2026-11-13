@@ -4,7 +4,7 @@
 按顺序逐项完成，每项后面附有验证方法。标记“未验证”的步骤还没有在第二台 Mac 上实测过。
 
 > 约定：带 `sudo` 的命令一律在 **系统自带“终端”App** 里执行，不要用 Claude 或 IDE 内置的终端面板。
-> 后者通常没有“完全磁盘访问权限”，sudo 子进程会继承它的权限，导致取钥失败（`internal: 查询失败`）。
+> 后者通常没有“完全磁盘访问权限”，sudo 子进程会继承它的权限，导致取钥失败（`permission_denied`）。
 > 不要把密钥、聊天内容或 `wx` 的真实输出贴到聊天、issue 或文档里。
 
 ## 0. 前提
@@ -123,7 +123,7 @@ sudo "$HOME/.local/bin/wx" key extract --hook-seconds 600
 
 每轮拿到的密钥都会累积保存；缺哪个分片，就针对更早的时间段再翻一轮。
 在微信 4.1.15 上内存扫描完全无效，4.2.0 上命中也很少，主要靠这种 hook 方式。
-报错 `internal: 查询失败` 通常表示读不了微信进程内存：微信还是官方签名，或者没在系统自带的“终端”App 里运行（例如在 IDE 的终端面板里）。
+报错 `permission_denied` 时，请在系统自带“终端”App 运行并确认终端有完全磁盘访问权限，IDE / Agent 面板通常没有。`process_access_denied` 表示签名预检或 task_for_pid / 内存读取失败：官方 Hardened Runtime 会在扫描前报错，按 hint 由用户处理签名（重签会改变签名及授权，更新后可能需重做）；非 root 时 hint 提示 sudo。`process_not_found` 表示未找到唯一 WeChat PID，不能据此断言是磁盘权限问题。
 
 验证：`~/.local/bin/wx doctor --json` 中“关键分片密钥”为 ok；`~/.wechatcli/pending_keys.json` 已不存在。
 剩下的“旁路库密钥”缺口（AI 助手、接龙、第三方图标等附属库）不影响任何 wx 命令。

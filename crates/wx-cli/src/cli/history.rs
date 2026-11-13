@@ -18,8 +18,14 @@ pub fn cmd_history(
 ) -> Result<()> {
     let since_ts = since.as_deref().map(parse_time).transpose()?;
     let until_ts = until.as_deref().map(parse_time_end).transpose()?;
-    let after_ts = after.as_deref().map(parse_time_or_unix).transpose()?;
-    let before_ts = before.as_deref().map(parse_time_or_unix).transpose()?;
+    let after_ts = after
+        .as_deref()
+        .map(|s| parse_time_argument(s, "--after", false))
+        .transpose()?;
+    let before_ts = before
+        .as_deref()
+        .map(|s| parse_time_argument(s, "--before", false))
+        .transpose()?;
     let type_val = match msg_type.as_deref() {
         Some(s) => Some(parse_msg_type_required(s)?),
         None => None,
@@ -45,54 +51,56 @@ pub fn cmd_history(
     print_response(&resp.data, &opts)
 }
 
-/// 支持 Unix 秒时间戳数字，或与 parse_time 相同的日期字符串。
-pub fn parse_time_or_unix(s: &str) -> Result<i64> {
-    if let Ok(n) = s.parse::<i64>() {
-        if n > 1_000_000_000 {
-            return Ok(n);
-        }
-    }
-    parse_time(s)
-}
-
-pub fn parse_time(s: &str) -> Result<i64> {
+/// 所有 CLI / MCP 时间参数共用入口；不回显用户输入。
+pub fn parse_time_argument(s: &str, parameter: &str, end: bool) -> Result<i64> {
     use chrono::{Local, TimeZone};
-    for fmt in &["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"] {
+    let invalid = || {
+        let mut error = wx_core::Error::new(
+            "invalid_argument",
+            &format!("参数 {parameter} 的时间格式无效或本地时间有歧义"),
+        );
+        error.hint = Some("支持本地时间 YYYY-MM-DD、YYYY-MM-DD HH:MM[:SS]、YYYY-MM-DDTHH:MM[:SS] 或整数 Unix 秒；不接受 Z / +08:00 等时区后缀".into());
+        anyhow::Error::new(error)
+    };
+    if let Ok(n) = s.parse::<i64>() {
+        return Ok(n);
+    }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+    ] {
         if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
             return Local
                 .from_local_datetime(&dt)
                 .single()
                 .map(|d| d.timestamp())
-                .ok_or_else(|| anyhow::anyhow!("本地时间歧义: {}", s));
+                .ok_or_else(invalid);
         }
     }
-    if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        let dt = d.and_hms_opt(0, 0, 0).unwrap();
-        return Local
-            .from_local_datetime(&dt)
-            .single()
-            .map(|d| d.timestamp())
-            .ok_or_else(|| anyhow::anyhow!("本地时间歧义: {}", s));
-    }
-    anyhow::bail!(
-        "无法解析时间 '{}'，支持 YYYY-MM-DD / YYYY-MM-DD HH:MM / YYYY-MM-DD HH:MM:SS",
-        s
-    )
-}
-
-pub fn parse_time_end(s: &str) -> Result<i64> {
-    use chrono::{Local, TimeZone};
     if s.len() == 10 {
         if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-            let dt = d.and_hms_opt(23, 59, 59).unwrap();
+            let dt = if end {
+                d.and_hms_opt(23, 59, 59)
+            } else {
+                d.and_hms_opt(0, 0, 0)
+            }
+            .unwrap();
             return Local
                 .from_local_datetime(&dt)
                 .single()
                 .map(|d| d.timestamp())
-                .ok_or_else(|| anyhow::anyhow!("本地时间歧义: {}", s));
+                .ok_or_else(invalid);
         }
     }
-    parse_time(s)
+    Err(invalid())
+}
+pub fn parse_time(s: &str) -> Result<i64> {
+    parse_time_argument(s, "--since / since", false)
+}
+pub fn parse_time_end(s: &str) -> Result<i64> {
+    parse_time_argument(s, "--until / until", true)
 }
 
 /// 将消息类型字符串转为 local_type 整数，未知类型返回 None
@@ -144,5 +152,63 @@ mod msg_type_tests {
     fn parse_msg_type_required_errors_on_unknown() {
         assert!(parse_msg_type_required("nope").is_err());
         assert_eq!(parse_msg_type_required("image").unwrap(), 3);
+    }
+}
+
+#[cfg(test)]
+mod time_tests {
+    use super::*;
+    #[test]
+    fn formats_and_date_end() {
+        use chrono::{Local, TimeZone};
+        let expected = Local
+            .with_ymd_and_hms(2026, 11, 1, 8, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+        for input in [
+            "2026-11-01 08:00",
+            "2026-11-01 08:00:00",
+            "2026-11-01T08:00",
+            "2026-11-01T08:00:00",
+        ] {
+            assert_eq!(parse_time(input).unwrap(), expected);
+        }
+        assert_eq!(parse_time("1794000000").unwrap(), 1794000000);
+        assert_eq!(
+            parse_time("2026-11-01").unwrap(),
+            Local
+                .with_ymd_and_hms(2026, 11, 1, 0, 0, 0)
+                .single()
+                .unwrap()
+                .timestamp()
+        );
+        assert_eq!(
+            parse_time_end("2026-11-01").unwrap(),
+            Local
+                .with_ymd_and_hms(2026, 11, 1, 23, 59, 59)
+                .single()
+                .unwrap()
+                .timestamp()
+        );
+    }
+    #[test]
+    fn invalid_arguments_are_typed_and_named() {
+        for input in [
+            "2026-13-01",
+            "abc",
+            "",
+            "2026-11-01T08:00:00Z",
+            "2026-11-01T08:00:00+08:00",
+        ] {
+            for name in ["since", "until", "--after", "--before"] {
+                let e = wx_core::Error::from_anyhow(
+                    &parse_time_argument(input, name, false).unwrap_err(),
+                );
+                assert_eq!(e.code, "invalid_argument");
+                assert!(e.message.contains(name));
+                assert!(e.hint.unwrap().contains("YYYY-MM-DD"));
+            }
+        }
     }
 }

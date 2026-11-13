@@ -7,9 +7,9 @@
 /// 2. **LLDB hook**（补齐冷分片密钥：用户滚动/打开会话时触发 DB 打开）
 ///    - attach 到 WeChat，hook CommonCrypto `CCCryptorCreate` 等
 ///    - 捕获 32-byte AES key，用 SQLCipher 4 HMAC 与磁盘 DB 匹配
-///    - Hardened Runtime 官方包建议 sudo；部分官网包本身 ad-hoc，用户态 LLDB 即可
+///    - Hardened Runtime 官方包在扫描前拒绝并提示用户处理签名；ad-hoc 可用户态 LLDB
 ///
-/// 官方 Hardened Runtime 包在本机 GUI Terminal + sudo 下通常可 `task_for_pid`；
+/// 官方 Hardened Runtime 包可能拒绝 `task_for_pid`，sudo 不能保证成功；
 /// 部分官网包本身就是 ad-hoc，无需也不应再重签。
 use anyhow::{bail, Context, Result};
 use std::collections::HashSet;
@@ -18,8 +18,8 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use super::{
-    collect_db_salts, collect_salt_adjacent_keys, decode_salt_hex, match_key_hexes,
-    scan_key_patterns, unique_key_hexes, KeyEntry, MAX_PATTERN_BYTES,
+    collect_salt_adjacent_keys, decode_salt_hex, match_key_hexes, scan_key_patterns,
+    unique_key_hexes, KeyEntry, MAX_PATTERN_BYTES,
 };
 
 // Mach 相关常量
@@ -124,7 +124,12 @@ pub fn scan_keys_with_options(
     let is_root = unsafe { libc::geteuid() } == 0;
 
     // 1. 查找 WeChat PID
-    let pid = find_wechat_pid().context("找不到 WeChat 进程，请确认 WeChat 正在运行")?;
+    let pid = find_wechat_pid().ok_or_else(|| {
+        crate::Error::new(
+            "process_not_found",
+            "找不到 WeChat 进程，请确认 WeChat 正在运行",
+        )
+    })?;
     eprintln!("WeChat PID: {}", pid);
     let signature = detect_signature(pid);
     match signature {
@@ -132,16 +137,20 @@ pub fn scan_keys_with_options(
             eprintln!("WeChat 签名: ad-hoc（无需再次签名；用户态 LLDB 通常可附加）")
         }
         SignatureKind::HardenedRuntime => {
-            eprintln!("WeChat 签名: 官方 Hardened Runtime（内存扫描需要 sudo；hook 也建议 sudo）")
+            return Err(process_access_error(signature, is_root, "签名预检", None).into());
         }
         SignatureKind::Unknown => eprintln!("WeChat 签名: 未能识别（继续尝试）"),
     }
 
     eprintln!("扫描数据库文件...");
-    let db_salts = collect_db_salts(db_dir);
+    let db_salts = collect_scan_salts(db_dir)?;
     eprintln!("找到 {} 个加密数据库", db_salts.len());
     if db_salts.is_empty() {
-        bail!("数据目录中没有加密的 .db 文件: {}", db_dir.display());
+        return Err(crate::Error::new(
+            "encrypted_database_not_found",
+            "<账号目录> 中没有加密的 .db 文件",
+        )
+        .into());
     }
 
     let salt_bytes: Vec<[u8; 16]> = db_salts
@@ -165,6 +174,9 @@ pub fn scan_keys_with_options(
             &mut extra_keys,
             &mut seen_extra,
         )?;
+        if scanned == 0 {
+            return Err(process_access_error(signature, is_root, "mach_vm_read", None).into());
+        }
         eprintln!(
             "内存扫描完成：x'hex' 候选 {} 个，salt 邻接候选 {} 个（读取约 {:.1} MB）",
             raw_keys.len(),
@@ -176,13 +188,7 @@ pub fn scan_keys_with_options(
             "当前非 root：跳过 Mach 内存扫描。若 WeChat 为 ad-hoc 签名，将仅依赖 LLDB hook。"
         );
         if !matches!(signature, SignatureKind::AdHoc) && hook_seconds == 0 {
-            bail!(
-                "读取 WeChat 进程内存需要 root 权限，请从本机 Terminal 运行：\n\
-                 {}\n\
-                 若使用官网 ad-hoc 包，也可不加 sudo：\n\
-                 wx key extract --hook-seconds 60",
-                crate::config::RECOMMENDED_KEY_EXTRACT
-            );
+            return Err(process_access_error(signature, is_root, "权限预检", None).into());
         }
     }
 
@@ -293,26 +299,77 @@ fn obtain_task_port(pid: libc::pid_t, signature: SignatureKind) -> Result<mach_p
     if kr == KERN_SUCCESS {
         return Ok(task);
     }
-    let advice = match signature {
-        SignatureKind::AdHoc => {
-            "当前 WeChat 已是 ad-hoc，重复签名没有帮助。请确认命令来自本机 GUI \
-             Terminal，并在系统提示时允许「开发者工具」权限。"
-        }
-        SignatureKind::HardenedRuntime => {
-            "当前 WeChat 是官方 Hardened Runtime 签名。请从本机 GUI Terminal \
-             重试，并在「隐私与安全性 → 开发者工具」中允许该 Terminal。只有 SSH \
-             等无 GUI 场景仍被拒绝时，才考虑有副作用的 ad-hoc 重签。"
-        }
-        SignatureKind::Unknown => {
-            "请从本机 GUI Terminal 重试，并检查「隐私与安全性 → 开发者工具」权限。"
-        }
-    };
-    bail!(
-        "task_for_pid 失败 (kr={})。\n{}\n\
-         SIP 无需关闭；wx-cli 不会自动修改 WeChat.app。",
-        kr,
-        advice
+    Err(process_access_error(
+        signature,
+        unsafe { libc::geteuid() } == 0,
+        "task_for_pid",
+        Some(kr),
     )
+    .into())
+}
+
+fn process_access_error(
+    signature: SignatureKind,
+    is_root: bool,
+    stage: &str,
+    kr: Option<i32>,
+) -> crate::Error {
+    let mut e = crate::Error::new("process_access_denied", "无法访问微信进程内存");
+    let mut hint =
+        String::from("请在系统自带的“终端”App 运行，并检查完全磁盘访问及开发者工具权限。");
+    if !is_root {
+        hint.push_str("内存扫描需要 sudo：sudo wx key extract。");
+    }
+    match signature {
+        SignatureKind::HardenedRuntime => hint.push_str("检测到官方 Hardened Runtime 签名，需先由用户执行 sudo codesign --force --deep --sign - /Applications/WeChat.app，再重启微信。风险：重签会改变应用签名、可能使原授权失效，更新后可能需重做；wx 不会自动执行。"),
+        SignatureKind::AdHoc => hint.push_str("微信已是 ad-hoc 签名，不要重复重签。"),
+        SignatureKind::Unknown => hint.push_str("签名未知，请先确认微信签名与进程访问权限。"),
+    }
+    e.hint = Some(hint);
+    e.details = serde_json::json!({"stage":stage,"kern_return":kr});
+    e
+}
+
+/// 取钥专用枚举：权限及读取失败不能静默变成空库集合。
+fn collect_scan_salts(base: &Path) -> Result<Vec<(String, String)>> {
+    fn visit(base: &Path, dir: &Path, out: &mut Vec<(String, String)>) -> std::io::Result<()> {
+        use std::io::Read;
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                visit(base, &path, out)?;
+            } else if path.extension().is_some_and(|e| e == "db") {
+                let mut header = [0; 16];
+                let mut file = std::fs::File::open(&path)?;
+                match file.read_exact(&mut header) {
+                    Ok(()) if &header[..15] != b"SQLite format 3" => out.push((
+                        header.iter().map(|b| format!("{b:02x}")).collect(),
+                        path.strip_prefix(base)
+                            .unwrap()
+                            .to_string_lossy()
+                            .replace('\\', "/"),
+                    )),
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    visit(base, base, &mut out).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(1) {
+            crate::Error::permission_denied()
+        } else {
+            crate::Error::new(
+                "database_scan_failed",
+                "无法枚举或读取 <账号目录> 中的数据库",
+            )
+        }
+    })?;
+    Ok(out)
 }
 
 fn detect_signature(pid: libc::pid_t) -> SignatureKind {
@@ -723,6 +780,64 @@ pub(crate) fn search_pattern(buf: &[u8], results: &mut Vec<(String, String)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn access_errors_are_safe_and_actionable() {
+        for root in [true, false] {
+            let e = process_access_error(
+                SignatureKind::HardenedRuntime,
+                root,
+                "task_for_pid",
+                Some(5),
+            );
+            let public =
+                crate::Error::from_anyhow(&anyhow::Error::new(e).context("PRIVATE_ACCOUNT"));
+            assert_eq!(public.code, "process_access_denied");
+            let hint = public.hint.as_ref().unwrap();
+            assert!(hint.contains("sudo codesign --force --deep --sign - /Applications/WeChat.app"));
+            assert!(hint.contains("风险"));
+            if !root {
+                assert!(hint.contains("sudo wx key extract"));
+            }
+            assert!(!serde_json::to_string(&public)
+                .unwrap()
+                .contains("PRIVATE_ACCOUNT"));
+        }
+        let e = process_access_error(SignatureKind::AdHoc, true, "mach_vm_read", None);
+        assert!(!e.hint.unwrap().contains("sudo codesign"));
+    }
+
+    #[test]
+    fn scan_enumeration_uses_synthetic_headers() {
+        let dir = std::env::temp_dir().join(format!(
+            "wx-m6e-salts-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(dir.as_path().join("message")).unwrap();
+        std::fs::write(dir.as_path().join("message/message_0.db"), [0x11; 16]).unwrap();
+        std::fs::write(dir.as_path().join("plain.db"), b"SQLite format 3\0").unwrap();
+        let salts = collect_scan_salts(dir.as_path()).unwrap();
+        assert_eq!(
+            salts,
+            vec![("11".repeat(16), "message/message_0.db".into())]
+        );
+        let e = collect_scan_salts(&dir.as_path().join("missing")).unwrap_err();
+        assert_eq!(crate::Error::from_anyhow(&e).code, "database_scan_failed");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "本机手动验收：需运行微信，sudo 和进程访问权限；不读取微信数据目录"]
+    fn real_process_access() {
+        let pid = find_wechat_pid().expect("请先启动微信");
+        let signature = detect_signature(pid);
+        obtain_task_port(pid, signature).unwrap();
+    }
 
     /// 构造一条合法的 x'<key><salt>' 模式字节串
     fn make_pattern(key: &[u8; 64], salt: &[u8; 32]) -> Vec<u8> {

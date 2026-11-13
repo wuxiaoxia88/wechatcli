@@ -183,10 +183,7 @@ args = ["mcp"]
 
 ### 3.3 时间格式
 
-- `--since` / `--until`（以及 MCP 的 `since` / `until`）接受**本地时间**，两种写法：
-  - `YYYY-MM-DD`，例如 `2026-11-01`
-  - `YYYY-MM-DD HH:MM:SS`，例如 `2026-11-01 08:00:00`
-- **不要**写 ISO 格式的 `T`（`2026-11-01T08:00:00`），也不要传 Unix 秒数。当前版本遇到这些格式会报 `internal`，而不是参数错误。
+- CLI 的 `--since` / `--until` / `--after` / `--before` 与 MCP 的 `since` / `until` 共用解析器。接受本地时间 `YYYY-MM-DD`、`YYYY-MM-DD HH:MM`、`YYYY-MM-DD HH:MM:SS`、`YYYY-MM-DDTHH:MM`、`YYYY-MM-DDTHH:MM:SS`，以及整数 Unix 秒（绝对时间）。拒绝 `Z`、`+08:00` 等时区后缀；非法或有歧义的本地时间返回 `invalid_argument`，message 指明参数，hint 列出格式。日期型 `until` 表示当天 23:59:59，其他日期边界从当天 00:00:00 开始。
 - 输出中的 `create_time` 是 Unix 秒；`time` 是带本地时区的 RFC3339 字符串。
 
 ### 3.4 消息类型过滤（`--type` / `types`）
@@ -502,7 +499,11 @@ MCP 版本：循环调用 `sync_pull({"consumer": "my-agent", "limit": 100})`，
 | `missing_key` | 对应数据库缺少密钥 | 告诉用户哪个功能不可用；补密钥需要用户在本机终端操作 |
 | `keychain_auth_required` | 需要钥匙串授权 | 请用户在本机终端运行 `wx keychain authorize` |
 | `keychain_timeout` | 钥匙串没响应 | 请用户确认已登录、登录钥匙串已解锁 |
-| `permission_denied` | 没有完全磁盘访问权限 | 请用户给终端或 Agent 应用开启“完全磁盘访问权限” |
+| `process_access_denied` | 签名预检或进程内存访问被拒绝 | 请用户按 hint 检查 sudo 与签名；官方 Hardened Runtime 在扫描前报错，重签命令及风险见 hint，不自动操作 |
+| `process_not_found` | 找不到唯一 WeChat PID | 请用户确认微信正在运行 |
+| `encrypted_database_not_found` | 没找到加密数据库 | 请用户检查账号配置及登录状态 |
+| `database_scan_failed` | 枚举或读取数据库失败 | 请用户检查数据目录状态；权限问题另报 permission_denied |
+| `permission_denied` | 没有完全磁盘访问权限 | 请用户在系统自带“终端”App 运行，并确认终端有“完全磁盘访问权限”；IDE / Agent 面板通常没有此权限 |
 | `db_open_failed` / `online_open_failed` / `key_or_cipher_invalid` | 数据库打不开或密钥不对 | 运行 `doctor --json` 并报告；微信升级后常需重新取钥 |
 | `invalid_argument` / `invalid_timestamp` / `invalid_table` / `invalid_message_key` | 参数错误 | 修正参数后重试 |
 | `invalid_cursor` / `cursor_expired` | 游标无效或过期 | 分页查询：从第一页重查；同步：见 6.4 节 |
@@ -514,7 +515,7 @@ MCP 版本：循环调用 `sync_pull({"consumer": "my-agent", "limit": 100})`，
 | `voice_decode_failed` / `asr_failed` / `asr_invalid_audio` / `asr_load_failed` | 转写失败 | 报告失败，不要编造转写内容 |
 | `schema_mismatch` | 数据库结构与预期不符（常见于微信升级后） | 报告给用户，不要当成空结果 |
 | `source_not_found` / `media_read_failed` | 源文件或媒体读取失败 | 报告；必要时运行 `doctor` |
-| `internal` | 未分类的内部错误 | 保留错误码并报告。时间参数格式写错也可能导致这个错误 |
+| `internal` | 未分类的内部错误 | 保留错误码并报告；时间格式错误返回 `invalid_argument` |
 
 **常见 warnings**（伴随 `complete=false` 或单独出现）：`missing_key`（某分片缺密钥）、`sessions_incomplete`、`partial_read_failed`、`message_missing`、`member_names_unavailable`、`xml_parse_failed`、`xml_field_invalid`、`truncated`（MCP 已截断，继续翻页即可）、`official_accounts_not_synced`、`chat_unknown`、`table_reset`。
 
