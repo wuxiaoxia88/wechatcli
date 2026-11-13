@@ -77,8 +77,21 @@ Agent 配置始终写绝对路径 `/Users/<用户名>/.local/bin/wx`，不依赖
   ```bash
   sudo codesign --force --deep --sign - /Applications/WeChat.app
   ```
+- [ ] **重签名后必须做（否则双击微信会闪退）**。2026-11-13 在 macOS 27.0 上实测：
+  1. 如果微信是用浏览器下载的，清掉隔离标记。包内有只读文件和符号链接，直接 `xattr -dr` 会中途失败，需要先临时加写权限：
+     ```bash
+     A=/Applications/WeChat.app; L=$(mktemp); find $A -xattrname com.apple.quarantine ! -perm -u+w -print0 > $L; xargs -0 chmod u+w < $L; xattr -dr com.apple.quarantine $A; find $A -type l -xattrname com.apple.quarantine -exec xattr -s -d com.apple.quarantine {} +; xargs -0 chmod u-w < $L; rm -f $L
+     ```
+  2. 给重签名后的微信**重新登记**完全磁盘访问权限：
+     ```bash
+     tccutil reset SystemPolicyAllFiles com.tencent.xinWeChat
+     ```
+     然后在 系统设置 → 隐私与安全性 → 完全磁盘访问权限 里，删掉旧的 WeChat 条目，再点“+”重新添加 WeChat 并打开开关。
+  - 原因：重签名后，微信不再被系统认作它自己数据目录的主人，访问自己的数据会被“App 数据保护”拒绝（EPERM），然后它会直接退出（`lstat: No such file or directory`，退出码 255）。旧的授权条目登记的是腾讯官方签名，对重签名版本不生效，必须删掉重加。
+  - 在“终端”里直接运行 `/Applications/WeChat.app/Contents/MacOS/WeChat` 不受影响（权限算在终端头上），可以作为临时启动方法。
+  - **每次微信升级都会恢复官方签名，需要重复：重签名 → 第 1、2 步。**
 
-验证：`~/.local/bin/wx doctor --json` 中的“完全磁盘访问权限”“WeChat 签名”“SIP”“lldb”为 ok。
+验证：`~/.local/bin/wx doctor --json` 中的“完全磁盘访问权限”“WeChat 签名”“SIP”“lldb”为 ok；双击微信能正常打开。
 
 ## 4. 取钥（sudo，在“终端”App 中）
 
@@ -97,6 +110,20 @@ Agent 配置始终写绝对路径 `/Users/<用户名>/.local/bin/wx`，不依赖
 
 原理：已经打开的数据库不会再触发 hook。登录后才取钥，会漏掉启动时就打开的库（例如 `biz_message_0.db`）。
 也可以先运行 `sudo "$HOME/.local/bin/wx" init`（内存扫描），缺库时再走上面的 hook 流程。
+
+**补齐历史分片 `message_N.db` 和语音库 `media_0.db`**（2026-11-13 在第二台 Mac 上实测有效）：
+这些冷分片只有在微信真正读到那段历史时才会打开，所以必须在 hook **等待期间**去翻。微信保持登录，运行：
+```bash
+sudo "$HOME/.local/bin/wx" key extract --hook-seconds 600
+```
+看到“等待 600s”后再操作：
+- 在老会话里点“…”→ 查找聊天记录 → **日期**，选能选到的最早一天，对 5～10 个最老的私聊和群都做一遍；
+- 全局搜索一个常见字，点“查看更多聊天记录”，再点开最早的结果；
+- 播放一条语音（触发 `media_0.db`），打开一次朋友圈。
+
+每轮拿到的密钥都会累积保存；缺哪个分片，就针对更早的时间段再翻一轮。
+在微信 4.1.15 上内存扫描完全无效，4.2.0 上命中也很少，主要靠这种 hook 方式。
+报错 `internal: 查询失败` 通常表示读不了微信进程内存：微信还是官方签名，或者没在系统自带的“终端”App 里运行（例如在 IDE 的终端面板里）。
 
 验证：`~/.local/bin/wx doctor --json` 中“关键分片密钥”为 ok；`~/.wechatcli/pending_keys.json` 已不存在。
 剩下的“旁路库密钥”缺口（AI 助手、接龙、第三方图标等附属库）不影响任何 wx 命令。
