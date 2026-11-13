@@ -135,7 +135,7 @@ sudo "$HOME/.local/bin/wx" key extract --hook-seconds 600
 ```
 
 如果弹出“wx 想要使用钥匙串中的机密信息”，输入登录密码，点“**始终允许**”。弹框可能藏在其他窗口后面，可按 F3 或用三指上推查找。
-用 Apple Development 签名的二进制，之后升级不再弹框；证书续期后需要再授权一次。
+用 Apple Development 签名的二进制，之后升级不再弹框。证书每年续期一次，续期后预期也不需要重新授权，步骤见 [dev-signing.md 的“证书续期”](dev-signing.md#证书续期)。
 
 验证：`~/.local/bin/wx doctor --json </dev/null` 中“钥匙串访问”为 ok。
 
@@ -183,7 +183,7 @@ python3 scripts/acceptance.py "$HOME/.local/bin/wx" --chat '<会话>' --group '<
 |---|---|
 | 微信升级 | 运行 `wx doctor --json`。签名或密钥失效时，重做第 3 步重签名和第 4 步取钥 |
 | wx 升级 | 构建机签名安装后，按 1A 复制到各台 Mac；Apple Development 签名不需要重新授权 |
-| 证书到期（每年） | Xcode 中续期，用新 SHA-1 重新签名安装，各台授权一次 |
+| 证书到期（每年） | 已安装的 wx 不受影响；下次更新 wx 前在 Xcode 中续期，用新 SHA-1 签名安装，再复制到各台。步骤见 [dev-signing.md 的“证书续期”](dev-signing.md#证书续期) |
 | 换微信账号 | 新账号重做第 4 步。每个账号的钥匙串条目独立，互不影响 |
 | 提示 `keychain_auth_required` | 运行第 5 步 |
 | 提示 `cursor_expired` | Agent 的同步游标过期，需要重建基线，见 README“MCP 与同步” |
