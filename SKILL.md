@@ -5,6 +5,8 @@ description: 在 macOS 上通过 wx CLI 只读查询本机微信 4.x 的会话�
 
 # wechatcli：Agent 使用约定
 
+完整对接手册（全部命令、MCP 工具、输出字段、增量同步与错误码）见 `docs/AGENT_GUIDE.md`。
+
 适用于 macOS Apple Silicon、已登录的微信 4.x。单二进制 `wx`；密钥保存在 macOS Keychain。初始化和补密钥由用户在本机终端执行。不要输出或持久化真实消息、联系人标识或密钥到调试日志。
 
 ## 查询
