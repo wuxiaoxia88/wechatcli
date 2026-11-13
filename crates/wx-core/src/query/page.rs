@@ -214,7 +214,6 @@ async fn messages_page_inner(
                 &opts,
                 cursor.as_ref(),
                 cap,
-                &mut meta,
                 None,
             );
             match result {
@@ -227,7 +226,7 @@ async fn messages_page_inner(
             }
         }
     }
-    messages.sort_by_key(|m| std::cmp::Reverse(sort_key(m)));
+    messages.sort_by_key(|(m, _)| std::cmp::Reverse(sort_key(m)));
     let mut data: Vec<_> = messages
         .into_iter()
         .skip(opts.offset)
@@ -235,6 +234,14 @@ async fn messages_page_inner(
         .collect();
     let more = data.len() > opts.limit;
     data.truncate(opts.limit);
+    let mut data: Vec<_> = data
+        .into_iter()
+        .map(|(message, diagnostics)| {
+            meta.complete &= diagnostics.complete;
+            meta.warnings.extend(diagnostics.warnings);
+            message
+        })
+        .collect();
     let next_cursor = if more {
         data.last()
             .map(|m| encode_cursor(sort_key(m), scope))
@@ -304,9 +311,8 @@ fn read_table(
     opts: &PageOptions<'_>,
     cursor: Option<&SortKey>,
     cap: usize,
-    meta: &mut ResponseMeta,
     local_id: Option<i64>,
-) -> Result<Vec<Message>> {
+) -> Result<Vec<(Message, ResponseMeta)>> {
     let mut clauses = vec!["1=1".to_owned()];
     if let Some(id) = local_id {
         clauses.push(format!("local_id={id}"));
@@ -355,6 +361,8 @@ fn read_table(
             _ => anyhow::bail!("invalid content type"),
         };
         let ct: Option<i64> = row.get(7)?;
+        let mut diagnostics = ResponseMeta::default();
+        let meta = &mut diagnostics;
         let raw = match crate::parse::typed::decode_message(bytes, ct.unwrap_or(0)) {
             Ok(raw) => raw,
             Err(e) => {
@@ -374,7 +382,7 @@ fn read_table(
                 continue;
             }
         }
-        out.push(make_message(
+        let message = make_message(
             shard,
             table,
             username,
@@ -390,7 +398,18 @@ fn read_table(
             },
             &id2u,
             meta,
-        )?);
+        )?;
+        for warning in &mut diagnostics.warnings {
+            warning.source = Some(message.key.to_string());
+        }
+        // Parsing hints preserve the message and do not imply missing rows.
+        diagnostics.complete = diagnostics.warnings.iter().all(|warning| {
+            matches!(
+                warning.code.as_str(),
+                "sender_unknown" | "xml_parse_failed" | "xml_field_invalid"
+            )
+        });
+        out.push((message, diagnostics));
         if out.len() >= cap {
             break;
         }
@@ -566,7 +585,7 @@ pub async fn message_by_key(
             "无法解析会话，保留消息键",
         );
     }
-    let mut rows = {
+    let rows = {
         let conn = db
             .open_query_conn(&rel)
             .await?
@@ -582,10 +601,18 @@ pub async fn message_by_key(
             &PageOptions::default(),
             None,
             1,
-            meta,
             Some(key.local_id),
         )?
     };
+    let mut rows: Vec<_> = rows
+        .into_iter()
+        .map(|(message, diagnostics)| {
+            // Keep journal-key reads conservative, as before pagination changed.
+            meta.complete &= diagnostics.warnings.is_empty();
+            meta.warnings.extend(diagnostics.warnings);
+            message
+        })
+        .collect();
     if let Some(message) = rows.first_mut() {
         if matches!(message.chat.kind, model::ChatKind::Group) {
             match load_group_nicknames(db, &username).await {
@@ -664,6 +691,163 @@ mod tests {
         .unwrap();
         (f, writers, db, n)
     }
+    #[tokio::test]
+    async fn page_diagnostics_only_describe_returned_messages() {
+        let (f, writers, db, n) = setup().await;
+        for (index, writer) in writers.iter().enumerate() {
+            for seq in 0..4 {
+                insert(writer, seq + index as i64 * 4, 49, b"<broken needle", 0);
+            }
+            writer.execute_batch("DELETE FROM Name2Id").unwrap();
+        }
+        // Exercise history, global search, and timeline through their shared pager.
+        for (chats, keyword, global_scope) in [
+            (Some(vec!["synthetic_peer".into()]), None, false),
+            (None, Some("needle"), false),
+            (None, None, true),
+        ] {
+            for offset in [0, 2] {
+                let page = messages_page(
+                    &db,
+                    &n,
+                    chats.clone(),
+                    keyword,
+                    PageOptions {
+                        limit: 2,
+                        offset,
+                        global_scope,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+                assert!(page.meta.complete, "{:?}", page.meta.warnings);
+                assert_eq!(page.data.len(), 2);
+                assert_eq!(page.meta.warnings.len(), 4);
+                for message in &page.data {
+                    for code in ["sender_unknown", "xml_parse_failed"] {
+                        assert!(page.meta.warnings.iter().any(|warning| warning.code == code
+                            && warning.source.as_deref()
+                                == Some(message.key.to_string().as_str())));
+                    }
+                }
+                assert!(page.meta.warnings.iter().all(|warning| page
+                    .data
+                    .iter()
+                    .any(|message| warning.source.as_deref()
+                        == Some(message.key.to_string().as_str()))));
+            }
+        }
+        std::fs::write(f.root.join("message/message_9.db"), b"synthetic").unwrap();
+        let page = q_timeline(&db, &n, 2, 0, None, None, None, None, None, false, false)
+            .await
+            .unwrap();
+        assert_eq!(page["meta"]["complete"], false);
+        assert!(page["meta"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning["code"] == "missing_key"
+                && warning["source"] == "message/message_9.db"));
+    }
+
+    #[tokio::test]
+    async fn timeline_cursor_all_chats_shards_and_conditions() {
+        let (_f, writers, db, mut n) = setup().await;
+        for chat in ["synthetic_peer", "synthetic_other"] {
+            let hash = format!("{:x}", md5::compute(chat));
+            n.md5_to_uname.insert(hash.clone(), chat.into());
+            for w in &writers {
+                if chat != "synthetic_peer" {
+                    w.execute_batch(&format!("CREATE TABLE Msg_{hash}(local_id INTEGER PRIMARY KEY AUTOINCREMENT,server_id INTEGER,sort_seq INTEGER,create_time INTEGER,local_type INTEGER,real_sender_id INTEGER,message_content BLOB,WCDB_CT_message_content INTEGER);")).unwrap();
+                }
+                for i in 1..=5 {
+                    w.execute(
+                        &format!(
+                            "INSERT INTO Msg_{hash} VALUES(?1,?1,1,1700000000,1,0,'synthetic',0)"
+                        ),
+                        [i],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        let all = q_timeline(&db, &n, 100, 0, None, None, None, None, None, false, false)
+            .await
+            .unwrap();
+        assert_eq!(all["data"].as_array().unwrap().len(), 20);
+        let mut cursor = None;
+        let mut keys = Vec::new();
+        let first = q_timeline(&db, &n, 3, 0, None, None, None, None, None, false, false)
+            .await
+            .unwrap();
+        let first_cursor = first["next_cursor"].as_str().unwrap().to_owned();
+        loop {
+            let page = q_timeline(
+                &db,
+                &n,
+                3,
+                0,
+                cursor.as_deref(),
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+            keys.extend(
+                page["data"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|m| m["key"].clone()),
+            );
+            assert!(keys.len() <= 20);
+            cursor = page["next_cursor"].as_str().map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(
+            keys,
+            all["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["key"].clone())
+                .collect::<Vec<_>>()
+        );
+        for (offset, since, after, code) in [
+            (0, Some(1), None, "invalid_cursor"),
+            (1, None, None, "invalid_argument"),
+            (0, None, Some(1700000001), "invalid_argument"),
+        ] {
+            let e = q_timeline(
+                &db,
+                &n,
+                3,
+                offset,
+                Some(&first_cursor),
+                since,
+                None,
+                after,
+                None,
+                false,
+                false,
+            )
+            .await
+            .unwrap_err();
+            let e = crate::Error::from_anyhow(&e);
+            assert_eq!(e.code, code);
+            if code == "invalid_argument" {
+                assert!(e.hint.is_some());
+            }
+        }
+    }
+
     #[tokio::test]
     async fn business_shards_merge_and_missing_keys_are_partial() {
         let (f, w, db, n) = setup().await;
@@ -784,7 +968,7 @@ mod tests {
         }
         for page in [
             q_unread(&db, &n, 5, None, false, false).await.unwrap(),
-            q_timeline(&db, &n, 5, 0, None, None, None, None, false, false)
+            q_timeline(&db, &n, 5, 0, None, None, None, None, None, false, false)
                 .await
                 .unwrap(),
         ] {

@@ -568,6 +568,7 @@ async fn dispatch_query(
         Timeline {
             limit,
             offset,
+            cursor,
             since,
             until,
             after_ts,
@@ -580,6 +581,7 @@ async fn dispatch_query(
                 &names_arc,
                 limit,
                 offset,
+                cursor.as_deref(),
                 since,
                 until,
                 after_ts,

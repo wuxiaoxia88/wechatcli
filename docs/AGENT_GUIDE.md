@@ -151,7 +151,7 @@ args = ["mcp"]
 | `unread` | 有未读的会话 | `-n`，`--filter private,group,official,folded,all` |
 | `history <会话>` | 某个会话的消息（从新到旧） | `-n`（默认 50），`--cursor`，`--since`，`--until`，`--type`，`--transcribe` |
 | `search <关键词>` | 搜索消息 | `--in <会话>`（可重复），`-n`（默认 20），`--cursor`，`--since`，`--until`，`--type` |
-| `timeline` | 跨会话按时间合并的消息流（从新到旧） | `-n`（默认 50），`--offset`，`--since`，`--until`，`--after`，`--type`；翻页见 5.5 节 |
+| `timeline` | 跨会话按时间合并的消息流（从新到旧） | `-n`（默认 50），`--cursor`，`--offset`，`--since`，`--until`，`--after`，`--type`；翻页见 5.5 节 |
 | `stats <会话>` | 统计：总数、按类型、按小时、发言最多的人 | `--since`，`--until` |
 | `export <会话>` | 导出聊天记录（不接受 `--json`） | `-f markdown\|txt\|json\|yaml`，`-n`（默认 500），`-o 文件`，`--since`，`--until` |
 | `attachments <会话>` | 列出图片附件，返回 `attachment_id` | `-n`，`--offset`，`--since`，`--until` |
@@ -361,12 +361,12 @@ def read_all(chat, since=None, until=None, page=200):
 
 ```bash
 "$WX" timeline -n 100 --since '2026-11-12' --json             # 所有会话按时间合并（从新到旧）
-"$WX" timeline -n 100 --offset 100 --since '2026-11-12' --json  # 第二页
+"$WX" timeline -n 100 --cursor '<next_cursor>' --since '2026-11-12' --json  # 第二页
 "$WX" unread --filter private,group --json           # 只看真人的未读
 "$WX" stats '<会话>' --since '2026-10-01' --json      # total / by_type / by_hour / top_senders
 ```
 
-timeline 翻页请用 `--offset`（每页递增 `-n`），并固定 `--since` / `--until`。timeline 返回的 `next_cursor` 目前**不能**回传：`--after` 只接受时间，传游标会报 `invalid_argument`。需要可靠地逐页读取单个会话时，优先用 `history`。
+timeline 推荐用 `--cursor <next_cursor>` 翻页，原样回传直到为 null；固定 `--since`、`--until`、`--type` 和账号数据目录，改变条件会返回 `invalid_cursor`。稳定排序保证同秒消息不重复、不遗漏。`--offset` 和 `--after` 保留兼容，但不能与 `--cursor` 混用（包括显式 `--offset 0`）；混用返回 `invalid_argument` 及 hint。
 
 ### 5.6 群成员
 
@@ -395,7 +395,8 @@ timeline 翻页请用 `--offset`（每页递增 `-n`），并固定 `--since` / 
 ```
 
 - `extract` 返回一项：`{output, output_size, format, kind, md5, ...}`。实际图片格式看 `format` 字段（可能是 png、jpg 等），需要时按它重命名扩展名。
-- 目标文件已存在时，必须加 `--overwrite`，或者换一个新路径。否则当前版本会返回 `internal`。
+- 输出目录必须已存在且可写；不存在返回 `invalid_argument`，权限不足返回 `permission_denied`。无效或过期 attachment_id 返回 `invalid_argument`，源文件缺失返回 `source_not_found`。写入通过同目录临时文件原子发布，失败清理临时文件。
+- 目标文件已存在时，必须加 `--overwrite`，或者换一个新路径。否则返回 `output_exists`，hint 提示覆盖或换路径。
 - 只有在用户要求时才导出图片。导出的文件由 Agent 负责妥善保管，用完删除。
 
 ### 5.9 导出聊天记录
@@ -512,7 +513,7 @@ MCP 版本：循环调用 `sync_pull({"consumer": "my-agent", "limit": 100})`，
 | `process_not_found` | 找不到唯一 WeChat PID | 请用户确认微信正在运行 |
 | `encrypted_database_not_found` | 没找到加密数据库 | 请用户检查账号配置及登录状态 |
 | `database_scan_failed` | 枚举或读取数据库失败 | 请用户检查数据目录状态；权限问题另报 permission_denied |
-| `permission_denied` | 没有完全磁盘访问权限 | 请用户在系统自带“终端”App 运行，并确认终端有“完全磁盘访问权限”；IDE / Agent 面板通常没有此权限 |
+| `permission_denied` | 数据或输出目录访问权限不足 | 请用户在系统自带“终端”App 运行，并确认终端有“完全磁盘访问权限”；IDE / Agent 面板通常没有此权限 |
 | `db_open_failed` / `online_open_failed` / `key_or_cipher_invalid` | 数据库打不开或密钥不对 | 运行 `doctor --json` 并报告；微信升级后常需重新取钥 |
 | `invalid_argument` / `invalid_timestamp` / `invalid_table` / `invalid_message_key` | 参数错误 | 修正参数后重试 |
 | `invalid_cursor` / `cursor_expired` | 游标无效或过期 | 分页查询：从第一页重查；同步：见 6.4 节 |
@@ -524,6 +525,8 @@ MCP 版本：循环调用 `sync_pull({"consumer": "my-agent", "limit": 100})`，
 | `voice_decode_failed` / `asr_failed` / `asr_invalid_audio` / `asr_load_failed` | 转写失败 | 报告失败，不要编造转写内容 |
 | `schema_mismatch` | 数据库结构与预期不符（常见于微信升级后） | 报告给用户，不要当成空结果 |
 | `source_not_found` / `media_read_failed` | 源文件或媒体读取失败 | 报告；必要时运行 `doctor` |
+| `output_exists` | 输出目标已存在 | 加 `--overwrite` 或换路径 |
+| `output_write_failed` | 输出写入或原子发布失败 | 检查磁盘空间及输出目录状态后重试 |
 | `internal` | 未分类的内部错误 | 保留错误码并报告；时间格式错误返回 `invalid_argument` |
 
 **常见 warnings**（可能伴随 `complete=false`，也可能在 `complete=true` 时作为提示出现）：`missing_key`（某分片缺密钥）、`sender_unknown`（无法确认发送人）、`sessions_incomplete`、`partial_read_failed`、`message_missing`、`member_names_unavailable`、`xml_parse_failed`、`xml_field_invalid`、`truncated`（MCP 已截断，继续翻页即可）、`official_accounts_not_synced`、`chat_unknown`、`table_reset`。

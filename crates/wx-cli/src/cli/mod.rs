@@ -387,13 +387,17 @@ enum Commands {
     Timeline {
         #[arg(short = 'n', long, default_value = "50")]
         limit: usize,
-        #[arg(long, default_value = "0")]
-        offset: usize,
+        /// 兼容偏移分页，推荐改用 --cursor
+        #[arg(long)]
+        offset: Option<usize>,
+        /// 不透明 next_cursor，继续读取下一页
+        #[arg(long)]
+        cursor: Option<String>,
         #[arg(long)]
         since: Option<String>,
         #[arg(long)]
         until: Option<String>,
-        /// 游标：只返回比该时间更旧的消息
+        /// 兼容时间边界，推荐改用 --cursor（同秒消息不会遗漏）
         #[arg(long)]
         after: Option<String>,
         #[arg(long = "type", value_name = "TYPE", help = MSG_TYPE_HELP, value_parser = clap_parse_msg_type)]
@@ -720,6 +724,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         Commands::Timeline {
             limit,
             offset,
+            cursor,
             since,
             until,
             after,
@@ -728,6 +733,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         } => timeline::cmd_timeline(
             limit,
             offset,
+            cursor,
             since,
             until,
             after,

@@ -235,6 +235,8 @@ pub enum Request {
         limit: usize,
         #[serde(default)]
         offset: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         since: Option<i64>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -341,5 +343,16 @@ mod contract_tests {
         let e = out.error.unwrap();
         assert_eq!(e.code, "ambiguous_chat");
         assert_eq!(e.details["candidates"][0]["username"], "synthetic");
+    }
+}
+
+#[cfg(test)]
+mod timeline_compat_tests {
+    use super::*;
+    #[test]
+    fn old_timeline_request_defaults_cursor() {
+        let request: Request =
+            serde_json::from_value(serde_json::json!({"cmd":"timeline"})).unwrap();
+        assert!(matches!(request, Request::Timeline { cursor: None, .. }));
     }
 }

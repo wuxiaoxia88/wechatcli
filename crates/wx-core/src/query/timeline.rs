@@ -4,6 +4,7 @@ pub async fn q_timeline(
     names: &Names,
     limit: usize,
     offset: usize,
+    cursor: Option<&str>,
     since: Option<i64>,
     until: Option<i64>,
     after_ts: Option<i64>,
@@ -12,25 +13,18 @@ pub async fn q_timeline(
     debug_source: bool,
 ) -> Result<Value> {
     let _ = (with_meta, debug_source);
-    let needed = offset.saturating_add(limit);
-    let cap = needed.saturating_mul(2).clamp(8, 48);
-    let sessions = q_sessions(db, names, cap, false, false).await?;
-    let chats = sessions["data"]
-        .as_array()
-        .context("invalid sessions response")?
-        .iter()
-        .filter(|s| s["is_placeholder"] != true)
-        .filter_map(|s| s["chat"]["username"].as_str().map(str::to_owned))
-        .collect();
+    if cursor.is_some() && (offset > 0 || after_ts.is_some()) {
+        return Err(cursor_conflict().into());
+    }
     let until = match (until, after_ts) {
         (Some(u), Some(a)) => Some(u.min(a.saturating_sub(1))),
         (u, None) => u,
         (None, Some(a)) => Some(a.saturating_sub(1)),
     };
-    let mut out = page::messages_page(
+    let out = page::messages_page(
         db,
         names,
-        Some(chats),
+        None,
         None,
         page::PageOptions {
             global_scope: true,
@@ -39,14 +33,10 @@ pub async fn q_timeline(
             since,
             until,
             msg_type,
-            cursor: None,
+            cursor,
         },
     )
     .await?;
-    if sessions["meta"]["complete"] == false {
-        out.meta
-            .warn("sessions_incomplete", None, "候选会话读取不完整");
-    }
     Ok(serde_json::to_value(out)?)
 }
 #[cfg(test)]
@@ -87,4 +77,14 @@ pub(crate) fn timeline_top_needed_min_ts(timestamps: &[i64], needed: usize) -> O
         return None;
     }
     ts.into_iter().take(needed).min()
+}
+
+pub fn cursor_conflict() -> crate::Error {
+    let mut error = crate::Error::new(
+        "invalid_argument",
+        "不能同时使用 --cursor 和 --offset / --after",
+    );
+    error.hint =
+        Some("使用 --cursor 翻页时，请移除 --offset 和 --after，保持其他查询条件一致。".into());
+    error
 }

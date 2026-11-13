@@ -14,7 +14,7 @@
 //!   ⚠️  msg/attach/... 子树 layout 待我用真实账号验证；上游 docstring 只写了 Windows
 //! - Windows: `<root>\xwechat_files\<wxid>`（root 从 `%APPDATA%\Tencent\xwechat\config\*.ini` 读）
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use chrono::TimeZone;
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
@@ -252,25 +252,15 @@ pub fn resolve_blocking(
         id.create_time,
         lo32_type,
     )?
-        .ok_or_else(|| {
-            anyhow!(
-                "message_resource.db 中找不到 chat={} local_id={} type={} 的资源行（可能是非附件消息或资源库未同步）",
-                id.chat,
-                id.local_id,
-                lo32_type
-            )
-        })?;
+    .ok_or_else(|| {
+        crate::Error::new(
+            "invalid_argument",
+            "attachment_id 已过期或附件资源记录不存在",
+        )
+    })?;
 
-    let dat_path = find_dat_file(attach_root, &id.chat, &meta.md5, id.create_time).ok_or_else(
-        || {
-            anyhow!(
-                "找不到本地 .dat（md5={} chat={} create_time={}）— 微信可能尚未下载该附件，或附件已被清理",
-                meta.md5,
-                id.chat,
-                id.create_time
-            )
-        },
-    )?;
+    let dat_path = find_dat_file(attach_root, &id.chat, &meta.md5, id.create_time)
+        .ok_or_else(|| crate::Error::new("source_not_found", "附件源文件不存在或尚未下载"))?;
     let size = std::fs::metadata(&dat_path).map(|m| m.len()).unwrap_or(0);
 
     Ok(ResolvedAttachment {

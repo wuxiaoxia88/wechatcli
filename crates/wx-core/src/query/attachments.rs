@@ -238,28 +238,15 @@ pub async fn q_extract(
         };
 
         let id = AttachmentId::decode(attachment_id)
-            .context("解析 attachment_id 失败（不是合法 base64url(json)？）")?;
-
+            .map_err(|_| crate::Error::new("invalid_argument", "attachment_id 无效"))?;
         let output_path = std::path::PathBuf::from(output);
-        if output_path.exists() && !overwrite {
-            anyhow::bail!(
-                "目标已存在：{}（加 --overwrite 覆盖）",
-                output_path.display()
-            );
-        }
-        if let Some(parent) = output_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                tokio::fs::create_dir_all(parent)
-                    .await
-                    .with_context(|| format!("创建输出目录失败：{}", parent.display()))?;
-            }
-        }
+        validate_output(&output_path, overwrite)?;
 
         // 1) 拿 message_resource.db
         let resource_path = db
             .get("message/message_resource.db")
             .await?
-            .context("无法解密 message_resource.db（请确认 all_keys.json 包含该 DB 的密钥）")?;
+            .ok_or_else(|| crate::Error::new("missing_key", "附件资源库不可用，请检查密钥"))?;
 
         // 2) 推 wxchat_base = db_dir.parent()，再拼 attach_root
         let wxchat_base = db
@@ -280,8 +267,8 @@ pub async fn q_extract(
             let resolved =
                 resolver::resolve_blocking(&id_for_task, &resource_path2, &attach_root2)?;
 
-            let dat_bytes = std::fs::read(&resolved.dat_path)
-                .with_context(|| format!("读取 .dat 失败：{}", resolved.dat_path.display()))?;
+            let dat_bytes =
+                std::fs::read(&resolved.dat_path).map_err(|e| extract_io_error(&e, true))?;
 
             // V2 image key — 平台相关。`ImageKeyMaterial` 同时给 aes_key + xor_key。
             // xor_key 不能硬编码 0x88：实测 macOS 真实账号上是 `uin & 0xff` 派生的（0xa2 等），
@@ -302,11 +289,8 @@ pub async fn q_extract(
                         Ok(km) => Some(km),
                         Err(e) => {
                             observe::warn();
-                            crate::event!(
-                                "[extract] image key 提取失败 (wxid={}): {} — V2 文件将无法解码",
-                                wxid,
-                                e
-                            );
+                            let _ = e;
+                            crate::event!("[extract] image key 提取失败，V2 文件将无法解码");
                             None
                         }
                     }
@@ -325,8 +309,7 @@ pub async fn q_extract(
             let decoded = decoder::dispatch(&dat_bytes, v2_key)?;
 
             // 写盘
-            std::fs::write(&output_path2, &decoded.data)
-                .with_context(|| format!("写出文件失败：{}", output_path2.display()))?;
+            atomic_output(&output_path2, &decoded.data, overwrite)?;
 
             // 注意：不要在这里塞 `ok: true`。dispatch 会用 Response::ok(v) 包一层，
             // Response 的 `data: Value` 字段是 #[serde(flatten)] 写出的，本 payload
@@ -379,4 +362,178 @@ pub(crate) fn parse_attachment_kinds(
         }
     }
     Ok(out)
+}
+
+fn output_exists() -> crate::Error {
+    let mut e = crate::Error::new("output_exists", "目标 <输出路径> 已存在");
+    e.hint = Some("请加 --overwrite 覆盖，或换一个输出路径。".into());
+    e
+}
+
+fn extract_io_error(e: &std::io::Error, source: bool) -> crate::Error {
+    use std::io::ErrorKind;
+    match e.kind() {
+        ErrorKind::AlreadyExists => output_exists(),
+        ErrorKind::PermissionDenied => crate::Error::new("permission_denied", "文件访问权限不足"),
+        ErrorKind::NotFound if source => {
+            crate::Error::new("source_not_found", "附件源文件不存在或已清理")
+        }
+        ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::IsADirectory => {
+            crate::Error::new("invalid_argument", "输出目录不存在或输出路径类型不正确")
+        }
+        _ => crate::Error::new(
+            if source {
+                "media_read_failed"
+            } else {
+                "output_write_failed"
+            },
+            "文件读写失败",
+        ),
+    }
+}
+
+fn output_parent(path: &std::path::Path) -> &std::path::Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."))
+}
+
+fn validate_output(path: &std::path::Path, overwrite: bool) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) if !overwrite => return Err(output_exists().into()),
+        Ok(m) if m.is_dir() => {
+            return Err(crate::Error::new("invalid_argument", "输出路径不能是目录").into())
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(extract_io_error(&e, false).into()),
+    }
+    let m = std::fs::metadata(output_parent(path)).map_err(|e| extract_io_error(&e, false))?;
+    if !m.is_dir() {
+        return Err(crate::Error::new("invalid_argument", "输出目录不存在").into());
+    }
+    Ok(())
+}
+
+// Same-directory staging; the guard removes temporary files on every error path.
+fn atomic_output(path: &std::path::Path, data: &[u8], overwrite: bool) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    validate_output(path, overwrite)?;
+    let (mut file, cleanup) = loop {
+        let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp =
+            output_parent(path).join(format!(".wx-extract-{}-{seq}.tmp", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)
+        {
+            Ok(file) => break (file, Cleanup(temp)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(extract_io_error(&e, false).into()),
+        }
+    };
+    file.write_all(data)
+        .and_then(|_| file.sync_all())
+        .map_err(|e| extract_io_error(&e, false))?;
+    drop(file);
+    if overwrite {
+        std::fs::rename(&cleanup.0, path).map_err(|e| extract_io_error(&e, false))?;
+    } else {
+        use std::os::unix::ffi::OsStrExt;
+        let from = std::ffi::CString::new(cleanup.0.as_os_str().as_bytes())
+            .map_err(|_| crate::Error::new("invalid_argument", "输出路径无效"))?;
+        let to = std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| crate::Error::new("invalid_argument", "输出路径无效"))?;
+        // RENAME_EXCL prevents replacing a destination created after validation.
+        // SAFETY: both pointers are valid NUL-terminated paths for the call.
+        if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } != 0 {
+            return Err(extract_io_error(&std::io::Error::last_os_error(), false).into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+    #[test]
+    fn output_failures_and_atomic_overwrite() {
+        let f = crate::testutil::Fixture::new();
+        let path = f.root.join("output");
+        atomic_output(&path, b"first", false).unwrap();
+        let e = atomic_output(&path, b"second", false).unwrap_err();
+        let e = crate::Error::from_anyhow(&e);
+        assert_eq!(e.code, "output_exists");
+        assert!(e.hint.unwrap().contains("--overwrite"));
+        assert!(!e.message.contains(f.root.to_str().unwrap()));
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        atomic_output(&path, b"second", true).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        assert_eq!(
+            crate::Error::from_anyhow(
+                &atomic_output(&f.root.join("missing/out"), b"x", false).unwrap_err()
+            )
+            .code,
+            "invalid_argument"
+        );
+        assert!(std::fs::read_dir(&f.root).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".wx-extract-")));
+    }
+    #[test]
+    fn output_permissions_and_error_mapping() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = crate::testutil::Fixture::new();
+        let dir = f.root.join("readonly");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let result = atomic_output(&dir.join("out"), b"synthetic", false);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            crate::Error::from_anyhow(&result.unwrap_err()).code,
+            "permission_denied"
+        );
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+        for (kind, source, code) in [
+            (std::io::ErrorKind::NotFound, true, "source_not_found"),
+            (std::io::ErrorKind::Other, false, "output_write_failed"),
+            (std::io::ErrorKind::Other, true, "media_read_failed"),
+        ] {
+            assert_eq!(
+                extract_io_error(&std::io::Error::from(kind), source).code,
+                code
+            );
+        }
+    }
+    #[tokio::test]
+    async fn invalid_id_is_argument_error() {
+        let f = crate::testutil::Fixture::new();
+        let db = DbCache::new(f.root.clone(), Default::default())
+            .await
+            .unwrap();
+        let names = Names {
+            aliases: Default::default(),
+            map: Default::default(),
+            md5_to_uname: Default::default(),
+            msg_db_keys: vec![],
+            biz_msg_db_keys: vec![],
+            verify_flags: Default::default(),
+        };
+        let e = q_extract(&db, &names, "invalid!", "unused", false)
+            .await
+            .unwrap_err();
+        assert_eq!(crate::Error::from_anyhow(&e).code, "invalid_argument");
+    }
 }

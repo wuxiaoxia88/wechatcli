@@ -22,6 +22,7 @@ wx history '<chat>' --json -n 50 --cursor '<next_cursor>'
 wx search '<keyword>' --in '<chat>' --json -n 20
 wx search '<keyword>' --in '<chat>' --json -n 20 --cursor '<next_cursor>'
 wx timeline --json -n 50
+wx timeline --json -n 50 --cursor '<next_cursor>'
 wx attachments '<chat>' --json
 wx doctor --json
 wx doctor --disk --json
@@ -84,7 +85,7 @@ wx sync reset --all --json                              # 仅重置当前账号�
 
 ## 分页
 
-history / search 按 `(create_time, sort_seq, shard, local_id)` 从新到旧输出。同一全局搜索中多个表的四元组完全相同时，以 table 作最终稳定区分。把 next_cursor 原样传给下一次同样的查询，直到它为 null。
+history / search / timeline 按 `(create_time, sort_seq, shard, local_id)` 从新到旧输出。同一全局搜索中多个表的四元组完全相同时，以 table 作最终稳定区分。把 next_cursor 原样传给下一次同样的查询，直到它为 null。
 
 游标绑定账号数据目录、已解析会话、关键词、时间窗和类型过滤；换条件时必须从第一页重查。游标不是认证凭证，也不是增量同步游标。不应解码或自行拼装。并发新增消息不改变已读页的位置；后续新消息请重新查询第一页。`--offset` 已 deprecated，仍兼容；不要与 cursor 混用。`--after` / `--before` 保留旧秒级时间边界语义，不保证同秒分页完整性。
 
@@ -99,11 +100,14 @@ JSON 错误在 stdout 输出 `{"error":{"code":"...","message":"中文说明","h
 | missing_key | 提示用户在本机补密钥 |
 | db_open_failed | 检查源库可读性和密钥；禁止解密落盘回退 |
 | permission_denied | 提示用户检查终端的完全磁盘访问权限 |
-| invalid_cursor | history/search 重新从第一页查询；sync 核对账号和 epoch 后按增量恢复流程处理 |
+| invalid_cursor | history/search/timeline 重新从第一页查询；sync 核对账号和 epoch 后按增量恢复流程处理 |
 | cursor_expired | 使用 history 补齐，再重建 consumer 基线，禁止静默跳过 |
 | account_changed | 重启 daemon 后核对 sync status 中的账号身份 |
 | invalid_argument | 修正参数；history/search 的 limit 范围 1–10000；sync 为 1–1000 |
 | daemon_unavailable | 检查 daemon 状态与本机日志 |
+| output_exists | 加 --overwrite 或更换输出路径；错误不回显完整路径 |
+| output_write_failed | 检查输出目录和磁盘空间后重试 |
+| source_not_found | 附件源文件未下载或已清理 |
 | internal | 保留错误码，向用户报告失败 |
 
 未知字段或未知 kind 应兼容处理，保留 raw。schema 见 `docs/schema/`。涉及真实库、Keychain 和 Unix socket 的验收由本机执行；不要尝试绕过沙箱限制。
@@ -146,3 +150,5 @@ MCP 补充错误：`chat_not_allowed` 表示隐私策略拒绝整批结果，应
 接受本地时间 `YYYY-MM-DD`、`YYYY-MM-DD HH:MM`、`YYYY-MM-DD HH:MM:SS`、`YYYY-MM-DDTHH:MM`、`YYYY-MM-DDTHH:MM:SS`，以及整数 Unix 秒（绝对时间）。拒绝 `Z`、`+08:00` 等时区后缀；非法或有歧义的本地时间返回 `invalid_argument`，message 指明参数，hint 列出格式。日期型 `until` 表示当天 23:59:59，其他日期边界从当天 00:00:00 开始。
 
 CLI 与 MCP 使用相同时间解析入口。`process_access_denied` 表示签名预检或进程访问被拒绝，请用户按 hint 检查 sudo / 签名及风险；`permission_denied` 请用户在系统自带“终端”App 中运行并确认完全磁盘访问权限。Agent 不执行 sudo 或重签。
+
+extract 输出目录必须已存在且可写；无效或过期 attachment_id、目录不存在返回 invalid_argument，权限不足返回 permission_denied。输出采用同目录临时文件和原子 rename，失败清理临时文件。timeline 的 --cursor 不可与 --offset（包括 0）或 --after 混用，返回 invalid_argument 及 hint。
