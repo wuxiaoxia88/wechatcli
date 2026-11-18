@@ -17,7 +17,7 @@
 
 ## 构建环境
 
-- 仓库路径含空格，vendored OpenSSL 在默认 `target/` 下会构建失败。所有 cargo 命令前先 `export CARGO_TARGET_DIR=/tmp/wechatcli-target`，需要时把产物复制到 `target/release/wx`（必须先 `rm -f target/release/wx` 再复制；直接覆盖会被 macOS 以 SIGKILL 终止）。
+- 仓库路径含空格，vendored OpenSSL 在默认 `target/` 下会构建失败。所有 cargo 命令前先 `export CARGO_TARGET_DIR="$HOME/Library/Caches/wechatcli-target"`，手动替换 `target/release/wx` 时，先复制到同目录的临时文件，校验后用 `mv -f` 原子替换。
 - 沙箱内无法创建 Unix socket、访问登录钥匙串：真实库查询和真实 Keychain 验收由 Claude 在本机执行，报告里写明即可，不要绕过。
 - 沙箱内无法写 `.git`：不要尝试提交，把建议的提交信息写在报告里，由 Claude 验收后提交。
 
@@ -34,5 +34,5 @@
 有私有 GitHub 远程 `wuxiaoxia88/wechatcli`；Codex 不提交、不 push，提交和推送由 Claude 在用户要求时执行。没有公开 release / npm 发布。refs/ 只读且不进入产物。
 Codex 分步实现，每步 cargo test，最终 fmt/clippy/test/release 并写报告；
 Claude 在本机执行安装、真实 Keychain/微信查询、MCP 与卸载验收。
-替换任何 wx 产物前先 rm -f，再复制。禁止 sudo、系统设置修改或微信重签名；
+手动替换 wx 时，先复制到同目录的临时文件，校验后用 mv 原子替换。禁止 sudo、系统设置修改或微信重签名；
 必要命令仅写在报告中，由用户本机执行。

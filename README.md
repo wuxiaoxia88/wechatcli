@@ -28,9 +28,9 @@ SQLCipher 在线只读访问加密库，不解密整库落盘；密钥进入 mac
     # 可选：已有的代码签名证书，只签 wx
     scripts/install.sh --sign '你的代码签名证书名'
 
-安装器设置 CARGO_TARGET_DIR=/tmp/wechatcli-target，构建 release，
-先删除旧二进制再复制到 ~/.local/bin/wx。不会编辑 shell 配置，
-如 PATH 缺少该目录，手动添加：
+安装器默认使用 `$HOME/Library/Caches/wechatcli-target` 构建 release，可用 `CARGO_TARGET_DIR` 覆盖。
+安装器先校验同目录的临时副本，再原子替换 `~/.local/bin/wx`，并停止正在运行的旧 daemon。
+如 PATH 缺少该目录，请手动添加：
 
     export PATH="$HOME/.local/bin:$PATH"
 
@@ -172,7 +172,7 @@ D4 由合成回归测试验证，真实 24h 观测仍需本机执行。
 不触碰微信文件。数据删除不可恢复；钥匙串锁定时需解锁并在“钥匙串访问”核查。
 完整卸载只在 dry-run 模式验收。
 
-    export CARGO_TARGET_DIR=/tmp/wechatcli-target
+    export CARGO_TARGET_DIR="$HOME/Library/Caches/wechatcli-target"
     cargo fmt --check
     cargo clippy --all-targets -- -D warnings
     cargo test --offline
@@ -180,6 +180,6 @@ D4 由合成回归测试验证，真实 24h 观测仍需本机执行。
     python3 -B scripts/test_acceptance.py
 
 默认 target 路径含空格会影响 vendored OpenSSL。
-如需仓库内产物，先 rm -f target/release/wx 再复制，直接覆盖可能导致 macOS SIGKILL。
+如需仓库内产物，先复制到目标目录中的临时文件，校验后用 `mv -f` 原子替换。旧的 `/tmp/wechatcli-target` 可手动删除。
 [架构](docs/ARCHITECTURE.md) · [第三方许可](THIRD_PARTY_NOTICES.md)
 项目有私有 GitHub 远程 `wuxiaoxia88/wechatcli`；Codex 不提交、不 push，提交和推送由 Claude 在用户要求时执行；没有公开 release / npm 发布；refs/ 只读，不进入构建产物。

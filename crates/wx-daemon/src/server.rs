@@ -5,7 +5,7 @@ pub async fn checkpoint_sync() -> Result<()> {
     Ok(())
 }
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -281,6 +281,7 @@ async fn dispatch_query(
     if matches!(
         req,
         SyncPull { .. }
+            | WatchPull { .. }
             | SyncAck { .. }
             | McpStatus
             | SyncStatus
@@ -304,6 +305,9 @@ async fn dispatch_query(
                 } => Ok(serde_json::to_value(
                     sync.pull(db, &names_arc, consumer.as_deref(), after.as_deref(), limit)
                         .await?,
+                )?),
+                WatchPull { limit } => Ok(serde_json::to_value(
+                    sync.pull_for_auto_ack(db, &names_arc, "__watch__", limit).await?,
                 )?),
                 SyncAck { consumer, cursor } => sync.ack(&consumer, &cursor),
                 SyncStatus => sync.status(),
@@ -342,10 +346,12 @@ async fn dispatch_query(
                 }
                 NewMessages { limit, .. } => {
                     let response = sync
-                        .pull(db, &names_arc, Some("__new_messages__"), None, limit)
+                        .pull_for_auto_ack(db, &names_arc, "__new_messages__", limit)
                         .await?;
-                    sync.ack("__new_messages__", response.next_cursor.as_deref().unwrap())?;
-                    Ok(serde_json::to_value(response)?)
+                    let output = serde_json::to_value(response)?;
+                    let cursor = output["next_cursor"].as_str().context("后台响应缺少游标")?;
+                    sync.ack("__new_messages__", cursor)?;
+                    Ok(output)
                 }
                 _ => unreachable!(),
             }
@@ -359,6 +365,7 @@ async fn dispatch_query(
     match req {
         McpStatus
         | SyncPull { .. }
+        | WatchPull { .. }
         | SyncAck { .. }
         | SyncStatus
         | SyncReset { .. }

@@ -448,6 +448,31 @@ impl Sync {
         after: Option<&str>,
         limit: usize,
     ) -> Result<crate::model::ListResponse<SyncEvent>> {
+        self.pull_inner(db, names, consumer, after, limit, false)
+            .await
+    }
+
+    /// Return the full batch, with a cursor limited to the safely acknowledged prefix.
+    pub async fn pull_for_auto_ack(
+        &mut self,
+        db: &DbCache,
+        names: &crate::query::Names,
+        consumer: &str,
+        limit: usize,
+    ) -> Result<crate::model::ListResponse<SyncEvent>> {
+        self.pull_inner(db, names, Some(consumer), None, limit, true)
+            .await
+    }
+
+    async fn pull_inner(
+        &mut self,
+        db: &DbCache,
+        names: &crate::query::Names,
+        consumer: Option<&str>,
+        after: Option<&str>,
+        limit: usize,
+        auto_ack: bool,
+    ) -> Result<crate::model::ListResponse<SyncEvent>> {
         if consumer.is_some() == after.is_some() || !(1..=1000).contains(&limit) {
             return Err(crate::Error::new(
                 "invalid_argument",
@@ -511,7 +536,20 @@ impl Sync {
         }
         let mut data = vec![];
         let mut next = seq;
+        let mut blocked = false;
+        let batch_warnings = meta.warnings.len();
         for (seq, event, shard, table, local_id) in rows {
+            let affected = auto_ack
+                && meta.warnings[..batch_warnings].iter().any(|warning| {
+                    !matches!(
+                        warning.code.as_str(),
+                        "table_reset" | "official_accounts_not_synced"
+                    ) && warning
+                        .source
+                        .as_deref()
+                        .is_none_or(|source| source == shard || source == "ingest")
+                });
+            let event_warnings = meta.warnings.len();
             let shard = std::path::Path::new(&shard)
                 .file_stem()
                 .unwrap()
@@ -548,6 +586,13 @@ impl Sync {
             };
             let revoked = event == "revoked" || message.as_ref().is_some_and(|m| m.kind == crate::model::MessageKind::Revoked)
                 || self.state.conn.query_row("SELECT EXISTS(SELECT 1 FROM journal j JOIN src_table s ON s.id=j.src_table_id JOIN account a ON a.id=s.account_id WHERE a.hash=?1 AND s.shard=?2 AND s.tbl=?3 AND j.local_id=?4 AND j.event=1)",params![self.state.account,format!("message/{}.db",key.shard),key.table,key.local_id],|r|r.get::<_,bool>(0))?;
+            if auto_ack && event == "message" {
+                blocked |= affected
+                    || meta.warnings[event_warnings..].iter().any(|warning| {
+                        warning.code != "message_missing"
+                            && !crate::query::observe::is_informational(&warning.code)
+                    });
+            }
             data.push(SyncEvent {
                 seq,
                 event,
@@ -555,7 +600,16 @@ impl Sync {
                 key,
                 message,
             });
-            next = seq;
+            if !blocked {
+                next = seq;
+            }
+        }
+        if blocked {
+            meta.warn(
+                "auto_ack_deferred",
+                None,
+                "仍有未确认的事件，下次拉取会重新返回",
+            );
         }
         let next_cursor = Some(self.cursor(next)?);
         self.state.conn.execute(
@@ -938,6 +992,136 @@ mod tests {
             verify_flags: HashMap::new(),
         }
     }
+    #[tokio::test]
+    async fn auto_ack_keeps_unread_events_and_advances_past_deleted_source_rows() {
+        use crate::testutil::KEY;
+        let (fixture, db, mut sync) = setup().await;
+        let first_shard = "message/message_0.db";
+        let second_shard = "message/message_1.db";
+        std::fs::copy(
+            fixture.root.join("message_0.db"),
+            fixture.root.join(second_shard),
+        )
+        .unwrap();
+        let first = writer(&fixture);
+        let second = rusqlite::Connection::open(fixture.root.join(second_shard)).unwrap();
+        second
+            .execute_batch(&format!("PRAGMA key=\"x'{KEY}'\";"))
+            .unwrap();
+        let hash = format!("{:x}", md5::compute("synthetic_chat"));
+        let table = format!("Msg_{hash}");
+        let mut names = names();
+        names.md5_to_uname.insert(hash, "synthetic_chat".into());
+        let keys = HashMap::from([
+            (first_shard.into(), KEY.into()),
+            (second_shard.into(), KEY.into()),
+        ]);
+        db.replace_keys(keys.clone()).await;
+        let consumer = "__watch__";
+        sync.pull_for_auto_ack(&db, &names, consumer, 10)
+            .await
+            .unwrap();
+        for (writer, time) in [(&first, 10), (&second, 20), (&first, 30)] {
+            if time != 30 {
+                writer.execute_batch(&format!("ALTER TABLE Msg_synthetic RENAME TO {table}; CREATE TABLE Name2Id(user_name TEXT); INSERT INTO Name2Id VALUES ('synthetic_sender');")).unwrap();
+            }
+            writer.execute(
+                &format!("INSERT INTO {table}(server_id, sort_seq, create_time, local_type, real_sender_id, message_content) VALUES (?1,?1,?1,1,1,'synthetic text')"),
+                [time],
+            ).unwrap();
+        }
+        sync.poll(&db).await.unwrap();
+        db.replace_keys(HashMap::from([(first_shard.into(), KEY.into())]))
+            .await;
+        sync.poll(&db).await.unwrap();
+
+        let page = sync
+            .pull_for_auto_ack(&db, &names, consumer, 10)
+            .await
+            .unwrap();
+        assert_eq!(page.data.len(), 3);
+        assert!(page.data[0].message.is_some());
+        assert!(page.data[1].message.is_none());
+        assert!(page.data[2].message.is_some());
+        assert_eq!(
+            sync.decode(page.next_cursor.as_deref().unwrap()).unwrap(),
+            page.data[0].seq
+        );
+        assert!(page
+            .meta
+            .warnings
+            .iter()
+            .any(|w| w.code == "auto_ack_deferred"));
+        sync.ack(consumer, page.next_cursor.as_deref().unwrap())
+            .unwrap();
+        let retry = sync
+            .pull_for_auto_ack(&db, &names, consumer, 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            retry.data.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            [page.data[1].seq, page.data[2].seq]
+        );
+        let manual = sync
+            .pull(&db, &names, Some(consumer), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            sync.decode(manual.next_cursor.as_deref().unwrap()).unwrap(),
+            page.data[2].seq
+        );
+
+        first
+            .execute(&format!("DELETE FROM {table} WHERE create_time=30"), [])
+            .unwrap();
+        db.replace_keys(keys).await;
+        sync.poll(&db).await.unwrap();
+        let retry = sync
+            .pull_for_auto_ack(&db, &names, consumer, 10)
+            .await
+            .unwrap();
+        assert_eq!(retry.data.len(), 2);
+        assert!(retry.data[0].message.is_some());
+        assert!(retry.data[1].message.is_none());
+        assert!(retry
+            .meta
+            .warnings
+            .iter()
+            .any(|w| w.code == "message_missing"
+                && w.source.as_deref() == Some(&retry.data[1].key.to_string())));
+        assert_eq!(
+            sync.decode(retry.next_cursor.as_deref().unwrap()).unwrap(),
+            page.data[2].seq
+        );
+        sync.ack(consumer, retry.next_cursor.as_deref().unwrap())
+            .unwrap();
+        assert!(sync
+            .pull_for_auto_ack(&db, &names, consumer, 10)
+            .await
+            .unwrap()
+            .data
+            .is_empty());
+
+        first
+            .execute(
+                &format!("UPDATE {table} SET local_type=10000 WHERE create_time=10"),
+                [],
+            )
+            .unwrap();
+        sync.poll(&db).await.unwrap();
+        let revoked = sync
+            .pull_for_auto_ack(&db, &names, consumer, 10)
+            .await
+            .unwrap();
+        assert_eq!(revoked.data.len(), 1);
+        assert_eq!(revoked.data[0].event, "revoked");
+        assert_eq!(
+            sync.decode(revoked.next_cursor.as_deref().unwrap())
+                .unwrap(),
+            revoked.data[0].seq
+        );
+    }
+
     #[tokio::test]
     async fn consumer_retry_ack_stateless_expiration_epoch_and_account() {
         let (f, db, mut s) = setup().await;

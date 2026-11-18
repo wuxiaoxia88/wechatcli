@@ -7,12 +7,7 @@ use crate::ipc::Request;
 use anyhow::Result;
 pub fn cmd_watch(interval_ms: u64, limit: usize, opts: OutputOpts) -> Result<()> {
     loop {
-        let response = transport::send(Request::SyncPull {
-            transcribe: false,
-            consumer: Some("__watch__".into()),
-            after: None,
-            limit,
-        })?;
+        let response = transport::send(Request::WatchPull { limit })?;
         emit_warnings(&response.data);
         if !response_rows(&response.data)?.is_empty() {
             print_event(&response.data, &opts)?;

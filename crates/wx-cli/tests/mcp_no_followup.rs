@@ -43,7 +43,7 @@ fn probe(tool: &str) -> bool {
     });
     writeln!(input, "{}", json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"synthetic","version":"1"}}})).unwrap();
     let initialized = rx.recv_timeout(Duration::from_secs(5));
-    let success = if initialized.is_ok_and(|v| v["id"] == 1 && v.get("result").is_some()) {
+    let success = if matches!(&initialized, Ok(v) if v["id"] == 1 && v.get("result").is_some()) {
         writeln!(
             input,
             "{}",
@@ -52,10 +52,19 @@ fn probe(tool: &str) -> bool {
         .unwrap();
         writeln!(input, "{}", json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":tool,"arguments":{}}})).unwrap();
         // Keep input alive: no ping, EOF, or subsequent request can release a stuck read.
-        rx.recv_timeout(Duration::from_secs(5)).is_ok_and(|v| {
-            v["id"] == 2 && (v.get("error").is_some() || v["result"]["isError"] == true)
-        })
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(v)
+                if v["id"] == 2 && (v.get("error").is_some() || v["result"]["isError"] == true) =>
+            {
+                true
+            }
+            result => {
+                eprintln!("{tool}: tools/call failed ({:?})", result.err());
+                false
+            }
+        }
     } else {
+        eprintln!("{tool}: initialize failed ({:?})", initialized.err());
         false
     };
     let _ = child.kill();
@@ -94,5 +103,5 @@ fn unknown_tool_without_followup_input() {
 
 #[test]
 fn status_without_followup_input() {
-    repeat("wx_status", 50);
+    repeat("wx_status", 100);
 }

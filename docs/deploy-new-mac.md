@@ -58,17 +58,24 @@ rm -f /tmp/wechatcli.bundle
 ```bash
 # ③ 在新 Mac 上安装（通过 SSH 执行）
 ssh -i ~/.ssh/id_ed25519_lan <用户>@<IP> '
+  set -e
   mkdir -p ~/.local/bin ~/Projects
-  rm -f ~/.local/bin/wx && cp /tmp/wx ~/.local/bin/wx && rm -f /tmp/wx && chmod +x ~/.local/bin/wx
-  ~/.local/bin/wx --version && codesign -v ~/.local/bin/wx && echo 签名有效
+  staged=$(mktemp ~/.local/bin/.wx.new.XXXXXX)
+  trap "rm -f \"$staged\"" EXIT
+  cp /tmp/wx "$staged"
+  chmod +x "$staged"
+  "$staged" --version
+  codesign -v "$staged"
+  mv -f "$staged" ~/.local/bin/wx
+  rm -f /tmp/wx
   git clone -q /tmp/wechatcli.bundle ~/Projects/wechatcli && rm -f /tmp/wechatcli.bundle
   cd ~/Projects/wechatcli && git remote set-url origin https://github.com/wuxiaoxia88/wechatcli.git
 '
 ```
 
-- 替换二进制时，一定要**先 `rm -f` 再复制**。直接覆盖正在使用的二进制，可能被 macOS 以 SIGKILL 终止。
+- 手动替换二进制时，先复制到目标目录中的临时文件，校验后用 `mv -f` 原子替换，以避免 macOS 终止原地覆盖的程序。
 - 用 scp 传输不会带隔离标记。如果改用 AirDrop、网盘或浏览器传输，需要在新 Mac 上执行 `xattr -d com.apple.quarantine ~/.local/bin/wx`。
-- 以后更新：重复第 ② 步，然后在新 Mac 上执行 `cd ~/Projects/wechatcli && git pull --ff-only /tmp/wechatcli.bundle main`；二进制按第 ③ 步的前两行替换。用同一证书签名的新版本**不会再要求钥匙串授权**（已在第二台 Mac 实测）。
+- 以后更新：重复第 ② 步，然后在新 Mac 上执行 `cd ~/Projects/wechatcli && git pull --ff-only /tmp/wechatcli.bundle main`；二进制按第 ③ 步复制、校验和替换。用同一证书签名的新版本**不会再要求钥匙串授权**（已在第二台 Mac 实测）。
 
 ### 1B. 在新 Mac 上从源码构建（备选）
 

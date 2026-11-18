@@ -275,14 +275,6 @@ pub(crate) fn extract_xml_text(xml: &str, tag: &str) -> Option<String> {
     Some(xml[content_start..content_start + end].trim().to_string())
 }
 
-#[cfg(test)]
-pub(crate) fn appmsg_url_for_message(local_type: i64, content: &str) -> Option<String> {
-    if (local_type as u64 & 0xFFFFFFFF) != 49 {
-        return None;
-    }
-    extract_appmsg_url(content)
-}
-
 pub(crate) fn extract_favorite_url(content: &str) -> Option<String> {
     let url = extract_xml_text(content, "link").map(|s| unescape_html(strip_xml_cdata(&s)))?;
     if url.is_empty() || !(url.starts_with("http://") || url.starts_with("https://")) {

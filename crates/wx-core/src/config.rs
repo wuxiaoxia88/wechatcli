@@ -41,7 +41,6 @@ pub struct Config {
     pub asr: crate::voice::asr::Settings,
     pub db_dir: PathBuf,
     pub keys_file: PathBuf,
-    pub decrypted_dir: PathBuf,
     #[serde(default)]
     pub wechat_process: String,
 }
@@ -82,8 +81,11 @@ impl Default for SyncConfig {
 
 /// 从应用数据目录（通常为 ~/.wechatcli）加载配置。
 pub fn load_config() -> Result<Config> {
-    let config_path = config_path_in(&cli_dir());
-    let content = std::fs::read_to_string(&config_path)
+    load_config_from(&config_path_in(&cli_dir()))
+}
+
+fn load_config_from(config_path: &Path) -> Result<Config> {
+    let content = std::fs::read_to_string(config_path)
         .with_context(|| format!("读取 config.json 失败: {}", config_path.display()))?;
     let raw: serde_json::Value =
         serde_json::from_str(&content).with_context(|| "config.json 格式错误")?;
@@ -108,19 +110,6 @@ pub fn load_config() -> Result<Config> {
             }
         })
         .unwrap_or_else(|| base_dir.join("all_keys.json"));
-
-    let decrypted_dir = raw
-        .get("decrypted_dir")
-        .and_then(|v| v.as_str())
-        .map(|s| {
-            let p = PathBuf::from(s);
-            if p.is_absolute() {
-                p
-            } else {
-                base_dir.join(p)
-            }
-        })
-        .unwrap_or_else(|| base_dir.join("decrypted"));
 
     let wechat_process = raw
         .get("wechat_process")
@@ -169,7 +158,6 @@ pub fn load_config() -> Result<Config> {
             .into(),
         db_dir,
         keys_file,
-        decrypted_dir,
         wechat_process,
     })
 }
@@ -568,6 +556,23 @@ pub fn update_key_paths(path: &Path, db_dir: &Path, paths: Vec<String>) -> Resul
 #[cfg(test)]
 mod key_paths_tests {
     use super::*;
+    #[test]
+    fn legacy_decrypted_dir_is_ignored_when_loading_and_serializing() {
+        let fixture = crate::testutil::Fixture::new();
+        let path = fixture.root.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"db_dir":"/synthetic","decrypted_dir":"obsolete"}"#,
+        )
+        .unwrap();
+
+        let config = load_config_from(&path).unwrap();
+
+        assert_eq!(config.db_dir, Path::new("/synthetic"));
+        let output = serde_json::to_value(config).unwrap();
+        assert!(output.get("decrypted_dir").is_none());
+    }
+
     #[test]
     fn index_contains_only_relative_paths_and_preserves_account_and_config() {
         let root = std::env::temp_dir().join(format!("wx-m3c-paths-{}", std::process::id()));

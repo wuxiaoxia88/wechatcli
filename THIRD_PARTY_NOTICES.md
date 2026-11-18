@@ -4,7 +4,7 @@
 上游源码参考位于 refs/，不随二进制分发。
 
 以下 Rust 清单由 cargo-license 0.7.0 生成：
-`export CARGO_TARGET_DIR=/tmp/wechatcli-target; cargo license --json`。
+`export CARGO_TARGET_DIR="$HOME/Library/Caches/wechatcli-target"; cargo license --json`。
 基于本仓库 Cargo.lock，包含构建、开发以及条件依赖；不是仅运行时依赖清单。
 SPDX 表达式中的 OR 表示可选许可，AND 表示同时适用；未知项明确列出。
 
@@ -250,7 +250,7 @@ SPDX 表达式中的 OR 表示可选许可，AND 表示同时适用；未知项�
 | time | 0.3.55 | Apache-2.0 OR MIT |
 | time-core | 0.1.9 | Apache-2.0 OR MIT |
 | tinystr | 0.8.5 | Unicode-3.0 |
-| tokio | 1.52.0 | MIT |
+| tokio | 1.52.1 | MIT |
 | tokio-macros | 2.7.0 | MIT |
 | tokio-stream | 0.1.19 | MIT |
 | tokio-util | 0.7.20 | MIT |

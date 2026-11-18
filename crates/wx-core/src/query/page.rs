@@ -1221,6 +1221,122 @@ mod tests {
         assert!(matches!(&p.data[1].content,model::MessageContent::Unknown{raw} if raw=="<broken"));
     }
     #[tokio::test]
+    async fn history_and_search_filter_and_format_plain_and_compressed_quotes() {
+        let (_fixture, writers, db, names) = setup().await;
+        let xml = b"<msg><appmsg><title>synthetic quote</title><type>57</type><refermsg><displayname>synthetic member</displayname><content>synthetic needle</content></refermsg></appmsg></msg>";
+        let kind = (57_i64 << 32) | 49;
+        insert(&writers[0], 1, kind, xml, 0);
+        let compressed = zstd::encode_all(&xml[..], 0).unwrap();
+        insert(&writers[1], 2, kind, &compressed, 4);
+        insert(
+            &writers[0],
+            3,
+            1,
+            "[引用] synthetic unrelated".as_bytes(),
+            0,
+        );
+        for keyword in [None, Some("needle"), Some("[引用]")] {
+            let response = messages_page(
+                &db,
+                &names,
+                None,
+                keyword,
+                PageOptions {
+                    msg_type: Some(49),
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                response
+                    .data
+                    .iter()
+                    .map(|message| message.sort_seq)
+                    .collect::<Vec<_>>(),
+                [2, 1]
+            );
+            for message in response.data {
+                assert_eq!(message.type_code, 49);
+                assert_eq!(message.sub_type, Some(57));
+                assert_eq!(
+                    message.text.as_deref(),
+                    Some("[引用] synthetic quote\n  ↳ synthetic member: synthetic needle")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn history_and_search_expose_stable_group_sender_and_nickname() {
+        let (fixture, writers, db, mut names) = setup().await;
+        let group = "synthetic@chatroom";
+        let sender = "synthetic_peer";
+        let nickname = "Synthetic nickname";
+        let hash = format!("{:x}", md5::compute(group));
+        insert(&writers[0], 1, 1, b"synthetic search needle", 0);
+        writers[0]
+            .execute_batch(&format!(
+                "ALTER TABLE Msg_{:x} RENAME TO Msg_{hash}",
+                md5::compute(sender)
+            ))
+            .unwrap();
+        names.md5_to_uname.insert(hash, group.into());
+        names.map.insert(group.into(), "Synthetic group".into());
+        names.map.insert(sender.into(), "Synthetic contact".into());
+
+        let rel = "contact/contact.db";
+        std::fs::create_dir(fixture.root.join("contact")).unwrap();
+        let contact = Connection::open(fixture.root.join(rel)).unwrap();
+        contact.execute_batch(&format!(
+            "PRAGMA key=\"x'{KEY}'\"; CREATE TABLE chat_room(id INTEGER, username TEXT, ext_buffer BLOB);
+             CREATE TABLE chatroom_member(room_id INTEGER, member_id INTEGER);
+             CREATE TABLE contact(id INTEGER, username TEXT);
+             INSERT INTO chatroom_member VALUES (1, 1);"
+        )).unwrap();
+        contact
+            .execute("INSERT INTO contact VALUES (1, ?)", [sender])
+            .unwrap();
+        contact
+            .execute(
+                "INSERT INTO chat_room VALUES (1, ?, ?)",
+                rusqlite::params![
+                    group,
+                    super::super::group_nickname_tests::member_chunk(sender, nickname)
+                ],
+            )
+            .unwrap();
+        let mut keys: HashMap<String, String> = names
+            .msg_db_keys
+            .iter()
+            .map(|rel| (rel.clone(), KEY.into()))
+            .collect();
+        keys.insert(rel.into(), KEY.into());
+        db.replace_keys(keys).await;
+
+        for keyword in [None, Some("needle")] {
+            let response = messages_page(
+                &db,
+                &names,
+                Some(vec![group.into()]),
+                keyword,
+                PageOptions {
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(response.meta.complete);
+            assert_eq!(response.data.len(), 1);
+            let sender_ref = &response.data[0].sender;
+            assert_eq!(sender_ref.username, sender);
+            assert_eq!(sender_ref.display_name, nickname);
+        }
+    }
+
+    #[tokio::test]
     async fn compressed_search_and_dynamic_voice_media() {
         let (f, w, db, n) = setup().await;
         let compressed = zstd::encode_all(&b"synthetic compressed needle"[..], 1).unwrap();

@@ -58,7 +58,7 @@ VoiceInfo 的不同 svr_id 数为 1131。前 10 字节头分布：`02232153494C4
 `~/.wx-cli/cache` 在探测前后均不存在，没有需要删除的缓存；未创建真实库明文副本。
 
 ```sh
-export CARGO_TARGET_DIR=/tmp/wechatcli-target
+export CARGO_TARGET_DIR="$HOME/Library/Caches/wechatcli-target"
 cargo run --example m0_probe
 ```
 

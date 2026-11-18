@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::config;
@@ -35,7 +35,7 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
         );
     }
 
-    let mut known_paths: std::collections::BTreeSet<String> =
+    let mut known_paths: BTreeSet<String> =
         existing_entries.iter().map(|e| e.db_name.clone()).collect();
     if let Ok(cfg) = config::load_config() {
         if cfg.db_dir == db_dir {
@@ -145,26 +145,12 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
     }
 
     // Step 4: 保存 config.json
-    let mut cfg = HashMap::new();
-    if config_path.exists() {
-        if let Ok(c) = std::fs::read_to_string(&config_path) {
-            if let Ok(v) = serde_json::from_str::<HashMap<String, serde_json::Value>>(&c) {
-                for (k, val) in v {
-                    cfg.insert(k, val);
-                }
-            }
-        }
-    }
-    cfg.insert("key_paths".into(), json!(known_paths));
-    cfg.insert("wechat_version".into(), json!(config::wechat_version()));
-    cfg.insert("db_dir".into(), json!(db_dir.to_string_lossy()));
-    cfg.entry("keys_file".into())
-        .or_insert_with(|| json!("all_keys.json"));
-    cfg.entry("decrypted_dir".into())
-        .or_insert_with(|| json!("decrypted"));
-
-    crate::disk::atomic_write(&config_path, serde_json::to_string_pretty(&cfg)?)
-        .context("写入 config.json 失败")?;
+    write_config(
+        &config_path,
+        &db_dir,
+        &known_paths,
+        &config::wechat_version(),
+    )?;
     println!("配置已保存: {}", config_path.display());
     println!("初始化完成，可以使用 wx sessions / wx history 等命令了");
 
@@ -180,6 +166,27 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn write_config(
+    config_path: &Path,
+    db_dir: &Path,
+    known_paths: &BTreeSet<String>,
+    wechat_version: &str,
+) -> Result<()> {
+    let mut cfg: HashMap<String, serde_json::Value> = std::fs::read_to_string(config_path)
+        .ok()
+        .and_then(|content| serde_json::from_str(&content).ok())
+        .unwrap_or_default();
+    cfg.insert("key_paths".into(), json!(known_paths));
+    cfg.insert("wechat_version".into(), json!(wechat_version));
+    cfg.insert("db_dir".into(), json!(db_dir.to_string_lossy()));
+    cfg.entry("keys_file".into())
+        .or_insert_with(|| json!("all_keys.json"));
+    cfg.remove("decrypted_dir");
+
+    crate::disk::atomic_write(config_path, serde_json::to_string_pretty(&cfg)?)
+        .context("写入 config.json 失败")
 }
 
 /// 优先使用 config 里已配置且仍存在的 `db_dir`；否则再 auto-detect。
@@ -373,4 +380,34 @@ fn drop_privileges_if_sudo() -> Result<()> {
 
 fn find_or_create_config_path() -> PathBuf {
     config::cli_dir().join("config.json")
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    #[test]
+    fn init_writes_config_without_the_legacy_decryption_path() {
+        let root = std::env::temp_dir().join(format!("wx-init-config-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("config.json");
+        let db_dir = Path::new("/synthetic/account/db_storage");
+        for existing in [
+            None,
+            Some(r#"{"decrypted_dir":"legacy","sync":{"poll_ms":1500}}"#),
+        ] {
+            if let Some(content) = existing {
+                std::fs::write(&path, content).unwrap();
+            }
+            write_config(&path, db_dir, &BTreeSet::new(), "4.0").unwrap();
+            let config: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert!(config.get("decrypted_dir").is_none());
+            assert_eq!(config["db_dir"], "/synthetic/account/db_storage");
+            if existing.is_some() {
+                assert_eq!(config["sync"]["poll_ms"], 1500);
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

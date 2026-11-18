@@ -19,6 +19,10 @@ pub enum Request {
         #[serde(default = "default_limit_100")]
         limit: usize,
     },
+    WatchPull {
+        #[serde(default = "default_limit_100")]
+        limit: usize,
+    },
     SyncAck {
         consumer: String,
         cursor: String,

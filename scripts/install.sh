@@ -18,19 +18,45 @@ xcode-select -p >/dev/null
 xcrun --find clang >/dev/null
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
-export CARGO_TARGET_DIR=/tmp/wechatcli-target
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/Library/Caches/wechatcli-target}"
+case "$CARGO_TARGET_DIR" in /*) ;; *) CARGO_TARGET_DIR="$PWD/$CARGO_TARGET_DIR" ;; esac
+for cached_lib in "$CARGO_TARGET_DIR"/sherpa-onnx-prebuilt/*/lib; do
+  [ -d "$cached_lib" ] && [ ! -L "$cached_lib" ] && [ ! -L "${cached_lib%/lib}" ] || continue
+  # Leave nonempty directories alone, even if they contain only other files.
+  if [ -z "$(ls -A "$cached_lib")" ]; then
+    echo "修复 sherpa-onnx 空缓存：$cached_lib" >&2
+    rmdir "$cached_lib"
+    cargo clean -p sherpa-onnx-sys --release
+  fi
+done
 cargo build --release --locked
-if [ -n "$certificate" ]; then
-  scripts/dev-sign.sh "$certificate" "$CARGO_TARGET_DIR/release/wx"
-fi
 mkdir -p "$HOME/.local/bin"
-rm -f "$HOME/.local/bin/wx"
-cp "$CARGO_TARGET_DIR/release/wx" "$HOME/.local/bin/wx"
+destination="$HOME/.local/bin/wx"
+staged=$(mktemp "$HOME/.local/bin/.wx.new.XXXXXX")
+trap 'rm -f "$staged"' EXIT
+trap 'exit 1' HUP INT TERM
+cp "$CARGO_TARGET_DIR/release/wx" "$staged"
+chmod +x "$staged"
+if [ -n "$certificate" ]; then
+  scripts/dev-sign.sh "$certificate" "$staged"
+fi
+version=$("$staged" --version)
+if [ -n "$certificate" ]; then
+  codesign -v "$staged"
+fi
+# Reject directories, including symlinks to directories, before publishing.
+[ ! -d "$destination" ]
+mv -f "$staged" "$destination"
+status=$("$destination" daemon status --json)
+if printf '%s\n' "$status" | grep -Eq '"running"[[:space:]]*:[[:space:]]*true'; then
+  "$destination" daemon stop
+  echo '已停止旧 daemon，下次调用会启动新版本。'
+fi
 case ":${PATH}:" in *":$HOME/.local/bin:"*) ;; *)
   echo '请自行在 shell 配置中添加：export PATH="$HOME/.local/bin:$PATH"' ;;
 esac
 if [ "$deployed" = true ]; then
-  echo "升级完成：$("$HOME/.local/bin/wx" --version)"
+  echo "升级完成：$version"
   if [ -n "$certificate" ]; then
     echo '已使用 --sign 签名。'
   else

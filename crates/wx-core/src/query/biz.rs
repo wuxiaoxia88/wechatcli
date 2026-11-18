@@ -1,17 +1,27 @@
 use super::*;
+use std::collections::BTreeMap;
+
+// Base type 49 is appmsg. System notices and contact cards have other base types.
+const APPMSG_FILTER: &str = "(local_type & 4294967295) = 49";
 #[cfg(test)]
 pub(crate) fn parse_biz_xml_items(
     recv_time: i64,
     account_username: &str,
     xml: &str,
 ) -> Vec<BizArticle> {
-    parse_biz_items(recv_time, account_username, xml)
+    let article_wrapper = has_article_wrapper(xml, &Document::parse(xml));
+    parse_biz_items(recv_time, account_username, xml, article_wrapper)
         .into_iter()
         .map(|(item, _)| item)
         .collect()
 }
 
-fn parse_biz_items(recv_time: i64, account_username: &str, xml: &str) -> Vec<(BizArticle, bool)> {
+fn parse_biz_items(
+    recv_time: i64,
+    account_username: &str,
+    xml: &str,
+    article_wrapper: bool,
+) -> Vec<(BizArticle, bool)> {
     let mut items = Vec::new();
     let mut search_from = 0;
     while let Some(item_start) = xml[search_from..].find("<item>") {
@@ -24,8 +34,8 @@ fn parse_biz_items(recv_time: i64, account_username: &str, xml: &str) -> Vec<(Bi
 
         let title = extract_cdata(item_xml, "title").warn_default();
         let url = extract_cdata(item_xml, "url").warn_default();
-        // Skip items with no URL or empty title (e.g. payment entries)
-        if url.is_empty() || title.is_empty() {
+        // mmreader also carries titled template notifications with no article URL.
+        if title.is_empty() || (url.is_empty() && !article_wrapper) {
             search_from = abs_end;
             continue;
         }
@@ -80,6 +90,148 @@ pub(crate) fn extract_cdata(xml: &str, tag: &str) -> Option<String> {
     } else {
         Some(unescape_html(inner))
     }
+}
+
+// mmreader wraps the article collection in the existing push fixtures.
+// Ordinary appmsg links, cards and payment items do not imply a push.
+// Fall back to the opening tag if truncation prevented XML parsing.
+fn has_article_wrapper(content: &str, xml: &Result<Document<'_>, roxmltree::Error>) -> bool {
+    match xml {
+        Ok(doc) => doc.descendants().any(|node| node.has_tag_name("mmreader")),
+        Err(_) => content.match_indices("<mmreader").any(|(start, tag)| {
+            content[start + tag.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_ascii_whitespace() || matches!(c, '>' | '/'))
+        }),
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+struct ItemChild {
+    tag: String,
+    empty: bool,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+struct UnparsedShape {
+    base_type: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    appmsg_type: Option<i32>,
+    xml_parsed: bool,
+    paths: BTreeMap<String, usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    item_count: Option<usize>,
+    items: Vec<Vec<ItemChild>>,
+}
+
+fn shape_tag<'a>(node: Node<'a, '_>) -> &'a str {
+    let name = node.tag_name().name();
+    if name.contains("gh_") || name.contains("wxid_") {
+        "redacted"
+    } else {
+        name
+    }
+}
+
+impl UnparsedShape {
+    fn from_xml(base_type: i64, xml: Result<Document<'_>, roxmltree::Error>) -> Self {
+        let mut shape = Self {
+            base_type,
+            appmsg_type: None,
+            xml_parsed: xml.is_ok(),
+            paths: BTreeMap::new(),
+            item_count: None,
+            items: Vec::new(),
+        };
+        let Ok(doc) = xml else {
+            return shape;
+        };
+        shape.appmsg_type = doc
+            .descendants()
+            .find(|node| node.has_tag_name("appmsg"))
+            .and_then(|appmsg| appmsg.children().find(|node| node.has_tag_name("type")))
+            .and_then(|kind| kind.text())
+            .and_then(|value| value.trim().parse().ok());
+        for node in doc.descendants().filter(Node::is_element) {
+            let mut tags: Vec<_> = node
+                .ancestors()
+                .filter(Node::is_element)
+                .map(shape_tag)
+                .collect();
+            tags.reverse();
+            *shape.paths.entry(tags.join("/")).or_default() += 1;
+
+            if node.has_tag_name("item") {
+                let mut children: Vec<_> = node
+                    .children()
+                    .filter(Node::is_element)
+                    .map(|child| ItemChild {
+                        tag: shape_tag(child).to_owned(),
+                        empty: !child.children().any(|part| {
+                            part.is_element()
+                                || part.is_text()
+                                    && part.text().is_some_and(|text| !text.trim().is_empty())
+                        }),
+                    })
+                    .collect();
+                children.sort();
+                shape.items.push(children);
+            }
+        }
+        shape.items.sort();
+        shape.item_count = Some(shape.items.len());
+        shape
+    }
+}
+
+/// Return grouped structural signatures for unparsed official-account pushes.
+pub async fn biz_unparsed_shapes(db: &DbCache) -> Result<Value> {
+    let mut groups = BTreeMap::<UnparsedShape, usize>::new();
+    let mut found_shard = false;
+    for entry in std::fs::read_dir(db.db_dir().join("message"))? {
+        let name = entry?.file_name();
+        let source = format!("message/{}", name.to_string_lossy());
+        if crate::meta::shard_relevant(&source, Some(false)) {
+            continue;
+        }
+        found_shard = true;
+        let (conn, _) = db
+            .open_query_conn(&source)
+            .await?
+            .context("missing shard")?;
+        let mut tables = conn.prepare("SELECT name FROM sqlite_master WHERE type='table'")?;
+        let names = tables.query_map([], |row| row.get::<_, String>(0))?;
+        for name in names {
+            let name = name?;
+            if !msg_table_re().is_match(&name) {
+                continue;
+            }
+            let mut stmt = conn.prepare(&format!(
+                "SELECT local_type, WCDB_CT_message_content, message_content
+                 FROM [{name}] WHERE {APPMSG_FILTER}"
+            ))?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let base_type = type_code(row.get(0)?);
+                let ct = row.get(1).unwrap_or(0);
+                let content = decompress_message(&get_content_bytes(row, 2), ct);
+                let xml = Document::parse(&content);
+                if has_article_wrapper(&content, &xml)
+                    && parse_biz_items(0, "", &content, true).is_empty()
+                {
+                    *groups
+                        .entry(UnparsedShape::from_xml(base_type, xml))
+                        .or_default() += 1;
+                }
+            }
+        }
+    }
+    anyhow::ensure!(found_shard, "no official-account shards");
+    Ok(json!(groups
+        .into_iter()
+        .map(|(shape, count)| json!({ "count": count, "shape": shape }))
+        .collect::<Vec<_>>()))
 }
 
 pub async fn q_biz_articles(
@@ -222,7 +374,6 @@ pub async fn q_biz_articles(
             Vec<crate::model::Warning>,
         );
         let rows: Vec<ArticleRow> = observe::spawn_blocking(move || {
-            let re = regex::Regex::new(r"^Msg_[0-9a-f]{32}$").unwrap();
             let mut all_rows: Vec<ArticleRow> = Vec::new();
 
             for (source, biz_path) in biz_paths3 {
@@ -236,7 +387,7 @@ pub async fn q_biz_articles(
                     .collect();
 
                 for tname in &table_names {
-                    if !re.is_match(tname) {
+                    if !msg_table_re().is_match(tname) {
                         continue;
                     }
                     let hash = &tname[4..];
@@ -253,8 +404,7 @@ pub async fn q_biz_articles(
                     // 构建过滤条件
                     let mut clauses: Vec<String> = Vec::new();
                     let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-                    // local_type & 0xFFFFFFFF = 49 是 appmsg（公众号文章）
-                    clauses.push("(local_type & 4294967295) = 49".to_string());
+                    clauses.push(APPMSG_FILTER.to_string());
                     if let Some(s) = since2 {
                         clauses.push("create_time >= ?".to_string());
                         params.push(Box::new(s));
@@ -308,23 +458,33 @@ pub async fn q_biz_articles(
 
         // 4. 解压并解析 XML
         let mut articles = Vec::new();
+        let mut unparsed = std::collections::BTreeMap::<String, usize>::new();
         for (source, username, recv_time, ct, content_bytes, mut warnings) in rows {
             let (content, decode_warnings) =
                 observe::row(&source, || decompress_message(&content_bytes, ct));
             warnings.extend(decode_warnings);
-            let invalid_xml = Document::parse(&content).is_err();
-            articles.extend(
-                parse_biz_items(recv_time, &username, &content)
-                    .into_iter()
-                    .map(|(item, invalid_pub_time)| {
-                        (
-                            item,
-                            warnings.clone(),
-                            source.clone(),
-                            invalid_xml,
-                            invalid_pub_time,
-                        )
-                    }),
+            let xml = Document::parse(&content);
+            let article_wrapper = has_article_wrapper(&content, &xml);
+            let items = parse_biz_items(recv_time, &username, &content, article_wrapper);
+            if items.is_empty() && article_wrapper {
+                *unparsed.entry(source.clone()).or_default() += 1;
+            }
+            articles.extend(items.into_iter().map(|(item, invalid_pub_time)| {
+                (
+                    item,
+                    warnings.clone(),
+                    source.clone(),
+                    xml.is_err(),
+                    invalid_pub_time,
+                )
+            }));
+        }
+
+        for (source, count) in unparsed {
+            observe::warn_source(
+                "biz_article_unparsed",
+                &source,
+                &format!("{count} 条公众号推送无法提取文章"),
             );
         }
 
@@ -399,6 +559,15 @@ mod rework_tests {
             .unwrap();
         for (time, xml) in [
             (
+                8,
+                "<msg><appmsg><type>5</type><mmreader><template_header/><template_detail/>\
+                 <notify_msg/><publisher/><forbid_forward/><category><item>\
+                 <title>synthetic notification</title><digest>synthetic digest</digest>\
+                 <pub_time>7</pub_time><del_flag>0</del_flag><itemshowtype>1</itemshowtype>\
+                 <url></url><shorturl/><longurl/><cover/><summary/>\
+                 </item></category></mmreader></appmsg></msg>",
+            ),
+            (
                 3,
                 "<msg><item><title>first</title><url>https://example.invalid/1</url></item></msg>",
             ),
@@ -410,7 +579,15 @@ mod rework_tests {
                 1,
                 "<msg><item><title>recoverable</title><url>https://example.invalid/3</url></item>",
             ),
-            (0, "<msg>unrecoverable"),
+            (0, "<msg>unclassified"),
+            (
+                -1,
+                "<msg><appmsg><type>5</type><title>generic link card</title></appmsg></msg>",
+            ),
+            (
+                -2,
+                "<msg><appmsg><type>6</type><title>file</title></appmsg></msg>",
+            ),
         ] {
             writer
                 .execute(
@@ -428,13 +605,43 @@ mod rework_tests {
             .unwrap();
         assert_eq!(short["meta"]["complete"], true);
         assert_eq!(short["meta"]["warnings"], json!([]));
+        let notification = &short["data"][0];
+        assert_eq!(notification["title"], "synthetic notification");
+        assert_eq!(notification["url"], "");
+        assert_eq!(notification["cover_url"], "");
+        assert_eq!(notification["digest"], "synthetic digest");
+        assert_eq!(notification["timestamp"], 7);
+        assert_eq!(notification["recv_time"], 8);
         let full = q_biz_articles(&db, &names, 5, None, None, None, false)
             .await
             .unwrap();
         assert_eq!(full["meta"]["complete"], true);
-        assert_eq!(full["data"].as_array().unwrap().len(), 3);
+        assert_eq!(full["data"].as_array().unwrap().len(), 4);
         assert_eq!(full["meta"]["warnings"][0]["code"], "xml_parse_failed");
         assert_eq!(full["meta"]["warnings"][0]["source"], source);
+        for (kind, time, xml) in [
+            (49, 4, "<msg><appmsg><mmreader><category><item><title>truncated"),
+            (49, 5, "<msg><appmsg><mmreader><category><item><url>https://example.invalid/no-title</url></item></category></mmreader></appmsg></msg>"),
+            (10000, 6, "<sysmsg>synthetic notice</sysmsg>"),
+            (42, 7, "<msg nickname=\"synthetic\"/>"),
+        ] {
+            writer.execute(
+                &format!("INSERT INTO {table} VALUES (?, ?, 0, ?)"),
+                rusqlite::params![kind, time, xml],
+            ).unwrap();
+        }
+        let unparsed = q_biz_articles(&db, &names, 2, None, None, None, false)
+            .await
+            .unwrap();
+        assert_eq!(unparsed["meta"]["complete"], false);
+        assert_eq!(unparsed["data"], short["data"]);
+        assert_eq!(
+            unparsed["meta"]["warnings"],
+            json!([{
+                "code": "biz_article_unparsed", "source": source,
+                "message": "2 条公众号推送无法提取文章"
+            }])
+        );
         writer
             .execute_batch("CREATE TABLE Msg_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa(local_type INTEGER);")
             .unwrap();
@@ -451,6 +658,89 @@ mod rework_tests {
                 .any(|warning| warning["code"] == "partial_read_failed"
                     && warning["source"] == source)
         );
+    }
+
+    #[tokio::test]
+    async fn groups_only_unparsed_pushes_and_serializes_structure() {
+        let fixture = Fixture::new();
+        let source = "message/biz_message_0.db";
+        std::fs::create_dir(fixture.root.join("message")).unwrap();
+        let writer = Connection::open(fixture.root.join(source)).unwrap();
+        let table = "Msg_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        writer
+            .execute_batch(&format!(
+                "PRAGMA key=\"x'{KEY}'\"; CREATE TABLE {table}(local_type INTEGER,
+                 WCDB_CT_message_content INTEGER, message_content TEXT);"
+            ))
+            .unwrap();
+        for secret in ["synthetic-first", "synthetic-second"] {
+            let xml = format!(
+                "<msg sender='synthetic-attribute'><appmsg><type>5</type>\
+                 <mmreader><category><item><title/><digest><![CDATA[{secret}]]></digest><url />\
+                 <url>  </url><gh_synthetic/><wxid_synthetic/></item><item><title/>\
+                 <digest><b>synthetic-nested</b></digest></item></category>\
+                 </mmreader></appmsg></msg>"
+            );
+            writer
+                .execute(
+                    &format!("INSERT INTO {table} VALUES (?, 0, ?)"),
+                    rusqlite::params![(5_i64 << 32) | 49, xml],
+                )
+                .unwrap();
+        }
+
+        for (kind, xml) in [
+            (49, "<msg><appmsg><mmreader>synthetic-truncated"),
+            (49, "<msg><appmsg><type>5</type><title>ordinary card</title></appmsg></msg>"),
+            (10000, "<msg><appmsg><mmreader/></appmsg></msg>"),
+            (49, "<msg><appmsg><mmreader><item><title>synthetic-parsed</title><url/></item></mmreader></appmsg></msg>"),
+        ] {
+            writer
+                .execute(
+                    &format!("INSERT INTO {table} VALUES (?, 0, ?)"),
+                    rusqlite::params![kind, xml],
+                )
+                .unwrap();
+        }
+
+        let db = DbCache::new(
+            fixture.root.clone(),
+            HashMap::from([(source.into(), KEY.into())]),
+        )
+        .await
+        .unwrap();
+        let output = biz_unparsed_shapes(&db).await.unwrap();
+        assert_eq!(
+            output,
+            json!([
+                {"count": 1, "shape": {"base_type": 49, "xml_parsed": false, "paths": {}, "items": []}},
+                {"count": 2, "shape": {
+                    "base_type": 49, "appmsg_type": 5, "xml_parsed": true, "item_count": 2,
+                    "paths": {
+                        "msg": 1,
+                        "msg/appmsg": 1,
+                        "msg/appmsg/type": 1,
+                        "msg/appmsg/mmreader": 1,
+                        "msg/appmsg/mmreader/category": 1,
+                        "msg/appmsg/mmreader/category/item": 2,
+                        "msg/appmsg/mmreader/category/item/digest": 2,
+                        "msg/appmsg/mmreader/category/item/digest/b": 1,
+                        "msg/appmsg/mmreader/category/item/redacted": 2,
+                        "msg/appmsg/mmreader/category/item/title": 2,
+                        "msg/appmsg/mmreader/category/item/url": 2
+                    },
+                    "items": [
+                        [{"tag": "digest", "empty": false}, {"tag": "redacted", "empty": true},
+                         {"tag": "redacted", "empty": true}, {"tag": "title", "empty": true},
+                         {"tag": "url", "empty": true}, {"tag": "url", "empty": true}],
+                        [{"tag": "digest", "empty": false}, {"tag": "title", "empty": true}]
+                    ]
+                }}
+            ])
+        );
+        assert!(!serde_json::to_string(&output)
+            .unwrap()
+            .contains("synthetic"));
     }
 
     fn load_names_without_fixture_contacts(source: &str) -> Names {

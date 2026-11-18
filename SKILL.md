@@ -32,6 +32,8 @@ wx doctor --disk --json
 
 其他数据命令包括 `favorites`、`stats <chat>`、`sns-feed`、`sns-search <keyword>`、`sns-notifications`、`biz-articles`、`extract <attachment_id> -o <path>`。细节以 `wx <command> --help` 为准。默认输出简洁列表，Agent 必须使用 `--json`。
 
+`biz-articles` 的 `url` 为空表示通知 / 模板类推送，没有可打开的文章链接。
+
 占位文件夹的 `chat.kind=folded`、`is_placeholder=true`；对其查询 history/members 会返回 `folded_session`。使用 `wx sessions --include-folded --json` 补列联系人中的公众号和群，再选择具体 username。补列项没有最近会话数据时，时间和未读数为 0；该选项不推断文件夹归属。
 
 M3 增量同步、M4 离线语音转写和 M5 MCP 已实现；本机接入说明见 `docs/integrations.md`。
@@ -66,7 +68,7 @@ wx sync reset --all --json                              # 仅重置当前账号�
 
 `baseline` 会清除当前账号的 journal/consumer、高水位和 tail，并使旧游标失效。其返回的 next_cursor 指向回灌起点，可传给 `pull --after` 读取回灌；在回灌后新建 consumer 仍从当前头部开始。若回灌超过 journal 上限，起点游标也会明确返回 cursor_expired，应缩小回灌窗口或用 history。
 
-`new-messages` 保留原参数，使用内置 `__new_messages__` consumer，并在服务端自动 ack；需要处理成功后才确认的场景应使用 sync。`watch` 保留原参数，使用独立 `__watch__` consumer，输出成功后 ack，逐批输出完整 M2 信封。两个内置名称应留给对应命令；多个 watch 进程共享同一消费位置。
+`new-messages` 保留原参数，使用内置 `__new_messages__` consumer，并在服务端生成响应后自动 ack；需要处理成功后才确认的场景应使用 sync。`watch` 保留原参数，使用独立 `__watch__` consumer，输出成功后 ack，逐批输出完整 M2 信封。两个命令只自动确认第一个暂时不可读事件之前的连续事件。收到 `auto_ack_deferred` 时，剩余事件会重拉。源行已删除的 `message_missing` 事件及撤回事件可确认，事件和已有 warning 保留在输出中。两个内置名称应留给对应命令。多个 watch 进程共享同一消费位置。
 
 旧 JSON 状态首次启动时导入 state.db 后删除。旧时间戳只能保守重放边界秒，可能包含之前已读的消息，应按 key 去重。
 

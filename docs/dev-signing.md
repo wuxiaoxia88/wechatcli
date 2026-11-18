@@ -64,11 +64,12 @@ security find-certificate -a -c "Apple Development" -p ~/Library/Keychains/login
 **会让授权失效的情况**：换了 Apple ID（Team ID 变化）、证书名变化，或者改回 ad-hoc 签名（安装时漏了 `--sign`）。出现这些情况时，每台 Mac 需要重新授权一次。
 
 ```sh
-export CARGO_TARGET_DIR=/tmp/wechatcli-target
+export CARGO_TARGET_DIR="$HOME/Library/Caches/wechatcli-target"
 cargo build --release
 mkdir -p target/release
-rm -f target/release/wx
-cp /tmp/wechatcli-target/release/wx target/release/wx
+staged=$(mktemp target/release/.wx.new.XXXXXX)
+cp "$CARGO_TARGET_DIR/release/wx" "$staged" && chmod +x "$staged" && "$staged" --version && mv -f "$staged" target/release/wx
+rm -f "$staged"
 scripts/dev-sign.sh '你的代码签名证书名'
 target/release/wx keychain authorize
 ```

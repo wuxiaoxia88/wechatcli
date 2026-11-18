@@ -127,7 +127,6 @@
 | 系统临时目录 `wx-cli-hook-<pid>/{wx_hook.py,keys.txt,done}` | hook 脚本、去重后的候选 raw key、完成标记；目录0700/key0600；正常尾部清理，早退/崩溃可能残留 | `src/scanner/macos.rs:474`、`:486`、`:574`、`:627`、`:675` |
 | 用户指定 export / extract / media voice 路径 | 明文聊天、图片、原始语音；按请求文件数 / 内容增长，不自动清理；extract 有 overwrite 保护，voice 直接覆写 | `src/cli/export.rs:96`、`src/daemon/query.rs:5262`、`:5344`、`src/cli/media.rs:89` |
 
-补充：`Config.decrypted_dir` 默认配置同目录/decrypted，但当前 daemon 实际使用全局 cache_dir，没有看到生产路径向该配置目录输出解密库，不能据名称估算占用（`src/config.rs:66`、`src/daemon/cache.rs:94`）。
 
 清理：key reload 删除已知旧/新 key 对应缓存和 tmp；启动可删除 key 不匹配缓存；正常 daemon stop 仅清 pid/socket，**不会清空明文缓存**（`src/daemon/cache.rs:205`、`:368`、`src/daemon/mod.rs:202`）。因此固定分片不会按轮询次数无限复制，但源库扩张、新分片/孤儿文件会累积；无统一 GC。缓存仅按 rel_key 哈希，未包含账号/源路径，切账号的命名空间隔离需要重做（`src/daemon/cache.rs:349`）。
 

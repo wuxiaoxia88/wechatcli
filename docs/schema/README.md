@@ -5,7 +5,7 @@
 明确更新快照：
 
 ```sh
-export CARGO_TARGET_DIR=/tmp/wechatcli-target
+export CARGO_TARGET_DIR="$HOME/Library/Caches/wechatcli-target"
 cargo run -p wx-core --example m2_schema
 cargo test
 ```
@@ -19,7 +19,7 @@ M3 新增 `sync-pull`、`sync-ack`、`sync-status`、`sync-reset`、`sync-baseli
 M5 的 `mcp-tools.json` 是 MCP tools/list 快照，参数由 schemars 1 生成（JSON Schema 2020-12），不属于 M2 的 command_schemas。包含 11 个工具及其 annotations；普通测试只比较。明确更新后再重跑：
 
 ```sh
-export CARGO_TARGET_DIR=/tmp/wechatcli-target
+export CARGO_TARGET_DIR="$HOME/Library/Caches/wechatcli-target"
 WX_UPDATE_MCP_SCHEMA=1 cargo test -p wx-cli schema_snapshot
 cargo test -p wx-cli schema_snapshot
 ```
