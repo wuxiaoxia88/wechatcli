@@ -11,6 +11,11 @@ from pathlib import Path
 from disk_watch import snapshot
 
 
+# Match the per-record hints recognized by wx-core's response metadata.
+RECORD_HINTS = ("sender_unknown", "xml_parse_failed", "xml_field_invalid",
+                "sns_unsupported_format", "sns_invalid_numeric_field")
+
+
 def classify(value, code=0):
     """Return strict outcome and relative sources; never copy response messages."""
     if not isinstance(value, dict):
@@ -18,15 +23,17 @@ def classify(value, code=0):
     meta = (value.get("meta", {}) or {})
     error = (value.get("error", {}) or {})
     warnings = (meta.get("warnings") or [])
-    sources = [w.get("source") for w in warnings if isinstance(w, dict)]
+    sources = [w.get("source") for w in warnings
+               if isinstance(w, dict) and w.get("code") not in RECORD_HINTS]
     sources += [(error.get("details", {}) or {}).get("source")]
     sources = sorted({s for s in sources if isinstance(s, str)
                       and not s.startswith("/") and ".." not in s.split("/") and s.endswith(".db")})
     valid = isinstance(value.get("data"), list) and isinstance(meta.get("complete"), bool)
     # sessions_incomplete 由会话列表的 missing_key 传导而来（timeline）；只在同时存在 missing_key 时视为派生缺口。
     codes = [w.get("code") if isinstance(w, dict) else None for w in warnings]
-    gap_only = (bool(codes) and "missing_key" in codes
-                and all(c in ("missing_key", "sessions_incomplete") for c in codes))
+    blocking_codes = [c for c in codes if c not in RECORD_HINTS]
+    gap_only = ("missing_key" in blocking_codes
+                and all(c in ("missing_key", "sessions_incomplete") for c in blocking_codes))
     if error.get("code") == "missing_key" or (valid and meta["complete"] is False
             and gap_only and not error):
         return "known_gap", sources

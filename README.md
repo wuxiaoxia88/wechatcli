@@ -107,7 +107,8 @@ CLI 和 MCP 通过 Unix socket 连接同一个按需启动的 daemon，不安装
 未 ack 可重拉，至少一次语义；也支持 --after '<cursor>' 自管游标。
 首次按当前库建立基线，不回灌历史；历史用 history，
 或首次执行 wx sync baseline --backfill-days 7 --json。
-cursor_expired 表示落后于裁剪点或账号/epoch 变化，需要重建基线，不能静默跳过。
+`cursor_expired` 表示落后于裁剪点。账号或 journal epoch 不匹配会返回
+`invalid_cursor`。恢复步骤见 [Agent 对接手册](docs/AGENT_GUIDE.md#64-异常恢复)。
 
 ## 隐私、磁盘与限制
 
@@ -148,7 +149,8 @@ Claude 在本机执行（选微信无新消息的稳定时段；源文件变化�
 acceptance 覆盖 doctor、白名单、有限查询、CLI/MCP sync pull/ack、MCP 所有工具。
 有模型必须提供语音标识并完成转写；无模型仍验证 transcribe_voice 错误契约。
 不会自动取钥、安装模型、重置同步或导出真实附件。
-缺钥、退出非零、协议错误、complete=false 或配额问题均算失败，不屏蔽已知缺钥。
+仅由缺钥造成的缺口单列在 `known_key_gaps` 中，可与退出码 0 同时出现。
+其他失败、无法通过的协议检查和配额问题计入 `failure_count`。
 输出仅统计与错误码，例如（示意，非本机实测）：
 
     {"command":"history","count":5,"complete":true,"error_code":null,"exit_code":0,"seconds":0.12}

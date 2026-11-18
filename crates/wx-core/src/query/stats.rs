@@ -26,7 +26,8 @@ pub async fn q_stats(
     let group_nicknames = if is_group {
         load_group_nicknames(db, &username)
             .await
-            .warn_default()
+            .inspect_err(|_| observe::partial("contact/contact.db"))
+            .unwrap_or_default()
     } else {
         HashMap::new()
     };
@@ -45,7 +46,7 @@ pub async fn q_stats(
         // 用 SQL GROUP BY 在数据库侧聚合，避免把全量消息内容加载进内存
         let result: (i64, HashMap<String, i64>, HashMap<String, i64>, [i64; 24]) =
             observe::spawn_blocking(move || {
-                let id2u = load_id2u(&conn);
+                let id2u = load_id2u(&conn, &rel);
 
                 let mut clauses = Vec::new();
                 let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
@@ -70,7 +71,7 @@ pub async fn q_stats(
                     &format!("SELECT COUNT(*) FROM [{}] {}", tname, where_clause),
                     params_ref.as_slice(),
                     |row| row.get(0),
-                ).warn_or(0);
+                ).inspect_err(|_| observe::partial(&rel)).unwrap_or(0);
 
                 // 2. 类型分布：SQL GROUP BY，不加载消息内容
                 let type_sql = format!(
@@ -78,14 +79,14 @@ pub async fn q_stats(
                     tname, where_clause
                 );
                 let mut type_c: HashMap<String, i64> = HashMap::new();
-                if let Ok(mut stmt) = conn.prepare(&type_sql).inspect_err(|_|observe::warn()) {
+                if let Ok(mut stmt) = conn.prepare(&type_sql).inspect_err(|_|observe::partial(&rel)) {
                     let _ = stmt.query_map(params_ref.as_slice(), |row| {
                         Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
                     }).map(|rows| {
-                        for r in rows.filter_map(|r|r.warn_ok()) {
+                        for r in rows.filter_map(|r|r.inspect_err(|_| observe::partial(&rel)).ok()) {
                             *type_c.entry(fmt_type(r.0)).or_insert(0) += r.1;
                         }
-                    }).inspect_err(|_|observe::warn());
+                    }).inspect_err(|_|observe::partial(&rel));
                 }
 
                 // 3. 小时分布：只取时间戳，不加载消息内容
@@ -94,16 +95,16 @@ pub async fn q_stats(
                     tname, where_clause
                 );
                 let mut hour_c = [0i64; 24];
-                if let Ok(mut stmt) = conn.prepare(&hour_sql).inspect_err(|_|observe::warn()) {
+                if let Ok(mut stmt) = conn.prepare(&hour_sql).inspect_err(|_|observe::partial(&rel)) {
                     let _ = stmt.query_map(params_ref.as_slice(), |row| row.get::<_, i64>(0))
                         .map(|rows| {
-                            for ts in rows.filter_map(|r|r.warn_ok()) {
+                            for ts in rows.filter_map(|r|r.inspect_err(|_| observe::partial(&rel)).ok()) {
                                 if let Some(dt) = Local.timestamp_opt(ts, 0).single() {
                                     let h = dt.hour() as usize;
                                     if h < 24 { hour_c[h] += 1; }
                                 }
                             }
-                        }).inspect_err(|_|observe::warn());
+                        }).inspect_err(|_|observe::partial(&rel));
                 }
 
                 // 4. 发言排行：只取 real_sender_id，不加载消息内容
@@ -119,18 +120,18 @@ pub async fn q_stats(
                 );
                 let mut sender_c: HashMap<String, i64> = HashMap::new();
                 if is_group2 {
-                    if let Ok(mut stmt) = conn.prepare(&sender_sql).inspect_err(|_|observe::warn()) {
+                    if let Ok(mut stmt) = conn.prepare(&sender_sql).inspect_err(|_|observe::partial(&rel)) {
                         let _ = stmt.query_map(params_ref.as_slice(), |row| {
                             Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
                         }).map(|rows| {
-                            for (id, cnt) in rows.filter_map(|r|r.warn_ok()) {
+                            for (id, cnt) in rows.filter_map(|r|r.inspect_err(|_| observe::partial(&rel)).ok()) {
                                 if let Some(u) = id2u.get(&id) {
                                     if u != &uname {
                                         *sender_c.entry(u.clone()).or_insert(0) += cnt;
                                     }
                                 }
                             }
-                        }).inspect_err(|_|observe::warn());
+                        }).inspect_err(|_|observe::partial(&rel));
                     }
                 }
 

@@ -12,6 +12,27 @@ sys.path.insert(0, str(Path(__file__).parent))
 import acceptance
 from disk_watch import snapshot
 
+def classify_warnings(complete, *codes):
+    return acceptance.classify({
+        "data": [],
+        "meta": {"complete": complete, "warnings": [{"code": code} for code in codes]},
+    })[0]
+
+
+assert classify_warnings(True, "xml_parse_failed") == "success"
+assert classify_warnings(False, "missing_key", "xml_field_invalid") == "known_gap"
+assert classify_warnings(False, "missing_key", "partial_read_failed", "xml_parse_failed") == "failure"
+assert classify_warnings(False, "xml_parse_failed") == "failure"
+assert acceptance.classify({
+    "data": [],
+    "meta": {"complete": False, "warnings": [
+        {"code": "missing_key", "source": "message/message_0.db"},
+        {"code": "xml_field_invalid", "source": "session/session.db"},
+    ]},
+}) == ("known_gap", ["message/message_0.db"])
+print("warning classification checks: 5 passed")
+
+
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
     binary = root/"wx"
@@ -84,10 +105,19 @@ with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
     data = root/"data"
     data.mkdir()
-    with sqlite3.connect(data/"state.db") as conn:
+    with contextlib.closing(sqlite3.connect(data/"state.db")) as conn, conn:
         conn.execute("CREATE TABLE journal(seq INTEGER PRIMARY KEY)")
         conn.executemany("INSERT INTO journal VALUES (?)", [(1,), (2,)])
-    assert snapshot(data)["journal_rows"] == 2
+    # Retain a reference so interpreter garbage collection cannot mask a leak.
+    reader = sqlite3.connect((data/"state.db").as_uri()+"?mode=ro", uri=True)
+    with patch("disk_watch.sqlite3.connect", return_value=reader):
+        assert snapshot(data)["journal_rows"] == 2
+    try:
+        reader.execute("SELECT 1")
+    except sqlite3.ProgrammingError:
+        pass
+    else:
+        raise AssertionError("sampler left its SQLite connection open")
     script = Path(__file__).with_name("disk_watch.py")
     output = root/"measurements.jsonl"
     result = subprocess.run([sys.executable, str(script), "--data-dir", str(data),

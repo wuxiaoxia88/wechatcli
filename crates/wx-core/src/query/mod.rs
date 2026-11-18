@@ -1,5 +1,5 @@
 pub mod observe;
-use observe::Observed;
+use observe::{Observed, ObservedSql};
 mod sessions;
 pub use sessions::*;
 mod contacts;
@@ -234,49 +234,29 @@ pub(crate) async fn session_last_timestamp(db: &DbCache, username: &str) -> Opti
     let path = match db.get("session/session.db").await {
         Ok(Some(path)) => path,
         Ok(None) => return None,
-        Err(e) => {
-            observe::warn();
-            crate::event!(
-                "[freshness] skip session_last_timestamp {}: {}",
-                username,
-                e
-            );
+        Err(_) => {
+            observe::partial("session/session.db");
             return None;
         }
     };
 
     let username = username.to_string();
-    let username_for_query = username.clone();
     match observe::spawn_blocking(move || -> Result<Option<i64>> {
         let conn = path.open()?;
         let ts = conn
             .query_row(
                 "SELECT last_timestamp FROM SessionTable WHERE username = ?",
-                [&username_for_query],
+                [&username],
                 |row| row.get::<_, i64>(0),
             )
-            .warn_ok();
+            .warn_ok_at("session/session.db");
         Ok(ts)
     })
     .await
     {
         Ok(Ok(ts)) => ts,
-        Ok(Err(e)) => {
-            observe::warn();
-            crate::event!(
-                "[freshness] skip session_last_timestamp {}: {}",
-                username,
-                e
-            );
-            None
-        }
-        Err(e) => {
-            observe::warn();
-            crate::event!(
-                "[freshness] task error session_last_timestamp {}: {}",
-                username,
-                e
-            );
+        Ok(Err(_)) | Err(_) => {
+            observe::partial("session/session.db");
             None
         }
     }
@@ -294,7 +274,7 @@ pub async fn load_names(db: &DbCache) -> Result<Names> {
             let conn = p2.open().context("打开 contact.db 失败")?;
             let mut stmt = conn
                 .prepare("SELECT username, nick_name, remark, verify_flag FROM contact")
-                .inspect_err(|_| observe::warn())?;
+                .inspect_err(|_| observe::partial("contact/contact.db"))?;
             let rows = stmt
                 .query_map([], |row| {
                     Ok((
@@ -513,45 +493,46 @@ pub(crate) async fn find_msg_shards(
         scanned += 1;
         let (conn, cache_mode) = opened;
         let tname = table_name.clone();
-        let stats: (bool, Option<i64>, Option<i64>, Option<i64>) =
-            observe::spawn_blocking(move || {
-                let table_exists: bool = conn
-                    .query_row(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-                        [&tname],
-                        |row| row.get::<_, i64>(0),
-                    )
-                    .warn_ok()
-                    .is_some();
-                if !table_exists {
-                    return Ok::<_, anyhow::Error>((false, None, None, None));
-                }
-                let max_ts: Option<i64> = conn
-                    .query_row(
-                        &format!("SELECT MAX(create_time) FROM [{}]", tname),
-                        [],
-                        |row| row.get(0),
-                    )
-                    .warn_ok()
-                    .flatten();
-                let min_ts: Option<i64> = conn
-                    .query_row(
-                        &format!("SELECT MIN(create_time) FROM [{}]", tname),
-                        [],
-                        |row| row.get(0),
-                    )
-                    .warn_ok()
-                    .flatten();
-                let shard_start: Option<i64> = conn
-                    .query_row("SELECT timestamp FROM Timestamp LIMIT 1", [], |row| {
-                        row.get(0)
-                    })
-                    .warn_ok();
-                Ok((true, min_ts, max_ts, shard_start))
-            })
-            .await??;
+        let source = rel_key.clone();
+        let stats = observe::spawn_blocking(move || {
+            let table_exists = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)",
+                    [&tname],
+                    |row| row.get::<_, bool>(0),
+                )
+                .warn_ok_at(&source)?;
+            if !table_exists {
+                return Some((false, None, None, None));
+            }
+            let max_ts: Option<i64> = conn
+                .query_row(
+                    &format!("SELECT MAX(create_time) FROM [{}]", tname),
+                    [],
+                    |row| row.get(0),
+                )
+                .warn_ok_at(&source)
+                .flatten();
+            let min_ts: Option<i64> = conn
+                .query_row(
+                    &format!("SELECT MIN(create_time) FROM [{}]", tname),
+                    [],
+                    |row| row.get(0),
+                )
+                .warn_ok_at(&source)
+                .flatten();
+            let shard_start: Option<i64> = conn
+                .query_row("SELECT timestamp FROM Timestamp LIMIT 1", [], |row| {
+                    row.get(0)
+                })
+                .warn_ok_at(&source);
+            Some((true, min_ts, max_ts, shard_start))
+        })
+        .await?;
 
-        let (exists, min_ts, max_ts, shard_start) = stats;
+        let Some((exists, min_ts, max_ts, shard_start)) = stats else {
+            continue;
+        };
         if !exists {
             let e = meta_file.shards.entry(rel_key.clone()).or_default();
             if !e.missing_tables.iter().any(|t| t == &table_name) {
@@ -655,7 +636,7 @@ pub(crate) fn query_messages_conn(
     limit: usize,
     offset: usize,
 ) -> Result<Vec<Value>> {
-    let id2u = load_id2u(conn);
+    let id2u = load_id2u(conn, "message");
 
     let mut clauses: Vec<String> = Vec::new();
     let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
@@ -761,22 +742,22 @@ pub(crate) fn push_msg_type_filter(
     params.push(Box::new(msg_type));
 }
 
-pub(crate) fn load_id2u(conn: &Connection) -> HashMap<i64, String> {
+pub(crate) fn load_id2u(conn: &Connection, source: &str) -> HashMap<i64, String> {
     let mut map = HashMap::new();
     if let Ok(mut stmt) = conn
         .prepare("SELECT rowid, user_name FROM Name2Id")
-        .inspect_err(|_| observe::warn())
+        .inspect_err(|_| observe::partial(source))
     {
         let _ = stmt
             .query_map([], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
             })
             .map(|rows| {
-                for r in rows.filter_map(|r| r.warn_ok()) {
+                for r in rows.filter_map(|r| r.warn_ok_at(source)) {
                     map.insert(r.0, r.1);
                 }
             })
-            .inspect_err(|_| observe::warn());
+            .inspect_err(|_| observe::partial(source));
     }
     map
 }
@@ -822,17 +803,19 @@ pub(crate) fn load_group_nickname_map_from_conn(
 }
 
 pub(crate) fn room_name_column(conn: &Connection) -> Option<&'static str> {
-    let mut stmt = conn.prepare("PRAGMA table_info(chat_room)").warn_ok()?;
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(chat_room)")
+        .warn_ok_at("contact/contact.db")?;
     let columns = stmt
         .query_map([], |r| r.get::<_, String>(1))
-        .warn_ok()?
+        .warn_ok_at("contact/contact.db")?
         .collect::<rusqlite::Result<Vec<_>>>()
-        .warn_ok()?;
+        .warn_ok_at("contact/contact.db")?;
     let column = ["username", "chat_room_name", "name"]
         .into_iter()
         .find(|c| columns.iter().any(|s| s == c));
     if column.is_none() {
-        observe::warn();
+        observe::partial("contact/contact.db");
     }
     column
 }
@@ -843,7 +826,7 @@ pub(crate) fn load_group_ext_buffer(conn: &Connection, chat_username: &str) -> O
         [chat_username],
         |r| r.get::<_, Option<Vec<u8>>>(0),
     )
-    .warn_ok()
+    .warn_ok_at("contact/contact.db")
     .flatten()
 }
 
@@ -858,7 +841,7 @@ pub(crate) fn load_group_member_username_set(
             [chat_username],
             |r| r.get::<_, i64>(0),
         )
-        .warn_ok()?;
+        .warn_ok_at("contact/contact.db")?;
 
     if room_id == 0 {
         return None;
@@ -871,11 +854,11 @@ pub(crate) fn load_group_member_username_set(
          LEFT JOIN contact c ON c.id = cm.member_id
          WHERE cm.room_id = ?",
         )
-        .warn_ok()?;
+        .warn_ok_at("contact/contact.db")?;
     let usernames: HashSet<String> = stmt
         .query_map([room_id], |row| row.get::<_, String>(0))
-        .warn_ok()?
-        .filter_map(|r| r.warn_ok())
+        .warn_ok_at("contact/contact.db")?
+        .filter_map(|r| r.warn_ok_at("contact/contact.db"))
         .filter(|uid| !uid.is_empty())
         .collect();
 

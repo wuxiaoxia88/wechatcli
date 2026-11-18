@@ -38,18 +38,20 @@ pub async fn q_attachments(
 
         // 群聊需要 sender 显示名
         let group_nicknames = if is_group {
-            load_group_nicknames(db, &username).await.warn_default()
+            load_group_nicknames(db, &username)
+                .await
+                .inspect_err(|_| observe::partial("contact/contact.db"))
+                .unwrap_or_default()
         } else {
             HashMap::new()
         };
 
-        let mut all_rows: Vec<(i64, i64, i64, i64, String, String, i64, i64)> = Vec::new();
+        type AttachmentRow = ((i64, i64, i64, String, String), Vec<crate::model::Warning>);
+        let mut all_rows: Vec<AttachmentRow> = Vec::new();
         let mut shard_hits = 0usize;
-        // 元组：(local_id, local_type_lo32, create_time, real_sender_id, sender_label,
-        //        sender_username, ts_for_sort, db_idx)
         // sender_username 是稳定 wxid，用来让 sender_contact_display / sender_group_nickname
         // 落在 attachment row 上（消除"两个同名成员的图分不清谁发的"歧义）。
-        for (db_idx, shard) in shards.iter().enumerate() {
+        for shard in &shards {
             let rel = shard.rel_key.clone();
             let tname = shard.table.clone();
             let uname = username.clone();
@@ -61,56 +63,55 @@ pub async fn q_attachments(
             let until2 = until;
             // per-DB 软上限避免巨群全量加载
             let per_db_cap = (offset + limit).max(limit) * 2;
-            let db_idx2 = db_idx as i64;
 
             let Some((conn, _)) = db.open_query_conn(&rel).await? else {
                 continue;
             };
 
-            let rows: Vec<(i64, i64, i64, i64, String, String, i64, i64)> =
-                observe::spawn_blocking(move || {
-                    let id2u = load_id2u(&conn);
+            let rows: Vec<AttachmentRow> = observe::spawn_blocking(move || {
+                let id2u = load_id2u(&conn, &rel);
 
-                    // local_type 在 DB 里可能带高位 flag，过滤要 mask 低 32 bit
-                    let placeholders = lo32_types2
-                        .iter()
-                        .map(|_| "?")
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    let mut clauses: Vec<String> =
-                        vec![format!("(local_type & 4294967295) IN ({})", placeholders)];
-                    let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = lo32_types2
-                        .iter()
-                        .map(|t| Box::new(*t) as Box<dyn rusqlite::types::ToSql>)
-                        .collect();
-                    if let Some(s) = since2 {
-                        clauses.push("create_time >= ?".into());
-                        params.push(Box::new(s));
-                    }
-                    if let Some(u) = until2 {
-                        clauses.push("create_time <= ?".into());
-                        params.push(Box::new(u));
-                    }
-                    let where_clause = format!("WHERE {}", clauses.join(" AND "));
+                // local_type 在 DB 里可能带高位 flag，过滤要 mask 低 32 bit
+                let placeholders = lo32_types2
+                    .iter()
+                    .map(|_| "?")
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let mut clauses: Vec<String> =
+                    vec![format!("(local_type & 4294967295) IN ({})", placeholders)];
+                let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = lo32_types2
+                    .iter()
+                    .map(|t| Box::new(*t) as Box<dyn rusqlite::types::ToSql>)
+                    .collect();
+                if let Some(s) = since2 {
+                    clauses.push("create_time >= ?".into());
+                    params.push(Box::new(s));
+                }
+                if let Some(u) = until2 {
+                    clauses.push("create_time <= ?".into());
+                    params.push(Box::new(u));
+                }
+                let where_clause = format!("WHERE {}", clauses.join(" AND "));
 
-                    let sql = format!(
-                        "SELECT local_id, local_type, create_time, real_sender_id,
+                let sql = format!(
+                    "SELECT local_id, local_type, create_time, real_sender_id,
                             message_content, WCDB_CT_message_content
                      FROM [{}] {} ORDER BY create_time DESC LIMIT ?",
-                        tname, where_clause
-                    );
-                    params.push(Box::new(per_db_cap as i64));
+                    tname, where_clause
+                );
+                params.push(Box::new(per_db_cap as i64));
 
-                    let params_ref: Vec<&dyn rusqlite::types::ToSql> =
-                        params.iter().map(|p| p.as_ref()).collect();
-                    let mut stmt = conn.prepare(&sql).inspect_err(|_| observe::warn())?;
-                    let rows: Vec<(i64, i64, i64, i64, String, String, i64, i64)> = stmt
-                        .query_map(params_ref.as_slice(), |row| {
-                            let local_id: i64 = row.get(0)?;
-                            let raw_type: i64 = row.get(1)?;
-                            let lo32 = (raw_type as u64 & 0xFFFFFFFF) as i64;
-                            let ts: i64 = row.get(2)?;
-                            let real_sender_id: i64 = row.get(3)?;
+                let params_ref: Vec<&dyn rusqlite::types::ToSql> =
+                    params.iter().map(|p| p.as_ref()).collect();
+                let mut stmt = conn.prepare(&sql).inspect_err(|_| observe::partial(&rel))?;
+                let rows: Vec<AttachmentRow> = stmt
+                    .query_map(params_ref.as_slice(), |row| {
+                        let local_id: i64 = row.get(0)?;
+                        let raw_type: i64 = row.get(1)?;
+                        let lo32 = (raw_type as u64 & 0xFFFFFFFF) as i64;
+                        let ts: i64 = row.get(2)?;
+                        let real_sender_id: i64 = row.get(3)?;
+                        Ok(observe::row(&rel, || {
                             let content_bytes = get_content_bytes(row, 4);
                             let ct: i64 = row.get::<_, i64>(5).warn_or(0);
                             let content = decompress_message(&content_bytes, ct);
@@ -130,35 +131,28 @@ pub async fn q_attachments(
                             } else {
                                 (String::new(), String::new())
                             };
-                            Ok((
-                                local_id,
-                                lo32,
-                                ts,
-                                real_sender_id,
-                                sender,
-                                sender_uname,
-                                ts,
-                                db_idx2,
-                            ))
-                        })?
-                        .filter_map(|r| r.warn_ok())
-                        .collect();
-                    Ok::<_, anyhow::Error>(rows)
-                })
-                .await??;
+                            (local_id, lo32, ts, sender, sender_uname)
+                        }))
+                    })?
+                    .filter_map(|r| r.inspect_err(|_| observe::partial(&rel)).ok())
+                    .collect();
+                Ok::<_, anyhow::Error>(rows)
+            })
+            .await??;
             if !rows.is_empty() {
                 shard_hits += 1;
             }
             all_rows.extend(rows);
         }
 
-        // 全局按 ts DESC 排序后分页（ts_for_sort 在 tuple index 6）
-        all_rows.sort_by_key(|r| std::cmp::Reverse(r.6));
+        // 全局按 ts DESC 排序后分页
+        all_rows.sort_by_key(|(row, _)| std::cmp::Reverse(row.2));
         let paged: Vec<_> = all_rows.into_iter().skip(offset).take(limit).collect();
 
         // 翻成 JSON
         let mut results: Vec<Value> = Vec::with_capacity(paged.len());
-        for (local_id, lo32, ts, _real_sender_id, sender, sender_uname, _ts2, _db_idx) in paged {
+        for ((local_id, lo32, ts, sender, sender_uname), warnings) in paged {
+            observe::publish(warnings);
             let kind = type_to_kind
                 .get(&lo32)
                 .copied()
@@ -288,7 +282,7 @@ pub async fn q_extract(
                     match p.get_key(&wxid) {
                         Ok(km) => Some(km),
                         Err(e) => {
-                            observe::warn();
+                            observe::partial("message/message_resource.db");
                             let _ = e;
                             crate::event!("[extract] image key 提取失败，V2 文件将无法解码");
                             None

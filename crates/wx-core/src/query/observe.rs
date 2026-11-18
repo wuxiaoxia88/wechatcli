@@ -5,8 +5,52 @@ use std::{
     future::Future,
     sync::{Arc, Mutex},
 };
+pub(crate) fn is_informational(code: &str) -> bool {
+    matches!(
+        code,
+        "sender_unknown"
+            | "xml_parse_failed"
+            | "xml_field_invalid"
+            | "sns_unsupported_format"
+            | "sns_invalid_numeric_field"
+    )
+}
+
+pub(crate) fn partial(source: &str) {
+    warn_source(
+        "partial_read_failed",
+        source,
+        "部分字段或辅助查询失败，结果不完整",
+    );
+}
+
+/// Buffer diagnostics from synchronous parsing until the caller selects the page.
+pub(crate) fn row<T>(source: &str, f: impl FnOnce() -> T) -> (T, Vec<Warning>) {
+    struct Restore(Option<Vec<Warning>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ROW.with(|slot| slot.replace(self.0.take()));
+        }
+    }
+    let restore = Restore(ROW.with(|slot| slot.replace(Some(Vec::new()))));
+    let value = f();
+    let mut warnings = ROW.with(|slot| slot.take().unwrap());
+    drop(restore);
+    for warning in &mut warnings {
+        warning.source = Some(source.into());
+    }
+    (value, warnings)
+}
+
+pub(crate) fn publish(warnings: Vec<Warning>) {
+    if let Some(s) = sink() {
+        s.lock().unwrap().extend(warnings);
+    }
+}
+
 type Sink = Arc<Mutex<Vec<Warning>>>;
 tokio::task_local! { static TASK: Sink; }
+thread_local! { static ROW: RefCell<Option<Vec<Warning>>> = const { RefCell::new(None) }; }
 thread_local! { static BLOCKING: RefCell<Option<Sink>> = const { RefCell::new(None) }; }
 fn sink() -> Option<Sink> {
     TASK.try_with(Clone::clone)
@@ -14,24 +58,43 @@ fn sink() -> Option<Sink> {
         .or_else(|| BLOCKING.with(|s| s.borrow().clone()))
 }
 pub fn warn() {
-    if let Some(s) = sink() {
-        let mut s = s.lock().unwrap();
-        if !s.iter().any(|w| w.code == "partial_read_failed") {
-            s.push(Warning {
-                code: "partial_read_failed".into(),
-                source: None,
-                message: "部分字段或辅助查询失败，结果不完整".into(),
-            });
-        }
+    if ROW.with(|slot| slot.borrow().is_some()) {
+        record("xml_field_invalid", None, "条目字段无效，已使用回退值");
+    } else {
+        record(
+            "partial_read_failed",
+            None,
+            "部分字段或辅助查询失败，结果不完整",
+        );
     }
 }
 pub fn warn_source(code: &str, source: &str, message: &str) {
-    if let Some(s) = sink() {
-        s.lock().unwrap().push(Warning {
-            code: code.into(),
-            source: Some(source.into()),
-            message: message.into(),
-        });
+    record(code, Some(source), message);
+}
+fn record(code: &str, source: Option<&str>, message: &str) {
+    let push = |warnings: &mut Vec<Warning>| {
+        if !warnings
+            .iter()
+            .any(|w| w.code == code && w.source.as_deref() == source && w.message == message)
+        {
+            warnings.push(Warning {
+                code: code.into(),
+                source: source.map(str::to_owned),
+                message: message.into(),
+            });
+        }
+    };
+    let buffered = ROW.with(|slot| {
+        if let Some(warnings) = slot.borrow_mut().as_mut() {
+            push(warnings);
+            return true;
+        }
+        false
+    });
+    if !buffered {
+        if let Some(s) = sink() {
+            push(&mut s.lock().unwrap());
+        }
     }
 }
 pub async fn capture<T>(future: impl Future<Output = T>) -> (T, Vec<Warning>) {
@@ -101,6 +164,20 @@ impl<T> Observed<T> for Option<T> {
         self.unwrap_or(value)
     }
 }
+pub(crate) trait ObservedSql<T> {
+    fn warn_ok_at(self, source: &str) -> Option<T>;
+}
+impl<T> ObservedSql<T> for rusqlite::Result<T> {
+    fn warn_ok_at(self, source: &str) -> Option<T> {
+        self.inspect_err(|error| {
+            if !matches!(error, rusqlite::Error::QueryReturnedNoRows) {
+                partial(source);
+            }
+        })
+        .ok()
+    }
+}
+
 pub fn attach(value: &mut serde_json::Value, warnings: Vec<Warning>) {
     use serde_json::json;
     if !value.get("meta").is_some_and(|m| m.is_object()) {
@@ -129,7 +206,11 @@ pub fn attach(value: &mut serde_json::Value, warnings: Vec<Warning>) {
     }
     meta["complete"] = json!(
         meta["complete"].as_bool().unwrap_or(true)
-            && meta["warnings"].as_array().unwrap().is_empty()
+            && meta["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|w| { w["code"].as_str().is_some_and(is_informational) })
     );
     if meta.get("sources").is_none() {
         meta["sources"] = meta

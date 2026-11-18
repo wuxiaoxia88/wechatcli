@@ -73,7 +73,7 @@ pub fn load() -> ShardMetaFile {
             .unwrap_or_default())
     })();
     result.unwrap_or_else(|_| {
-        crate::query::observe::warn();
+        crate::query::observe::partial("state.db");
         ShardMetaFile::default()
     })
 }
@@ -85,7 +85,7 @@ pub fn save(meta: &ShardMetaFile) {
         Ok(())
     })();
     if result.is_err() {
-        crate::query::observe::warn();
+        crate::query::observe::partial("state.db");
     }
 }
 

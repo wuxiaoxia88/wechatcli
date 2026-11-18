@@ -11,8 +11,7 @@ pub async fn q_sns_notifications(
         let path = db.get("sns/sns.db").await?.context("无法解密 sns.db")?;
 
         let path2 = path.clone();
-        type Row = (i64, i64, i64, i64, String, String, String);
-        let rows: Vec<Row> = observe::spawn_blocking(move || {
+        let rows: Vec<_> = observe::spawn_blocking(move || {
             let conn = path2.open()?;
             let mut clauses: Vec<&str> = Vec::new();
             let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
@@ -40,24 +39,29 @@ pub async fn q_sns_notifications(
             params.push(Box::new(limit as i64));
             let params_ref: Vec<&dyn rusqlite::types::ToSql> =
                 params.iter().map(|p| p.as_ref()).collect();
-            let mut stmt = conn.prepare(&sql).inspect_err(|_| observe::warn())?;
+            let mut stmt = conn
+                .prepare(&sql)
+                .inspect_err(|_| observe::partial("sns/sns.db"))?;
             let rows = stmt
                 .query_map(params_ref.as_slice(), |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2).warn_or(0),
-                        row.get::<_, i64>(3).warn_or(0),
-                        row.get::<_, Option<String>>(4)
-                            .warn_default()
-                            .unwrap_or_default(),
-                        row.get::<_, Option<String>>(5)
-                            .warn_default()
-                            .unwrap_or_default(),
-                        row.get::<_, Option<String>>(6)
-                            .warn_default()
-                            .unwrap_or_default(),
-                    ))
+                    let _local_id = row.get::<_, i64>(0)?;
+                    let timestamp = row.get::<_, i64>(1)?;
+                    Ok(observe::row("sns/sns.db", || {
+                        (
+                            timestamp,
+                            row.get::<_, i64>(2).warn_or(0),
+                            row.get::<_, i64>(3).warn_or(0),
+                            row.get::<_, Option<String>>(4)
+                                .warn_default()
+                                .unwrap_or_default(),
+                            row.get::<_, Option<String>>(5)
+                                .warn_default()
+                                .unwrap_or_default(),
+                            row.get::<_, Option<String>>(6)
+                                .warn_default()
+                                .unwrap_or_default(),
+                        )
+                    }))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok::<_, anyhow::Error>(rows)
@@ -66,14 +70,17 @@ pub async fn q_sns_notifications(
 
         // 一次性取出涉及的 feed 原帖，避免 N+1 查询
         let feed_ids: Vec<i64> = {
-            let mut v: Vec<i64> = rows.iter().map(|r| r.3).collect();
+            let mut v: Vec<i64> = rows
+                .iter()
+                .map(|((_, _, feed_id, ..), _)| *feed_id)
+                .collect();
             v.sort_unstable();
             v.dedup();
             v
         };
         let path3 = path.clone();
         let feed_ids_clone = feed_ids.clone();
-        let feeds: HashMap<i64, (String, String)> = observe::spawn_blocking(move || {
+        let feeds: HashMap<i64, _> = observe::spawn_blocking(move || {
             if feed_ids_clone.is_empty() {
                 return Ok::<_, anyhow::Error>(HashMap::new());
             }
@@ -89,36 +96,49 @@ pub async fn q_sns_notifications(
                 .iter()
                 .map(|id| id as &dyn rusqlite::types::ToSql)
                 .collect();
-            let mut stmt = conn.prepare(&sql).inspect_err(|_| observe::warn())?;
+            let mut stmt = conn
+                .prepare(&sql)
+                .inspect_err(|_| observe::partial("sns/sns.db"))?;
             let mut map = HashMap::new();
             let mut rows2 = stmt.query(params.as_slice())?;
             while let Some(row) = rows2.next()? {
                 let tid: i64 = row.get(0)?;
-                let author: String = row
-                    .get::<_, Option<String>>(1)
-                    .warn_default()
-                    .unwrap_or_default();
-                let content: String = row
-                    .get::<_, Option<String>>(2)
-                    .warn_default()
-                    .unwrap_or_default();
-                let preview = extract_xml_text(&content, "contentDesc")
-                    .map(|s| s.chars().take(60).collect::<String>())
-                    .warn_default();
-                // 原帖 user_name 偶尔为空（转发帖），再从 XML 兜一下
-                let author = if author.is_empty() {
-                    extract_xml_text(&content, "username").warn_default()
-                } else {
-                    author
-                };
-                map.insert(tid, (author, preview));
+                let feed = observe::row("sns/sns.db", || {
+                    let author: String = row
+                        .get::<_, Option<String>>(1)
+                        .warn_default()
+                        .unwrap_or_default();
+                    let content: String = row
+                        .get::<_, Option<String>>(2)
+                        .warn_default()
+                        .unwrap_or_default();
+                    if !content.is_empty() && Document::parse(&content).is_err() {
+                        observe::warn_source(
+                            "xml_parse_failed",
+                            "sns/sns.db",
+                            "通知关联的朋友圈 XML 解析失败",
+                        );
+                    }
+                    let preview = extract_xml_text(&content, "contentDesc")
+                        .map(|s| s.chars().take(60).collect::<String>())
+                        .warn_default();
+                    // 原帖 user_name 偶尔为空（转发帖），再从 XML 兜一下
+                    let author = if author.is_empty() {
+                        extract_xml_text(&content, "username").warn_default()
+                    } else {
+                        author
+                    };
+                    (author, preview)
+                });
+                map.insert(tid, feed);
             }
             Ok(map)
         })
         .await??;
 
         let mut out = Vec::with_capacity(rows.len());
-        for (_local_id, ct, _typ, fid, from_u, from_nick, content) in rows {
+        for ((ct, _typ, fid, from_u, from_nick, content), warnings) in rows {
+            observe::publish(warnings);
             let kind = if content.trim().is_empty() {
                 "like"
             } else {
@@ -129,7 +149,9 @@ pub async fn q_sns_notifications(
             } else {
                 names.display(&from_u)
             };
-            let (feed_author_u, feed_preview) = feeds.get(&fid).cloned().warn_default();
+            let ((feed_author_u, feed_preview), feed_warnings) =
+                feeds.get(&fid).cloned().unwrap_or_default();
+            observe::publish(feed_warnings);
             let feed_author_display = if feed_author_u.is_empty() {
                 String::new()
             } else {
@@ -405,44 +427,55 @@ pub async fn q_sns_feed(
     // 让 parse_post_xml 的 fallback 失效。所以扫全表 → parse → 用 ParsedPost.author_username 过滤。
     // (createTime 也不是列，本来就要扫全表 parse XML 才能正确按时间排序。)
     let path2 = path.clone();
-    let parsed: Vec<ParsedPost> = observe::spawn_blocking(move || {
+    let parsed: Vec<_> = observe::spawn_blocking(move || {
         let conn = path2.open()?;
         validate_timeline(&conn)?;
         let sql = "SELECT tid, user_name, content FROM SnsTimeLine ORDER BY tid DESC";
-        let mut stmt = conn.prepare(sql).inspect_err(|_|observe::warn())?;
-        let rows = stmt.query_map([], timeline_row)?;
+        let mut stmt = conn.prepare(sql).inspect_err(|_|observe::partial("sns/sns.db"))?;
+        let mut rows = stmt.query([])?;
 
         let mut failed_rows = 0usize;
         let mut scanned = 0usize;
-        let mut out: Vec<ParsedPost> = Vec::new();
-        for row in rows {
+        let mut out = Vec::new();
+        loop {
+            let row = match rows.next() {
+                Ok(Some(row)) => row,
+                Ok(None) => break,
+                Err(_) => {
+                    observe::partial("sns/sns.db");
+                    break;
+                }
+            };
             scanned += 1;
             if scanned > SNS_MAX_SCAN {
-                observe::warn();
+                observe::partial("sns/sns.db");
                 crate::event!(
                     "[sns_feed] scan 超过硬上限 {}，结果可能不完整。建议加 --user / --since 缩小范围。",
                     SNS_MAX_SCAN
                 );
                 break;
             }
-            let (tid, uname, content) = match row { Ok(fields) => fields, Err(_) => { failed_rows += 1; continue; } };
-            let p = parse_post_xml(tid, &uname, &content);
+            let (tid, uname, content) = match timeline_row(row) { Ok(fields) => fields, Err(_) => { failed_rows += 1; continue; } };
+            let (p, warnings) = observe::row("sns/sns.db", || parse_post_xml(tid, &uname, &content));
             if let Some(u) = user_uname.as_ref() { if &p.author_username != u { continue; } }
             if let Some(s) = since { if p.create_time < s { continue; } }
             if let Some(u) = until { if p.create_time > u { continue; } }
-            out.push(p);
+            out.push((p, warnings));
         }
         // tid DESC 不严格等于 createTime DESC（不同账号 tid 生成算法不同），
         // 所以要先收齐全部匹配的、按 create_time 排序，再 truncate —— 否则会丢帖。
         warn_timeline_rows(failed_rows);
-        out.sort_by_key(|p| std::cmp::Reverse(p.create_time));
+        out.sort_by_key(|(p, _)| std::cmp::Reverse(p.create_time));
         out.truncate(limit);
         Ok::<_, anyhow::Error>(out)
     }).await??;
 
     let posts: Vec<Value> = parsed
         .into_iter()
-        .map(|p| post_to_value(p, names))
+        .map(|(p, warnings)| {
+            observe::publish(warnings);
+            post_to_value(p, names)
+        })
         .collect();
     let total = posts.len();
     Ok(json!({ "posts": posts, "total": total }))
@@ -486,47 +519,58 @@ pub async fn q_sns_search(
     let keyword_owned = keyword.to_string();
 
     let path2 = path.clone();
-    let parsed: Vec<ParsedPost> = observe::spawn_blocking(move || {
+    let parsed: Vec<_> = observe::spawn_blocking(move || {
         let conn = path2.open()?;
         validate_timeline(&conn)?;
         let sql = "SELECT tid, user_name, content FROM SnsTimeLine \
                    WHERE CAST(content AS TEXT) LIKE ? ESCAPE '\\' ORDER BY tid DESC";
-        let mut stmt = conn.prepare(sql).inspect_err(|_|observe::warn())?;
-        let rows = stmt.query_map([&like_pattern], timeline_row)?;
+        let mut stmt = conn.prepare(sql).inspect_err(|_|observe::partial("sns/sns.db"))?;
+        let mut rows = stmt.query([&like_pattern])?;
 
         let needle = keyword_owned.to_lowercase();
         let mut failed_rows = 0usize;
         let mut scanned = 0usize;
-        let mut out: Vec<ParsedPost> = Vec::new();
-        for row in rows {
+        let mut out = Vec::new();
+        loop {
+            let row = match rows.next() {
+                Ok(Some(row)) => row,
+                Ok(None) => break,
+                Err(_) => {
+                    observe::partial("sns/sns.db");
+                    break;
+                }
+            };
             scanned += 1;
             if scanned > SNS_MAX_SCAN {
-                observe::warn();
+                observe::partial("sns/sns.db");
                 crate::event!(
                     "[sns_search] scan 超过硬上限 {}，结果可能不完整。建议缩小 keyword 或加 --user / --since。",
                     SNS_MAX_SCAN
                 );
                 break;
             }
-            let (tid, uname, content) = match row { Ok(fields) => fields, Err(_) => { failed_rows += 1; continue; } };
+            let (tid, uname, content) = match timeline_row(row) { Ok(fields) => fields, Err(_) => { failed_rows += 1; continue; } };
             let desc = extract_xml_text(&content, "contentDesc").warn_default();
             if !desc.to_lowercase().contains(&needle) { continue; }
 
-            let p = parse_post_xml(tid, &uname, &content);
+            let (p, warnings) = observe::row("sns/sns.db", || parse_post_xml(tid, &uname, &content));
             if let Some(u) = user_uname.as_ref() { if &p.author_username != u { continue; } }
             if let Some(s) = since { if p.create_time < s { continue; } }
             if let Some(u) = until { if p.create_time > u { continue; } }
-            out.push(p);
+            out.push((p, warnings));
         }
         warn_timeline_rows(failed_rows);
-        out.sort_by_key(|p| std::cmp::Reverse(p.create_time));
+        out.sort_by_key(|(p, _)| std::cmp::Reverse(p.create_time));
         out.truncate(limit);
         Ok::<_, anyhow::Error>(out)
     }).await??;
 
     let posts: Vec<Value> = parsed
         .into_iter()
-        .map(|p| post_to_value(p, names))
+        .map(|(p, warnings)| {
+            observe::publish(warnings);
+            post_to_value(p, names)
+        })
         .collect();
     let total = posts.len();
     Ok(json!({ "keyword": keyword, "posts": posts, "total": total }))
@@ -564,6 +608,34 @@ mod feed_tests {
         };
         let page = q_sns_feed(&db, &names, 5, None, None, None).await.unwrap();
         assert_eq!(page["data"].as_array().unwrap().len(), 1);
+        conn.execute(
+            "INSERT INTO SnsTimeLine VALUES(2,'synthetic_author', ?)",
+            ["<TimelineObject><createTime>1</createTime><contentDesc>synthetic</contentDesc>"],
+        )
+        .unwrap();
+        for (full, short) in [
+            (
+                q_sns_feed(&db, &names, 2, None, None, None).await.unwrap(),
+                q_sns_feed(&db, &names, 1, None, None, None).await.unwrap(),
+            ),
+            (
+                q_sns_search(&db, &names, "synthetic", 2, None, None, None)
+                    .await
+                    .unwrap(),
+                q_sns_search(&db, &names, "synthetic", 1, None, None, None)
+                    .await
+                    .unwrap(),
+            ),
+        ] {
+            assert_eq!(full["data"].as_array().unwrap().len(), 2);
+            assert_eq!(full["meta"]["complete"], true);
+            assert_eq!(
+                full["meta"]["warnings"][0]["code"],
+                "sns_unsupported_format"
+            );
+            assert_eq!(full["meta"]["warnings"][0]["source"], "sns/sns.db");
+            assert_eq!(short["meta"]["warnings"], json!([]));
+        }
         conn.execute_batch(
             "DROP TABLE SnsTimeLine; CREATE TABLE SnsTimeLine(tid,user_name,content);",
         )
@@ -598,6 +670,7 @@ mod feed_tests {
         ] {
             assert!(page["data"].as_array().unwrap().len() >= 2);
             assert!(page.to_string().contains("sns_column_type_mismatch"));
+            assert_eq!(page["meta"]["complete"], false);
         }
         conn.execute_batch("DROP TABLE SnsTimeLine; CREATE TABLE SnsTimeLine(unexpected TEXT);")
             .unwrap();
@@ -638,7 +711,7 @@ pub async fn sns_diagnostics(conn: &Connection) -> Result<Value> {
         match timeline_row(row) {
             Ok((tid, user, content)) => {
                 let (_, warnings) =
-                    observe::capture(async { parse_post_xml(tid, &user, &content) }).await;
+                    observe::row("sns/sns.db", || parse_post_xml(tid, &user, &content));
                 let codes = warnings
                     .into_iter()
                     .map(|w| w.code)

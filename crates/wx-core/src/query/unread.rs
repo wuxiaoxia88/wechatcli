@@ -55,24 +55,27 @@ pub async fn q_unread(
         // 无 filter 时保留 LIMIT，避免重度用户的大量未读会话拖慢默认路径。
         let has_filter = filter_set.is_some();
         let limit_val = limit;
-        let rows: Vec<(String, i64, Vec<u8>, i64, i64, String, String)> =
-            observe::spawn_blocking(move || {
-                let conn = path.open()?;
-                let sql = if has_filter {
-                    "SELECT username, unread_count, summary, last_timestamp,
+        let rows: Vec<_> = observe::spawn_blocking(move || {
+            let conn = path.open()?;
+            let sql = if has_filter {
+                "SELECT username, unread_count, summary, last_timestamp,
                     last_msg_type, last_msg_sender, last_sender_display_name
              FROM SessionTable WHERE unread_count > 0
              ORDER BY last_timestamp DESC"
-                } else {
-                    "SELECT username, unread_count, summary, last_timestamp,
+            } else {
+                "SELECT username, unread_count, summary, last_timestamp,
                     last_msg_type, last_msg_sender, last_sender_display_name
              FROM SessionTable WHERE unread_count > 0
              ORDER BY last_timestamp DESC LIMIT ?"
-                };
-                let mut stmt = conn.prepare(sql).inspect_err(|_| observe::warn())?;
-                let map_row = |row: &rusqlite::Row<'_>| {
-                    Ok((
-                        row.get::<_, String>(0)?,
+            };
+            let mut stmt = conn
+                .prepare(sql)
+                .inspect_err(|_| observe::partial("session/session.db"))?;
+            let map_row = |row: &rusqlite::Row<'_>| {
+                let username = row.get::<_, String>(0)?;
+                Ok(observe::row("session/session.db", || {
+                    (
+                        username,
                         row.get::<_, i64>(1).warn_or(0),
                         get_content_bytes(row, 2),
                         row.get::<_, i64>(3).warn_or(0),
@@ -83,22 +86,25 @@ pub async fn q_unread(
                         row.get::<_, Option<String>>(6)
                             .warn_default()
                             .unwrap_or_default(),
-                    ))
-                };
-                let rows = if has_filter {
-                    stmt.query_map([], map_row)?
-                        .collect::<rusqlite::Result<Vec<_>>>()?
-                } else {
-                    stmt.query_map([limit_val as i64], map_row)?
-                        .collect::<rusqlite::Result<Vec<_>>>()?
-                };
-                Ok::<_, anyhow::Error>(rows)
-            })
-            .await??;
+                    )
+                }))
+            };
+            let rows = if has_filter {
+                stmt.query_map([], map_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            } else {
+                stmt.query_map([limit_val as i64], map_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            Ok::<_, anyhow::Error>(rows)
+        })
+        .await??;
 
         let mut results: Vec<crate::model::Session> = Vec::new();
         let mut group_nickname_cache: HashMap<String, HashMap<String, String>> = HashMap::new();
-        for (username, unread, summary_bytes, ts, _msg_type, sender, sender_name) in rows {
+        for ((username, unread, summary_bytes, ts, _msg_type, sender, sender_name), warnings) in
+            rows
+        {
             let chat_type = chat_type_of(&username, names);
             if let Some(ref set) = filter_set {
                 if !set.contains(chat_type) {
@@ -110,11 +116,17 @@ pub async fn q_unread(
             }
 
             let is_group = chat_type == "group";
-            let summary = decompress_or_str(&summary_bytes);
+            observe::publish(warnings);
+            let (summary, warnings) =
+                observe::row("session/session.db", || decompress_or_str(&summary_bytes));
+            observe::publish(warnings);
             let summary = strip_group_prefix(&summary);
             let sender_display = if is_group && !sender.is_empty() {
                 if !group_nickname_cache.contains_key(&username) {
-                    let nicknames = load_group_nicknames(db, &username).await.warn_default();
+                    let nicknames = load_group_nicknames(db, &username)
+                        .await
+                        .inspect_err(|_| observe::partial("contact/contact.db"))
+                        .unwrap_or_default();
                     group_nickname_cache.insert(username.clone(), nicknames);
                 }
                 let empty = HashMap::new();

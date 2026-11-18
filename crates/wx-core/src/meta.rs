@@ -119,7 +119,7 @@ pub fn discover_unknown_shards(db_dir: &Path, known: &[String]) -> Vec<String> {
     let entries = match std::fs::read_dir(&msg_dir) {
         Ok(it) => it,
         Err(_) => {
-            crate::query::observe::warn();
+            crate::query::observe::partial("message");
             return Vec::new();
         }
     };
@@ -129,7 +129,7 @@ pub fn discover_unknown_shards(db_dir: &Path, known: &[String]) -> Vec<String> {
         let entry = match entry {
             Ok(e) => e,
             Err(_) => {
-                crate::query::observe::warn();
+                crate::query::observe::partial("message");
                 continue;
             }
         };

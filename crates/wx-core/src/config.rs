@@ -80,9 +80,9 @@ impl Default for SyncConfig {
     }
 }
 
-/// 从当前工作目录 / <exe_dir> / $HOME/.wx-cli 加载配置
+/// 从应用数据目录（通常为 ~/.wechatcli）加载配置。
 pub fn load_config() -> Result<Config> {
-    let config_path = find_config_file()?;
+    let config_path = config_path_in(&cli_dir());
     let content = std::fs::read_to_string(&config_path)
         .with_context(|| format!("读取 config.json 失败: {}", config_path.display()))?;
     let raw: serde_json::Value =
@@ -174,45 +174,8 @@ pub fn load_config() -> Result<Config> {
     })
 }
 
-fn find_config_file() -> Result<PathBuf> {
-    Ok(cli_dir().join("config.json"))
-}
-
-#[cfg(test)]
-fn find_existing_config_path(
-    cwd_dir: Option<&Path>,
-    exe_dir: Option<&Path>,
-    home_dir: Option<&Path>,
-) -> Option<PathBuf> {
-    let candidates = [
-        cwd_dir.map(config_path_in_dir),
-        exe_dir.map(config_path_in_dir),
-        home_dir.map(home_config_path),
-    ];
-    candidates.into_iter().flatten().find(|path| path.exists())
-}
-
-#[cfg(test)]
-fn default_config_path(
-    cwd_dir: Option<&Path>,
-    exe_dir: Option<&Path>,
-    home_dir: Option<&Path>,
-) -> PathBuf {
-    cwd_dir
-        .map(config_path_in_dir)
-        .or_else(|| exe_dir.map(config_path_in_dir))
-        .or_else(|| home_dir.map(home_config_path))
-        .unwrap_or_else(|| PathBuf::from("config.json"))
-}
-
-#[cfg(test)]
-fn config_path_in_dir(dir: &Path) -> PathBuf {
-    dir.join("config.json")
-}
-
-#[cfg(test)]
-fn home_config_path(home_dir: &Path) -> PathBuf {
-    home_dir.join(".wx-cli").join("config.json")
+fn config_path_in(data_dir: &Path) -> PathBuf {
+    data_dir.join("config.json")
 }
 
 pub fn cli_dir() -> PathBuf {
@@ -496,30 +459,10 @@ fn detect_db_dir_impl() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        config_path_in_dir, default_config_path, find_existing_config_path, home_config_path,
-        resolve_cli_home,
-    };
+    use super::{config_path_in, resolve_cli_home};
     #[cfg(target_os = "windows")]
     use super::{known_documents_dir, resolve_windows_data_root};
-    use std::fs;
     use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn temp_dir(name: &str) -> PathBuf {
-        let unique = format!(
-            "wx-cli-config-test-{}-{}-{}",
-            name,
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        );
-        let dir = std::env::temp_dir().join(unique);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     #[test]
     fn resolve_cli_home_prefers_sudo_home_when_present() {
@@ -534,31 +477,12 @@ mod tests {
     }
 
     #[test]
-    fn config_path_prefers_cwd_over_exe_and_home() {
-        let cwd = temp_dir("cwd");
-        let exe = temp_dir("exe");
-        let home = temp_dir("home");
-        fs::write(config_path_in_dir(&cwd), "{}").unwrap();
-        fs::write(config_path_in_dir(&exe), "{}").unwrap();
-        fs::create_dir_all(home.join(".wx-cli")).unwrap();
-        fs::write(home_config_path(&home), "{}").unwrap();
-
-        let path = find_existing_config_path(Some(&cwd), Some(&exe), Some(&home)).unwrap();
-        assert_eq!(path, config_path_in_dir(&cwd));
-
-        fs::remove_dir_all(cwd).unwrap();
-        fs::remove_dir_all(exe).unwrap();
-        fs::remove_dir_all(home).unwrap();
-    }
-
-    #[test]
-    fn default_config_path_matches_init_write_order() {
-        let cwd = PathBuf::from("/tmp/cwd");
-        let exe = PathBuf::from("/tmp/exe");
-        let home = PathBuf::from("/tmp/home");
-
-        let path = default_config_path(Some(&cwd), Some(&exe), Some(&home));
-        assert_eq!(path, cwd.join("config.json"));
+    fn config_path_is_inside_the_data_directory() {
+        let data_dir = PathBuf::from("/tmp/synthetic home/.wechatcli");
+        assert_eq!(
+            config_path_in(&data_dir),
+            PathBuf::from("/tmp/synthetic home/.wechatcli/config.json")
+        );
     }
 
     #[cfg(target_os = "windows")]

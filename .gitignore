@@ -20,16 +20,12 @@ hook_start_output.txt
 hook_stderr.txt
 run_hook.bat
 
-# Rust
-target/
-
 # Python
 __pycache__/
 *.py[cod]
 *.egg-info/
 
 # OS
-.DS_Store
 Thumbs.db
 find_all_keys_macos
 .claude/worktrees/

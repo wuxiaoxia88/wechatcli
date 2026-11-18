@@ -1,5 +1,7 @@
 # macOS WeChat 密钥提取：权限与签名完全指南
 
+> 上游历史资料，包含旧版工具与环境记录。当前 wechatcli 的权限检查和取钥流程见 [部署清单](deploy-new-mac.md)。
+
 > 基于多台机器 (macOS 10.15 ~ 15.x, Intel + Apple Silicon) 的实测经验总结。
 
 ## 核心结论

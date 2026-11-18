@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Statistics only; never traverse symlinks or print unexpected file names."""
 import argparse
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -39,7 +40,7 @@ def snapshot(root):
         if state.is_symlink():
             raise ValueError("unsafe_state")
         # mode=ro respects live WAL; immutable would silently miss WAL rows.
-        with sqlite3.connect(state.as_uri() + "?mode=ro", uri=True, timeout=5) as conn:
+        with closing(sqlite3.connect(state.as_uri() + "?mode=ro", uri=True, timeout=5)) as conn:
             conn.execute("PRAGMA query_only=ON")
             conn.execute("PRAGMA temp_store=MEMORY")
             rows = conn.execute("SELECT count(*) FROM journal").fetchone()[0]

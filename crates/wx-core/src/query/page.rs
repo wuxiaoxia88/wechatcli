@@ -78,7 +78,7 @@ pub async fn messages_page(
         observe::capture(messages_page_inner(db, names, chats, keyword, opts)).await;
     let mut response = response?;
     for warning in warnings {
-        response.meta.complete = false;
+        response.meta.complete &= observe::is_informational(&warning.code);
         response.meta.warnings.push(warning);
     }
     Ok(response)
@@ -347,7 +347,8 @@ fn read_table(
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query(values.as_slice())?;
     let mut out = Vec::new();
-    let id2u = load_id2u(conn);
+    let id2u = load_id2u(conn, &format!("message/{shard}.db"));
+    let search = keyword.map(|kw| (kw, kw.to_lowercase()));
     while let Some(row) = rows.next()? {
         let local_id: i64 = row.get(0)?;
         let server_id: i64 = row.get(1)?;
@@ -375,9 +376,9 @@ fn read_table(
             }
         };
         let text = fmt_content(local_id, local_type, &raw, username.contains("@chatroom"));
-        if let Some(kw) = keyword {
-            if !contains_search_text(&raw, kw, &kw.to_lowercase())
-                && !contains_search_text(&text, kw, &kw.to_lowercase())
+        if let Some((kw, lowercase)) = &search {
+            if !contains_search_text(&raw, kw, lowercase)
+                && !contains_search_text(&text, kw, lowercase)
             {
                 continue;
             }
@@ -403,12 +404,10 @@ fn read_table(
             warning.source = Some(message.key.to_string());
         }
         // Parsing hints preserve the message and do not imply missing rows.
-        diagnostics.complete = diagnostics.warnings.iter().all(|warning| {
-            matches!(
-                warning.code.as_str(),
-                "sender_unknown" | "xml_parse_failed" | "xml_field_invalid"
-            )
-        });
+        diagnostics.complete = diagnostics
+            .warnings
+            .iter()
+            .all(|warning| observe::is_informational(&warning.code));
         out.push((message, diagnostics));
         if out.len() >= cap {
             break;

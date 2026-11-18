@@ -1,5 +1,7 @@
 # WeChat macOS 数据库解密指南：3.x vs 4.x 完整对比
 
+> 上游历史资料。当前 wechatcli 支持微信 4.x，使用 SQLCipher 只读连接。安装与维护请参阅 [部署清单](deploy-new-mac.md)。
+
 ## 一、背景
 
 微信 macOS 版使用 SQLCipher 加密本地数据库。不同大版本的加密参数完全不同，解密方法不能混用。

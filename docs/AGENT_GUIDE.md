@@ -533,6 +533,8 @@ MCP 版本：循环调用 `sync_pull({"consumer": "my-agent", "limit": 100})`，
 
 **常见 warnings**（可能伴随 `complete=false`，也可能在 `complete=true` 时作为提示出现）：`missing_key`（某分片缺密钥）、`sender_unknown`（无法确认发送人）、`sessions_incomplete`、`partial_read_failed`、`message_missing`、`member_names_unavailable`、`xml_parse_failed`、`xml_field_invalid`、`truncated`（MCP 已截断，继续翻页即可）、`official_accounts_not_synced`、`chat_unknown`、`table_reset`。
 
+`sender_unknown`、`xml_parse_failed`、`xml_field_invalid` 及朋友圈的 `sns_unsupported_format`、`sns_invalid_numeric_field` 是本页条目的提示，不单独影响 `complete`。提示的 `source` 可能是稳定消息键或相对库路径。`partial_read_failed` 表示整批读取、辅助查询失败或数据缺失，伴随 `complete=false`。朋友圈中无法转换并返回的行仍以 `sns_column_type_mismatch` 报告。
+
 ---
 
 ## 8. 限制与注意事项

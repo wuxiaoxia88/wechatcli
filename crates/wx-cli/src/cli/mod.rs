@@ -408,7 +408,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// 实时监听新消息（轮询 session.db）
+    /// 持续从同步日志拉取新消息，输出后自动确认
     Watch {
         /// 轮询间隔毫秒
         #[arg(long, default_value = "1500")]

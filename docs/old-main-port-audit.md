@@ -1,5 +1,7 @@
 # old-main → new main 对比与捞回审计
 
+> 这份历史审计比较上游 0.1.11 与 0.5.0，当前 0.7.0 的实现说明见 [架构](ARCHITECTURE.md)。
+
 基准：
 - **新 main 源**：`feat/appmsg-url`（0.5.0 线）
 - **old-main**：原 `botiverse/main` tip `6424a21`（0.1.11 线）

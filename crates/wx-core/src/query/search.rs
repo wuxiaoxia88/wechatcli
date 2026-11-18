@@ -52,7 +52,7 @@ pub(crate) fn search_in_table(
     msg_type: Option<i64>,
     limit: usize,
 ) -> Result<Vec<Value>> {
-    let id2u = load_id2u(conn);
+    let id2u = load_id2u(conn, "message");
     // 转义 LIKE 通配符，使用 '\' 作为 ESCAPE 字符
     let escaped_kw = keyword
         .replace('\\', "\\\\")
