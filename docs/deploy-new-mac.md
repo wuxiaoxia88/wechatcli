@@ -253,7 +253,11 @@ codex mcp add wechat -- /Users/<用户名>/.local/bin/wx mcp
 ```
 
 - 已打开的 Claude Code 会话需要运行 `/mcp` 重新连接。
-- 如果 MCP 工具报权限或读库错误，可能是后台服务由没有完全磁盘访问权限的 App 启动的。先在“终端”里运行一次 `~/.local/bin/wx sessions -n 1`，让后台服务从终端启动；或者给该 Agent App 也授予完全磁盘访问权限。**未验证。**
+- **每个会调用 wx 的 AI 应用，都必须开启“完全磁盘访问权限”**（2026-11-19 在第二台 Mac 上用 AntiGravity 实测确认）。macOS 的隐私权限跟着**发起调用的 App**走：从某个 App 里调用 wx 时，wx 以及它启动的后台服务都继承这个 App 的权限。
+  - **症状**：`wx history` 等查询报 `db_open_failed`（“数据库密钥或格式无效”）；`wx doctor --json` 中“完全磁盘访问权限”为 `permission_denied`，“SQLCipher 在线打开”报 `Error code 14: Unable to open the database file`；但“钥匙串访问”和“数据库密钥”都正常。看起来像密钥坏了，其实是权限问题。
+  - **处理**：系统设置 → 隐私与安全性 → 完全磁盘访问权限 → 找到该 App（不在列表里就点“+”添加）→ **打开开关** → **完全退出该 App（⌘Q）再重新打开**。然后在该 App 里运行一次 `~/.local/bin/wx daemon stop`，让下次查询以正确的权限重新启动后台服务。
+  - 后台服务由**最先调用 wx 的那个 App** 启动，之后所有调用都共用它。如果它是由一个没有权限的 App 启动的，其他 App 也会跟着失败，这时同样先 `wx daemon stop`。
+  - SSH 会话里启动的后台服务读不了登录钥匙串（报 `keychain_auth_required`），不要用 SSH 测试代替本机测试；测完记得 `wx daemon stop`。
 
 ---
 

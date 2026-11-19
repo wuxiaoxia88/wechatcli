@@ -520,7 +520,7 @@ MCP 版本：循环调用 `sync_pull({"consumer": "my-agent", "limit": 100})`，
 | `encrypted_database_not_found` | 没找到加密数据库 | 请用户检查账号配置及登录状态 |
 | `database_scan_failed` | 枚举或读取数据库失败 | 请用户检查数据目录状态；权限问题另报 permission_denied |
 | `permission_denied` | 数据或输出目录访问权限不足 | 请用户在系统自带“终端”App 运行，并确认终端有“完全磁盘访问权限”；IDE / Agent 面板通常没有此权限 |
-| `db_open_failed` / `online_open_failed` / `key_or_cipher_invalid` | 数据库打不开或密钥不对 | 运行 `doctor --json` 并报告；微信升级后常需重新取钥 |
+| `db_open_failed` / `online_open_failed` / `key_or_cipher_invalid` | 数据库打不开或密钥不对 | 先运行 `doctor --json`：如果“完全磁盘访问权限”失败、而“钥匙串访问”“数据库密钥”正常，**是权限问题而不是密钥问题**，请用户给**当前运行你的这个 App** 开启完全磁盘访问权限并重启它，然后运行 `wx daemon stop`（见第 8 节）；否则报告结果，微信升级后常需重新取钥 |
 | `invalid_argument` / `invalid_timestamp` / `invalid_table` / `invalid_message_key` | 参数错误 | 修正参数后重试 |
 | `invalid_cursor` / `cursor_expired` | 游标无效或过期 | 分页查询：从第一页重查；同步：见 6.4 节 |
 | `response_too_large` | 结果超出大小上限 | 缩小 limit、时间窗或范围 |
@@ -546,6 +546,7 @@ MCP 版本：循环调用 `sync_pull({"consumer": "my-agent", "limit": 100})`，
 - **数据范围**：只能读取本机微信客户端已下载到本地的数据。手机上有、电脑没同步过的历史消息读不到。
 - **上限**：MCP 单次最多 200 条（超过时自动截断并带 `truncated` 警告），信封约 256 KiB。CLI 的 history / search `-n` 范围为 1–10000，sync pull 为 1–1000，超出范围返回 `invalid_argument`；sessions / contacts 等列表没有硬上限。
 - **并发**：所有调用共享同一个后台服务，可以并发读取。语音转写比较耗 CPU，建议串行执行。
+- **权限跟着宿主 App 走**：运行你（Agent）的那个 App（Claude Code、Codex、AntiGravity、Cursor、Claude Desktop 等）必须在 系统设置 → 隐私与安全性 → **完全磁盘访问权限** 中开启，开启后要完全退出并重新打开该 App 才生效。后台服务由第一个调用 wx 的 App 启动，并继承它的权限；如果出现权限类错误，开好权限、重启 App 后，运行一次 `wx daemon stop`，让下次查询重新启动后台服务。在 SSH 会话里启动的后台服务读不了钥匙串，不要通过 SSH 验证功能。
 - **隐私名单**：用户可以在 `~/.wechatcli/config.json` 中设置 `mcp.allow_chats`（只放行）或 `mcp.deny_chats`（拒绝）。命中拒绝名单时，整批结果返回 `chat_not_allowed`，不会悄悄省略。
 - **微信升级后**：可能需要重新签名微信、重新取钥，这些都要用户在本机操作。可以用 `doctor --json` 帮用户诊断。
 - **不会写入微信目录**：所有读取都是只读的，不会产生解密后的数据库文件。
