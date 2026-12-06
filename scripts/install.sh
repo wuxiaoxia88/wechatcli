@@ -69,9 +69,9 @@ fi
 cat <<'NEXT'
 安装完成。下一步由你在本机操作（详见 README 和 docs/deploy-new-mac.md）：
 1. 授予终端“完全磁盘访问权限”。
-2. 若 Hardened Runtime 阻止取钥，按 README 了解风险后重签名微信。
-3. sudo "$HOME/.local/bin/wx" init
-4. "$HOME/.local/bin/wx" keychain authorize
-5. "$HOME/.local/bin/wx" asr install（可选）
+2. 若需取钥，切勿原地重签名 /Applications/WeChat.app，请运行 sh scripts/macos-temp-extract.sh --run。
+3. "$HOME/.local/bin/wx" keychain authorize
+4. "$HOME/.local/bin/wx" asr install（可选，语音转文字）
+5. "$HOME/.local/bin/wx" ocr install（可选，PaddleOCR 图片识别）
 6. 按 docs/integrations.md 配置 Agent，使用 wx 的绝对路径。
 NEXT

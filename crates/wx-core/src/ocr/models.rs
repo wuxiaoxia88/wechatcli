@@ -17,13 +17,20 @@ use std::{
 
 pub const MODEL_ID: &str = "ppocr-v4-mobile";
 
-/// Default RapidOCR / PaddleOCR PP-OCRv4 mobile ONNX mirrors (Apache-2.0).
-pub const DET_URL: &str =
-    "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/master/onnx/PP-OCRv4/det/ch_PP-OCRv4_det_infer.onnx";
-pub const REC_URL: &str =
-    "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/master/onnx/PP-OCRv4/rec/ch_PP-OCRv4_rec_infer.onnx";
-pub const KEYS_URL: &str =
-    "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/release/2.7/ppocr/utils/ppocr_keys_v1.txt";
+/// Default RapidOCR / PaddleOCR PP-OCRv4 mobile ONNX mirrors (Apache-2.0):
+/// HuggingFace primary + ModelScope v3.0.0 fallback for mainland China networks.
+pub const DET_URLS: [&str; 2] = [
+    "https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx",
+    "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.0.0/onnx/PP-OCRv4/det/ch_PP-OCRv4_det_infer.onnx",
+];
+pub const REC_URLS: [&str; 2] = [
+    "https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_rec_infer.onnx",
+    "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.0.0/onnx/PP-OCRv4/rec/ch_PP-OCRv4_rec_infer.onnx",
+];
+pub const KEYS_URLS: [&str; 2] = [
+    "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/release/2.7/ppocr/utils/ppocr_keys_v1.txt",
+    "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/main/ppocr/utils/ppocr_keys_v1.txt",
+];
 
 const MAX_MODEL_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_KEYS_BYTES: u64 = 2 * 1024 * 1024;
@@ -60,6 +67,18 @@ pub fn resolve_ort_dylib(dir: &Path) -> Option<PathBuf> {
     let bundled = dir.join(ort_dylib_filename());
     if bundled.is_file() {
         return Some(bundled);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for candidate in [
+            "/opt/homebrew/opt/onnxruntime/lib/libonnxruntime.dylib",
+            "/usr/local/opt/onnxruntime/lib/libonnxruntime.dylib",
+        ] {
+            let p = PathBuf::from(candidate);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
     }
     None
 }
@@ -179,9 +198,18 @@ fn copy_checked(mut input: impl Read, path: &Path, max: u64) -> Result<u64> {
     Ok(size)
 }
 
-fn download_to(url: &str, path: &Path, max: u64) -> Result<u64> {
-    let resp = ureq::get(url).call()?;
-    copy_checked(resp.into_reader(), path, max)
+fn download_any(urls: &[&str], path: &Path, max: u64) -> Result<u64> {
+    let mut last_err = None;
+    for url in urls {
+        match ureq::get(url).call() {
+            Ok(resp) => match copy_checked(resp.into_reader(), path, max) {
+                Ok(size) => return Ok(size),
+                Err(e) => last_err = Some(e),
+            },
+            Err(e) => last_err = Some(e.into()),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no download urls")))
 }
 
 /// Install PP-OCRv4 ONNX files (and optional platform ORT dynamic library) under `models_root/ocr/ppocr-v4-mobile/`.
@@ -220,10 +248,10 @@ fn install_locked(ocr_root: &Path, from: Option<&Path>) -> Result<()> {
     let dir = ocr_root.join(MODEL_ID);
     fs::create_dir_all(&dir)?;
 
-    let targets: [(&str, &str, u64); 3] = [
-        ("det.onnx", DET_URL, MAX_MODEL_BYTES),
-        ("rec.onnx", REC_URL, MAX_MODEL_BYTES),
-        ("keys.txt", KEYS_URL, MAX_KEYS_BYTES),
+    let targets: [(&str, &[&str], u64); 3] = [
+        ("det.onnx", &DET_URLS, MAX_MODEL_BYTES),
+        ("rec.onnx", &REC_URLS, MAX_MODEL_BYTES),
+        ("keys.txt", &KEYS_URLS, MAX_KEYS_BYTES),
     ];
     let mut staged: Vec<(&str, Cleanup)> = Vec::new();
 
@@ -244,9 +272,9 @@ fn install_locked(ocr_root: &Path, from: Option<&Path>) -> Result<()> {
             staged.push((dylib, part));
         }
     } else {
-        for (name, url, max) in targets {
+        for (name, urls, max) in targets {
             let part = Cleanup(dir.join(format!("{name}.partial")));
-            download_to(url, &part.0, max)?;
+            download_any(urls, &part.0, max)?;
             staged.push((name, part));
         }
     }
