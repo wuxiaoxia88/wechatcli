@@ -131,7 +131,7 @@
   },
   {
     "name": "get_messages",
-    "description": "读取会话消息；时间为本地日期/时间字符串；limit 默认50、最多200；原样传回 next_cursor 翻页；types 当前最多一种，可 transcribe 离线转写。",
+    "description": "读取会话消息；时间为本地日期/时间字符串；limit 默认50、最多200；原样传回 next_cursor 翻页；types 当前最多一种，可 transcribe 离线语音转写或 ocr 离线图片识别。",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -150,6 +150,12 @@
           "minimum": 0,
           "type": [
             "integer",
+            "null"
+          ]
+        },
+        "ocr": {
+          "type": [
+            "boolean",
             "null"
           ]
         },
@@ -252,7 +258,7 @@
   },
   {
     "name": "sync_pull",
-    "description": "按独立 consumer 拉取增量；limit 默认100、最多200；处理成功后 sync_ack next_cursor，未确认可重拉；可转写。",
+    "description": "按独立 consumer 拉取增量；limit 默认100、最多200；处理成功后 sync_ack next_cursor，未确认可重拉；可 transcribe/ocr。",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -265,6 +271,12 @@
           "minimum": 0,
           "type": [
             "integer",
+            "null"
+          ]
+        },
+        "ocr": {
+          "type": [
+            "boolean",
             "null"
           ]
         },
@@ -351,6 +363,34 @@
         "message"
       ],
       "title": "Voice",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ocr_image",
+    "description": "离线识别单条图片文字（PaddleOCR），message 为完整 msg_key 或 attachment_id；chat 接受名称或 username；无分页，需安装 OCR 模型。",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "chat": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "chat",
+        "message"
+      ],
+      "title": "ImageOcr",
       "type": "object"
     },
     "annotations": {

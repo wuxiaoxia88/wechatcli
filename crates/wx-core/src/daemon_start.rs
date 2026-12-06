@@ -7,8 +7,11 @@ pub fn status_path() -> PathBuf {
     crate::config::cli_dir().join("daemon.status")
 }
 
+#[allow(dead_code)]
 pub struct Lock(File);
+
 impl Lock {
+    #[cfg(unix)]
     pub fn acquire(dir: &Path) -> Result<Option<Self>> {
         use std::os::fd::AsRawFd;
         std::fs::create_dir_all(dir)?;
@@ -27,15 +30,75 @@ impl Lock {
         }
         Ok(Some(Self(file)))
     }
+
+    #[cfg(windows)]
+    pub fn acquire(dir: &Path) -> Result<Option<Self>> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+        };
+        use windows::Win32::System::IO::OVERLAPPED;
+
+        std::fs::create_dir_all(dir)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("daemon.lock"))?;
+        let handle = HANDLE(file.as_raw_handle() as *mut core::ffi::c_void);
+        let mut overlapped = OVERLAPPED::default();
+        // SAFETY: standard Win32 non-blocking exclusive byte-range lock on daemon.lock.
+        let res = unsafe {
+            LockFileEx(
+                handle,
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                1,
+                0,
+                &mut overlapped,
+            )
+        };
+        match res {
+            Ok(()) => Ok(Some(Self(file))),
+            Err(_) => {
+                // ERROR_LOCK_VIOLATION (33) means another launcher/daemon holds the reservation.
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(33) {
+                    Ok(None)
+                } else {
+                    Err(err.into())
+                }
+            }
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    pub fn acquire(dir: &Path) -> Result<Option<Self>> {
+        std::fs::create_dir_all(dir)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("daemon.lock"))?;
+        Ok(Some(Self(file)))
+    }
+
     /// The child inherits the same open file description and therefore the reservation.
+    #[cfg(unix)]
     pub fn inherited_fd(&self) -> Result<i32> {
         use std::os::fd::AsRawFd;
         let fd = self.0.as_raw_fd();
         Ok(fd)
     }
+
     pub fn from_environment() -> Result<Option<Self>> {
         Self::from_directory(&crate::config::cli_dir())
     }
+
+    #[cfg(unix)]
     fn from_directory(dir: &Path) -> Result<Option<Self>> {
         use std::os::fd::{AsRawFd, FromRawFd};
         if let Ok(fd) = std::env::var("WX_DAEMON_LOCK_FD") {
@@ -61,13 +124,31 @@ impl Lock {
             Self::acquire(dir)
         }
     }
+
+    #[cfg(not(unix))]
+    fn from_directory(dir: &Path) -> Result<Option<Self>> {
+        // On Windows the launcher drops its reservation before waiting; retry briefly
+        // so the newly spawned daemon acquires the lock cleanly.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if let Some(lock) = Self::acquire(dir)? {
+                return Ok(Some(lock));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
 }
+
 pub fn failure(error: &anyhow::Error) -> Result<()> {
     crate::disk::atomic_write(
         &status_path(),
         serde_json::to_vec(&crate::Error::from_anyhow(error))?,
     )
 }
+
 pub fn read_failure() -> Result<Option<crate::Error>> {
     match std::fs::read(status_path()) {
         Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
@@ -75,9 +156,11 @@ pub fn read_failure() -> Result<Option<crate::Error>> {
         Err(e) => Err(e.into()),
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     #[test]
     fn inherited_lock_child() {
         let Some(dir) = std::env::var_os("WX_TEST_LOCK_DIR") else {
@@ -92,6 +175,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
+    #[cfg(unix)]
     #[test]
     fn reservation_survives_launcher_close_until_child_exits() {
         use std::os::unix::process::CommandExt;

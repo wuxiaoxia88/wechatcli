@@ -1,6 +1,6 @@
 [package]
 name = "wx-cli"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 license = "Apache-2.0"
 [[bin]]
@@ -23,18 +23,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "=1.0.140"
 serde_yaml = "0.9"
 
-# SQLite + SQLCipher（在线打开加密 WeChat DB，避免全量解密）
+# SQLite + SQLCipher（media 子命令本地兼容路径）
 rusqlite = { version = "0.31", features = ["bundled-sqlcipher-vendored-openssl"] }
-
-# 加密
-aes = "0.8"
-cbc = { version = "0.1", features = ["alloc"] }
-hmac = "0.12"
-sha2 = "0.10"
-pbkdf2 = "0.12"
-
-# 解压
-zstd = "0.13"
 
 # 错误处理
 anyhow = "1"
@@ -45,15 +35,11 @@ chrono = { version = "0.4", features = ["serde"] }
 # 跨平台路径
 dirs = "5"
 
-# MD5 (联系人表名 Msg_<md5>)
-md5 = "0.7"
-
-# 附件 ID 编码（base64url）
-base64 = "0.22"
-
-# 正则表达式
-regex = "1"
-roxmltree = "0.20"
-
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+] }

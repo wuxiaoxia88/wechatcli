@@ -186,6 +186,7 @@ async fn messages_page_inner(
             .and_then(|s| s.to_str())
             .ok_or_else(|| crate::Error::new("internal", "分片名无效"))?
             .to_owned();
+        let id2u = conn.cached_id2u(rel);
         for table in tables {
             if !msg_table_re().is_match(&table) {
                 continue;
@@ -210,6 +211,7 @@ async fn messages_page_inner(
                 &table,
                 &username,
                 names,
+                &id2u,
                 keyword,
                 &opts,
                 cursor.as_ref(),
@@ -307,6 +309,7 @@ fn read_table(
     table: &str,
     username: &str,
     names: &Names,
+    id2u: &HashMap<i64, String>,
     keyword: Option<&str>,
     opts: &PageOptions<'_>,
     cursor: Option<&SortKey>,
@@ -347,7 +350,6 @@ fn read_table(
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query(values.as_slice())?;
     let mut out = Vec::new();
-    let id2u = load_id2u(conn, &format!("message/{shard}.db"));
     let search = keyword.map(|kw| (kw, kw.to_lowercase()));
     while let Some(row) = rows.next()? {
         let local_id: i64 = row.get(0)?;
@@ -397,7 +399,7 @@ fn read_table(
                 real_sender,
                 raw,
             },
-            &id2u,
+            id2u,
             meta,
         )?;
         for warning in &mut diagnostics.warnings {
@@ -590,12 +592,14 @@ pub async fn message_by_key(
             .await?
             .ok_or_else(|| crate::Error::new("db_open_failed", "分片不可用"))?
             .0;
+        let id2u = conn.cached_id2u(&rel);
         read_table(
             &conn,
             &key.shard,
             &key.table,
             &username,
             names,
+            &id2u,
             None,
             &PageOptions::default(),
             None,
@@ -948,6 +952,7 @@ mod tests {
                 None,
                 5,
                 0,
+                None,
                 None,
                 None,
                 false,

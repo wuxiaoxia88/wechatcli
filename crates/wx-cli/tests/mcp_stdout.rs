@@ -46,7 +46,7 @@ fn stdout_contains_only_json_rpc() {
     let _ = child.wait();
     let value: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
     assert_eq!(value["id"], 2);
-    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 11);
+    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 12);
     for line in rx.try_iter() {
         let v: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(v["jsonrpc"], "2.0");
@@ -154,7 +154,7 @@ fn early_requests_get_errors_and_connection_recovers() {
             .as_array()
             .unwrap()
             .len(),
-        11
+        12
     );
 }
 #[test]

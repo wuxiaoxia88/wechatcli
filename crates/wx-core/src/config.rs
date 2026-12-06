@@ -4,11 +4,18 @@ use std::path::{Path, PathBuf};
 
 /// 产品统一推荐：补齐/重提数据库密钥（含冷分片 hook）。
 /// 所有用户可见错误/警告应指向此命令，避免 `init --force` 与 `key extract` 分叉。
+#[cfg(not(target_os = "windows"))]
 pub const RECOMMENDED_KEY_EXTRACT: &str = "sudo wx key extract --hook-seconds 90";
+#[cfg(target_os = "windows")]
+pub const RECOMMENDED_KEY_EXTRACT: &str = "wx key extract";
 
 /// 带冷分片操作说明的完整提示（一行或多行均可嵌入）。
+#[cfg(not(target_os = "windows"))]
 pub const RECOMMENDED_KEY_EXTRACT_HINT: &str =
-    "sudo wx key extract --hook-seconds 90（已打开的数据库不会触发 hook；请在微信登录界面启动提取，再登录以捕获密钥）";
+    "sudo wx key extract --hook-seconds 90（macOS 官方微信无需原地重签名，可使用 scripts/macos-temp-extract.sh 隔离副本一次性取钥）";
+#[cfg(target_os = "windows")]
+pub const RECOMMENDED_KEY_EXTRACT_HINT: &str =
+    "请在管理员 PowerShell 中运行 wx key extract（Windows 无需修改或重签名微信安装文件）";
 
 #[cfg(test)]
 mod recommended_cmd_tests {
@@ -39,6 +46,8 @@ pub struct Config {
     pub sync: SyncConfig,
     #[serde(default)]
     pub asr: crate::voice::asr::Settings,
+    #[serde(default)]
+    pub ocr: crate::ocr::engine::Settings,
     pub db_dir: PathBuf,
     pub keys_file: PathBuf,
     #[serde(default)]
@@ -141,6 +150,12 @@ fn load_config_from(config_path: &Path) -> Result<Config> {
         .map(serde_json::from_value)
         .transpose()?
         .unwrap_or_default();
+    let ocr = raw
+        .get("ocr")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
     Ok(Config {
         mcp: raw
             .get("mcp")
@@ -149,6 +164,7 @@ fn load_config_from(config_path: &Path) -> Result<Config> {
             .transpose()?
             .unwrap_or_default(),
         asr,
+        ocr,
         key_paths,
         sync,
         wechat_version: raw

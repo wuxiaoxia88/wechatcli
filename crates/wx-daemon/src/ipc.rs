@@ -11,9 +11,15 @@ pub enum Request {
         chat: String,
         id: String,
     },
+    OcrRecognize {
+        chat: String,
+        id: String,
+    },
     SyncPull {
         #[serde(default)]
         transcribe: bool,
+        #[serde(default)]
+        ocr: bool,
         consumer: Option<String>,
         after: Option<String>,
         #[serde(default = "default_limit_100")]
@@ -55,6 +61,8 @@ pub enum Request {
     History {
         #[serde(default)]
         transcribe: bool,
+        #[serde(default)]
+        ocr: bool,
         chat: String,
         #[serde(default = "default_limit_50")]
         limit: usize,
@@ -214,6 +222,8 @@ pub enum Request {
         limit: usize,
         #[serde(default)]
         offset: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         since: Option<i64>,
         #[serde(skip_serializing_if = "Option::is_none")]

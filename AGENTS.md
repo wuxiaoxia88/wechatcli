@@ -23,10 +23,11 @@
 - 在 `docs/reports/Mx.md` 写报告：做了什么、如何验证、未完成项、遗留问题、需要用户操作的步骤。未验证的内容明确写“未验证”。
 - 不要 push。
 
-## M6 起的协作约定
+## M6–M10 协作约定
 
-仅支持 macOS（Apple Silicon；Intel 构建与语音原生库兼容性需本机验证）。
-所有 crate 统一版本 0.7.0；改版本运行 cargo update --workspace。
+支持 macOS（Apple Silicon；Intel 构建与原生库兼容性需本机验证）与 Windows（x86_64；Windows 真机需在 Windows 环境验证）。
+所有 crate 统一版本 0.8.0；改版本运行 cargo update --workspace。
+绝不对 macOS `/Applications/WeChat.app` 执行原地重签名，保留官方微信截图与系统权限。
 有私有 GitHub 远程 `wuxiaoxia88/wechatcli`；Codex 不提交、不 push，提交和推送由 Claude 在用户要求时执行。没有公开 release / npm 发布。refs/ 只读且不进入产物。
 Codex 分步实现，每步 cargo test，最终 fmt/clippy/test/release 并写报告；
 Claude 在本机执行安装、真实 Keychain/微信查询、MCP 与卸载验收。

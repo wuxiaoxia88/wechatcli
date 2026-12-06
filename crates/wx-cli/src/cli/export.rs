@@ -19,6 +19,7 @@ pub fn cmd_export(
 
     let req = Request::History {
         transcribe: false,
+        ocr: false,
         cursor: None,
         chat: chat.clone(),
         limit,

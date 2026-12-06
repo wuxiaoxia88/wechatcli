@@ -10,6 +10,8 @@ pub enum SyncCommand {
     Pull {
         #[arg(long)]
         transcribe: bool,
+        #[arg(long)]
+        ocr: bool,
         #[arg(long, required_unless_present = "after", conflicts_with = "after")]
         consumer: Option<String>,
         #[arg(long)]
@@ -52,6 +54,7 @@ pub fn run(command: SyncCommand) -> Result<()> {
     let (req, json) = match command {
         SyncCommand::Pull {
             transcribe,
+            ocr,
             consumer,
             after,
             limit,
@@ -59,6 +62,7 @@ pub fn run(command: SyncCommand) -> Result<()> {
         } => (
             Request::SyncPull {
                 transcribe,
+                ocr,
                 consumer,
                 after,
                 limit,

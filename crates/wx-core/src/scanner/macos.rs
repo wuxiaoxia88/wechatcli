@@ -322,7 +322,7 @@ fn process_access_error(
         hint.push_str("内存扫描需要 sudo：sudo wx key extract。");
     }
     match signature {
-        SignatureKind::HardenedRuntime => hint.push_str("检测到官方 Hardened Runtime 签名，需先由用户执行 sudo codesign --force --deep --sign - /Applications/WeChat.app，再重启微信。风险：重签会改变应用签名、可能使原授权失效，更新后可能需重做；wx 不会自动执行。"),
+        SignatureKind::HardenedRuntime => hint.push_str("检测到官方 Hardened Runtime 签名。切勿原地重签名 /Applications/WeChat.app（会破坏截图、自动更新和系统权限）。请运行 sh scripts/macos-temp-extract.sh --run 使用隔离临时副本完成一次性取钥（取完自动删除副本），日常始终使用未修改的官方微信。"),
         SignatureKind::AdHoc => hint.push_str("微信已是 ad-hoc 签名，不要重复重签。"),
         SignatureKind::Unknown => hint.push_str("签名未知，请先确认微信签名与进程访问权限。"),
     }
@@ -822,8 +822,11 @@ printf '%064d\n' 0 >&2
                 crate::Error::from_anyhow(&anyhow::Error::new(e).context("PRIVATE_ACCOUNT"));
             assert_eq!(public.code, "process_access_denied");
             let hint = public.hint.as_ref().unwrap();
-            assert!(hint.contains("sudo codesign --force --deep --sign - /Applications/WeChat.app"));
-            assert!(hint.contains("风险"));
+            assert!(hint.contains("macos-temp-extract.sh"));
+            assert!(hint.contains("切勿原地重签名"));
+            assert!(
+                !hint.contains("sudo codesign --force --deep --sign - /Applications/WeChat.app")
+            );
             if !root {
                 assert!(hint.contains("sudo wx key extract"));
             }

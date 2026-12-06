@@ -101,55 +101,34 @@ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc
 
 ---
 
-## 2. 系统权限与微信重签名（你在新 Mac 上做）
+## 2. 系统权限与零修改官方微信取钥（你在新 Mac 上做）
 
-推荐先在系统自带“终端”App 中运行恢复脚本（需要 `python3`，脚本可独立复制）：
-
-```bash
-sh scripts/wechat-after-upgrade.sh --check    # 默认只检查
-sh scripts/wechat-after-upgrade.sh --dry-run  # 查看命令，不执行
-sh scripts/wechat-after-upgrade.sh --fix      # 每步确认，可跳过；由你本人执行
-```
-
-`WX` 可覆盖默认的 `~/.local/bin/wx` 路径。脚本不自动取钥；TCC 无法读取时会明确提示。微信已由系统正常启动时，隔离标记和权限无需处理；未运行时先双击启动再检查。runtime 签名仍需重签名。SSH 中钥匙串访问失败不计入脚本退出状态，最终诊断请在本机终端进行。以下手动步骤保留作为备选。
+> **重要（v0.8.0 起）**：**绝不要对 `/Applications/WeChat.app` 原地执行 `codesign` 重签名！** 原地重签名会破坏微信官方签名，导致微信自带截图功能失效、双击闪退及 TCC 权限损坏。如果此前曾原地重签过，建议重新安装官方微信以恢复全部原生功能。
 
 ### 2.1 给“终端”开完全磁盘访问权限
 
 系统设置 → 隐私与安全性 → **完全磁盘访问权限** → 添加“终端”App → 完全退出终端（⌘Q）后重新打开。
 
-### 2.2 重签名微信（必须）
+### 2.2 通过隔离临时副本完成一次性取钥（官方微信全程不改）
 
-官网和 App Store 版的微信都是官方 Hardened Runtime 签名，wx 读不了它的进程。这种情况下，`wx init` 和 `wx key extract` 会在扫描开始前直接报 `process_access_denied`。检查方法：
-
-```bash
-codesign -dv /Applications/WeChat.app 2>&1 | grep -oE 'flags=0x[0-9a-f]+\([a-z,]*\)'
-```
-
-显示 `(runtime)` 就需要重签名；显示 `(adhoc)` 说明已经重签过。先 ⌘Q 完全退出微信，再执行：
+由于微信 4.x 数据库密钥持久有效，日常查询完全不需要附加微信进程。只需在首次部署（或新增冷分片）时使用隔离临时副本脚本取钥：
 
 ```bash
-sudo codesign --force --deep --sign - /Applications/WeChat.app
+# 先检查当前状态（只读，不修改任何文件）
+sh scripts/macos-temp-extract.sh --check
+# 预览全部步骤
+sh scripts/macos-temp-extract.sh --dry-run
+# 退出官方微信（⌘Q）后执行一次性取钥；退出时自动彻底删除临时副本
+sh scripts/macos-temp-extract.sh --run --hook-seconds 180
 ```
 
-重签名会替换官方签名，可能影响微信自动更新。要恢复官方签名，重新安装官方微信即可。不需要关闭 SIP。
+脚本仅将官方微信只读复制到 `/tmp/wechatcli-extract-XXXXXX` 临时目录，在临时副本内完成取钥后由 `trap` 自动删除，**绝不修改 `/Applications/WeChat.app`，也不执行 `tccutil reset`**。取钥完成后，正常双击打开原版官方微信即可使用截图和所有自带功能。
 
-### 2.3 修复“重签名后双击微信闪退”（必须）
+微信升级后先运行零修改检查（大多数升级不会更换既有密钥）：
 
-重签名后，系统不再把微信认作它自己数据目录的主人，访问自己的数据会被“App 数据保护”拒绝。表现是双击后没有任何反应，微信约 0.5 秒后自行退出。按顺序做两件事：
-
-1. **清除隔离标记**（只有用浏览器下载安装的微信才需要；做了也无害）。包内有只读文件和符号链接，直接用 `xattr -dr` 会中途失败，所以要用下面这条：
-   ```bash
-   A=/Applications/WeChat.app; L=$(mktemp); find $A -xattrname com.apple.quarantine ! -perm -u+w -print0 > $L; xargs -0 chmod u+w < $L; xattr -dr com.apple.quarantine $A; find $A -type l -xattrname com.apple.quarantine -exec xattr -s -d com.apple.quarantine {} +; xargs -0 chmod u-w < $L; rm -f $L
-   ```
-2. **重新登记微信的完全磁盘访问权限**：
-   ```bash
-   tccutil reset SystemPolicyAllFiles com.tencent.xinWeChat
-   ```
-   然后打开 系统设置 → 隐私与安全性 → 完全磁盘访问权限。如果列表里还有 WeChat，先选中并点“−”删掉；再点“+”，从“应用程序”里重新添加 WeChat，确认开关已打开。
-
-   **必须删掉再加**：旧条目登记的是腾讯官方签名，对重签名后的微信不生效；只打开开关没有用。
-
-验证：双击微信能正常打开。若仍打不开，可以先在终端用 `/Applications/WeChat.app/Contents/MacOS/WeChat &` 临时启动（这时权限算在终端头上），再回头检查第 2 步。
+```bash
+sh scripts/wechat-after-upgrade.sh --check
+```
 
 ---
 

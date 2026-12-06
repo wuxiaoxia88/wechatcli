@@ -29,14 +29,18 @@ params!(Sessions { limit: Option<usize>, include_folded: Option<bool> });
 params!(Contacts { query: Option<String>, limit: Option<usize> });
 params!(Chat { chat: String });
 params!(Limit { limit: Option<usize> });
-params!(Messages { chat: String, since: Option<String>, until: Option<String>, cursor: Option<String>, limit: Option<usize>, types: Option<Vec<String>>, transcribe: Option<bool> });
+params!(Messages { chat: String, since: Option<String>, until: Option<String>, cursor: Option<String>, limit: Option<usize>, types: Option<Vec<String>>, transcribe: Option<bool>, ocr: Option<bool> });
 params!(Search { keyword: String, chat: Option<String>, since: Option<String>, until: Option<String>, cursor: Option<String>, limit: Option<usize> });
-params!(Pull { consumer: String, limit: Option<usize>, transcribe: Option<bool> });
+params!(Pull { consumer: String, limit: Option<usize>, transcribe: Option<bool>, ocr: Option<bool> });
 params!(Ack {
     consumer: String,
     cursor: String
 });
 params!(Voice {
+    chat: String,
+    message: String
+});
+params!(ImageOcr {
     chat: String,
     message: String
 });
@@ -66,12 +70,13 @@ fn tools() -> Vec<Tool> {
     tool::<Contacts>("list_contacts", "按 query 查联系人；limit 默认50、最多200；无游标。"),
     tool::<Chat>("get_chat_members", "读取群成员；chat 接受 username 或名称，重名返回候选；无分页，超大小限制报错。"),
     tool::<Limit>("get_unread", "读取未读会话；limit 默认20、最多200；无游标。"),
-    tool::<Messages>("get_messages", "读取会话消息；时间为本地日期/时间字符串；limit 默认50、最多200；原样传回 next_cursor 翻页；types 当前最多一种，可 transcribe 离线转写。"),
+    tool::<Messages>("get_messages", "读取会话消息；时间为本地日期/时间字符串；limit 默认50、最多200；原样传回 next_cursor 翻页；types 当前最多一种，可 transcribe 离线语音转写或 ocr 离线图片识别。"),
     tool::<Search>("search_messages", "搜索消息，可限定 chat 和时间；limit 默认20、最多200；原样传回 next_cursor 翻页。"),
-    tool::<Pull>("sync_pull", "按独立 consumer 拉取增量；limit 默认100、最多200；处理成功后 sync_ack next_cursor，未确认可重拉；可转写。"),
+    tool::<Pull>("sync_pull", "按独立 consumer 拉取增量；limit 默认100、最多200；处理成功后 sync_ack next_cursor，未确认可重拉；可 transcribe/ocr。"),
     tool::<Ack>("sync_ack", "确认 consumer 已处理的 next_cursor；仅改变本程序消费位置，幂等；无分页。"),
     tool::<Empty>("sync_status", "读取同步状态、消费者位置和完整性；无分页。"),
     tool::<Voice>("transcribe_voice", "离线转写单条语音，message 为完整 msg_key 或 server_id；chat 接受名称或 username；无分页，需安装模型。"),
+    tool::<ImageOcr>("ocr_image", "离线识别单条图片文字（PaddleOCR），message 为完整 msg_key 或 attachment_id；chat 接受名称或 username；无分页，需安装 OCR 模型。"),
 ]
 }
 fn parse<T: serde::de::DeserializeOwned>(v: Value) -> anyhow::Result<T> {
@@ -134,7 +139,7 @@ impl Server {
                     .map(|s| crate::cli::history::parse_msg_type_required(s))
                     .transpose()
                     .map_err(|_| Error::new("invalid_argument", "未知消息类型"))?;
-                json!({"cmd":"history","chat":p.chat,"since":time(p.since,false)?,"until":time(p.until,true)?,"cursor":p.cursor,"limit":self.limit(p.limit,50)?,"msg_type":kind,"transcribe":p.transcribe.unwrap_or(false)})
+                json!({"cmd":"history","chat":p.chat,"since":time(p.since,false)?,"until":time(p.until,true)?,"cursor":p.cursor,"limit":self.limit(p.limit,50)?,"msg_type":kind,"transcribe":p.transcribe.unwrap_or(false),"ocr":p.ocr.unwrap_or(false)})
             }
             "search_messages" => {
                 let p: Search = parse(args)?;
@@ -142,7 +147,7 @@ impl Server {
             }
             "sync_pull" => {
                 let p: Pull = parse(args)?;
-                json!({"cmd":"sync_pull","consumer":p.consumer,"limit":self.limit(p.limit,100)?,"transcribe":p.transcribe.unwrap_or(false)})
+                json!({"cmd":"sync_pull","consumer":p.consumer,"limit":self.limit(p.limit,100)?,"transcribe":p.transcribe.unwrap_or(false),"ocr":p.ocr.unwrap_or(false)})
             }
             "sync_ack" => {
                 let p: Ack = parse(args)?;
@@ -151,6 +156,10 @@ impl Server {
             "transcribe_voice" => {
                 let p: Voice = parse(args)?;
                 json!({"cmd":"transcribe_voice","chat":p.chat,"id":p.message})
+            }
+            "ocr_image" => {
+                let p: ImageOcr = parse(args)?;
+                json!({"cmd":"ocr_recognize","chat":p.chat,"id":p.message})
             }
             _ => return Err(Error::new("invalid_argument", "未知工具").into()),
         };
@@ -195,7 +204,8 @@ impl Server {
             let chat = match &req {
                 Request::History { chat, .. }
                 | Request::Members { chat }
-                | Request::TranscribeVoice { chat, .. } => Some(chat.clone()),
+                | Request::TranscribeVoice { chat, .. }
+                | Request::OcrRecognize { chat, .. } => Some(chat.clone()),
                 Request::Search { chats: Some(c), .. } => c.first().cloned(),
                 _ => None,
             };
@@ -428,7 +438,7 @@ mod tests {
         let task = tokio::spawn(async { mock().serve(a).await.unwrap().waiting().await.unwrap() });
         let client = ().serve(b).await.unwrap();
         let listed = client.list_all_tools().await.unwrap();
-        assert_eq!(listed.len(), 11);
+        assert_eq!(listed.len(), 12);
         let cases = [
             ("wx_status", json!({})),
             ("sync_status", json!({})),
@@ -446,6 +456,10 @@ mod tests {
             (
                 "transcribe_voice",
                 json!({"chat":"synthetic","message":"42"}),
+            ),
+            (
+                "ocr_image",
+                json!({"chat":"synthetic","message":"synthetic_att"}),
             ),
         ];
         for (name, args) in cases {

@@ -7,6 +7,7 @@ pub const DATA_LIMIT: u64 = 200 * 1024 * 1024;
 const ALLOWED: &[&str] = &[
     "config.json",
     "pending_keys.json",
+    "keys.dpapi",
     "state.db",
     "state.db-wal",
     "state.db-shm",
@@ -92,6 +93,8 @@ pub fn ensure_capacity(root: &Path, incoming: u64) -> Result<()> {
     bail!("data quota exceeded; remove old logs and retry")
 }
 pub fn atomic_write(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let parent = path.parent().unwrap_or(Path::new("."));
     let bytes = bytes.as_ref();
     if std::fs::read(path).ok().as_deref() == Some(bytes) {
@@ -101,7 +104,9 @@ pub fn atomic_write(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
     if parent == crate::config::cli_dir() {
         ensure_capacity(parent, bytes.len() as u64)?;
     }
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
+    let mut created = false;
     let result = (|| -> Result<()> {
         use std::io::Write;
         let mut opts = std::fs::OpenOptions::new();
@@ -112,15 +117,53 @@ pub fn atomic_write(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
             opts.mode(0o600);
         }
         let mut f = opts.open(&tmp)?;
+        created = true;
         f.write_all(bytes)?;
         f.sync_all()?;
-        std::fs::rename(&tmp, path)?;
+        drop(f);
+        replace_file(&tmp, path)?;
         Ok(())
     })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(tmp);
+    if result.is_err() && created {
+        let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+pub(crate) fn replace_file(from: &Path, to: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        // Windows `std::fs::rename` fails if destination exists on older toolchains / locks;
+        // MoveFileExW(MOVEFILE_REPLACE_EXISTING) replaces atomically on NTFS.
+        use std::os::windows::ffi::OsStrExt;
+        let src: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+        let dst: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        extern "system" {
+            fn MoveFileExW(
+                lpExistingFileName: *const u16,
+                lpNewFileName: *const u16,
+                dwFlags: u32,
+            ) -> i32;
+        }
+        let ok = unsafe {
+            MoveFileExW(
+                src.as_ptr(),
+                dst.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(from, to)?;
+        Ok(())
+    }
 }
 pub fn rotate(path: &Path, incoming: u64) -> Result<()> {
     if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) + incoming <= LOG_LIMIT {
@@ -245,5 +288,31 @@ mod log_tests {
             "daemon 预热完成，3 个消息分片，耗时 120ms；路径 [redacted]"
         );
         assert_eq!(redact(&anyhow::anyhow!("synthetic secret")), "[redacted]");
+    }
+
+    #[test]
+    fn concurrent_atomic_writes_leave_no_temp_files() {
+        let fixture = crate::testutil::Fixture::new();
+        let target = fixture.root.join("concurrent.json");
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let target = target.clone();
+                std::thread::spawn(move || {
+                    for j in 0..5 {
+                        super::atomic_write(&target, format!("{{\"t\":{i},\"n\":{j}}}")).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert!(target.exists());
+        let leftovers: Vec<_> = std::fs::read_dir(&fixture.root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
     }
 }

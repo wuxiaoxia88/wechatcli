@@ -148,7 +148,7 @@ fn warn_unknown_shards(db_dir: &std::path::Path, all_keys: &HashMap<String, Stri
     );
 }
 
-/// 设置信号处理（Unix: SIGTERM/SIGINT）
+/// 设置信号处理（Unix: SIGTERM/SIGINT；Windows: Ctrl-C）
 async fn setup_signal_handler() {
     #[cfg(unix)]
     tokio::spawn(async move {
@@ -163,6 +163,16 @@ async fn setup_signal_handler() {
             crate::event!("[sync] shutdown checkpoint failed");
         }
         cleanup_and_exit();
+    });
+    #[cfg(windows)]
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            if server::checkpoint_sync().await.is_err() {
+                crate::event!("[sync] shutdown checkpoint failed");
+            }
+            cleanup_ipc_files();
+            std::process::exit(0);
+        }
     });
 }
 

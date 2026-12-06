@@ -1,17 +1,18 @@
 # wechatcli 架构与里程碑
 
-状态：M0–M5b 已完成；M6 实现完成，本机安装与端到端验收待 Claude 执行（2026-11-12）。依据见 `docs/research/wx-cli-again.md`、`docs/research/chatme.md`。
+状态：M0–M6k（v0.7.0）已完成并通过本机端到端验收；正在推进 **v0.8.0（M7–M10）** 全面升级：性能与资源治理、Windows 全面支持、PaddleOCR 离线图片识别（方案 A）、以及 macOS 零修改官方微信取钥方案。依据见 `docs/research/wx-cli-again.md`、`docs/research/chatme.md`。
 
 ## 1. 目标
 
-在 macOS（Apple Silicon，微信 4.x）上提供一个独立的单二进制服务 `wx`，让任意 AI Agent 通过 **CLI** 或 **MCP (stdio)** 读取本机微信数据：
+在 **macOS（Apple Silicon，微信 4.x）** 与 **Windows（x86_64，微信 4.x）** 上提供一个独立的单二进制服务 `wx`，让任意 AI Agent 通过 **CLI** 或 **MCP (stdio)** 读取本机微信数据：
 
 1. 解密读取：会话、联系人、群、消息（含引用/链接/文件/系统消息的结构化解析）。
 2. 增量同步：可断点续传、不丢不重（至少一次 + 稳定消息键去重）。
 3. 语音转文字：本地 SenseVoice，完全离线。
-4. 磁盘占用有硬上界，空闲时零写入。
+4. 图片文字识别（OCR，v0.8 新增）：本地 PaddleOCR（PP-OCRv4/v5 ONNX，`ort` 动态加载方案 A），完全离线、全程内存解密与识别。
+5. 磁盘占用有硬上界，空闲时零写入；macOS 不原地修改或重签名 `/Applications/WeChat.app`。
 
-不做：HTTP API、launchd 常驻、Webhook、Windows/Linux 适配、微信 3.x、发消息。
+不做：HTTP API、launchd/Windows Service 常驻、Webhook、Linux 适配、微信 3.x、发消息。
 
 ## 2. 基座决策
 
@@ -30,8 +31,8 @@
 | D3 | 配额：`logs/` ≤ 20MB（按大小轮转）；`state.db` 中同步日志有行数上限（默认 50 万行，约 30MB）；转写结果只存文本；`models/` 一次性约 230MB。除模型外总占用默认上限 200MB，超限时先回收再拒绝写入。 | 配额单测 |
 | D4 | 空闲（微信无新消息）时不写磁盘；每条新消息的写入量与消息数成正比，与数据库大小无关。 | 压测脚本统计写入字节 |
 | D5 | 不向微信数据目录写入任何业务文件。SQLite 只读打开 WAL 库时可能生成的 `-shm` 是唯一例外，M0 必须实测并记录。 | M0 报告 |
-| D6 | 音频解码与转写全程在内存完成，不落 PCM/WAV/MP3 中间文件。 | 代码审查 + 测试 |
-| S1 | 密钥存 macOS Keychain，不落明文文件；日志不含消息正文和密钥。 | grep + 测试 |
+| D6 | 音频解码/语音转写与图片 `.dat` 解密/OCR 推理全程在内存完成，不落 PCM/WAV/MP3 或明文 PNG/JPG 中间文件。 | 代码审查 + 测试 |
+| S1 | 密钥存系统安全存储（macOS Keychain / Windows DPAPI 保护凭据），不落长期明文文件；日志不含消息正文和密钥。 | grep + 测试 |
 | S2 | 错误不得降级为“成功的空结果”；部分失败必须在响应 `meta` 中标出。 | 单测 |
 
 ## 4. 模块划分
@@ -179,4 +180,60 @@ wx daemon {status,stop,logs}
   后台禁止交互，普通终端 wx keychain authorize 可授权。
 - sherpa-onnx 2.0.1 默认静态链接，SILK、PCM、ASR 全程内存。
   模型独立安装，FunASR 模型许可；Intel macOS 仍需独立本机验证。
-- 无远程 release/npm 发布；仅本地源码安装。版本统一 0.7.0。
+- 无远程 release/npm 发布；仅本地源码安装。v0.7.0 已完成验收。
+
+## 11. v0.8.0 升级架构与里程碑（M7–M10）
+
+### 11.1 M7：性能、功能与资源占用优化
+
+1. **连接租借消重**：重构 `DbCache::open_query_conn`，消除 `get()` 内部预 `open()` 后再次 `open()` 的双次 `stat` 与锁开销，支持单次租借与按分片复用 `Name2Id` 映射缓存。
+2. **搜索性能治理**：
+   - 在 `query::page` 中按分片级只读一次 `Name2Id`，避免同一分片下数百张 `Msg_*` 表重复加载。
+   - 对带时间/类型过滤及全局关键词搜索做分片与表级元信息预剪枝，并评估优先利用 `message_fts.db`（存在且有密钥时缩小候选表集合，缺失或失败时无缝回退全表扫描，保持 S2 完整性语义）。
+3. **Daemon 同步与原子性优化**：
+   - `Sync` 在内存中缓存已持久化分片列表与表高水位快照，避免空闲轮询反复查询 `state.db`。
+   - `Sync::baseline` 先在隔离状态/事务边界完成采集校验或提供失败恢复，避免采集失败导致旧游标不可逆损坏。
+4. **推理资源复用（ASR & OCR 通用）**：
+   - `voice::service::Service` 复用持久 `state.db` 连接（而非每条转写开关一次连接），并引入按 key 的并发合并（singleflight），防止并发请求对同一条语音重复解码与推理。
+5. **契约与依赖清理**：
+   - 清理 `crates/wx-cli/Cargo.toml` 中 M1 拆分遗留的 10 个未直接使用的 crate 依赖。
+   - 为 `attachments` 补齐稳定不透明游标分页（兼容旧 `offset` 参数）。
+
+### 11.2 M8：Windows 全面支持
+
+1. **密钥存储（S1）**：`wx-core::keystore` 在 Windows 下实现基于 **DPAPI（`CryptProtectData` / `CryptUnprotectData`）** 的当前用户密钥库（加密密文存入 `~/.wechatcli/keys.dpapi`，仅当前 Windows 登录用户可解密，受白名单允许），保持 `KeyStore` trait 统一接口。
+2. **Windows 微信 4.x 取钥器**：升级 `scanner::windows`，除传统 `x'<key><salt>'` 扫描外，补齐与 macOS 对齐的 **salt 相邻 32-byte raw key 堆扫描**、已有密钥合并与结构化错误码；Windows 无需重签名或修改微信安装包。
+3. **跨平台进程锁、IPC 与文件语义**：
+   - `daemon_start` 在 Windows 上通过 Named Mutex / LockFileEx 实现单实例启动预留，配合 `CREATE_NO_WINDOW` 拉起后台 daemon，接入已有 Windows Named Pipe（`\\.\pipe\wechatcli-...`）IPC。
+   - `cache.rs` 与 `sync.rs` 替换 Unix 专属 `MetadataExt::ino()` / `mtime_nsec()`，采用跨平台文件指纹（Windows 使用文件大小 + 创建/修改纳秒时间与文件索引/体积组合）；`disk::atomic_write` 在 Windows 上使用 `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` 或安全替换并避免同进程临时文件名冲突。
+   - `config.rs` 完善 Windows `%APPDATA%\Tencent\xwechat\config\*.ini` 及 `%USERPROFILE%\Documents\xwechat_files` 数据目录自动探测。
+4. **构建与脚本**：新增 `scripts/install.ps1`、`scripts/uninstall.ps1` 及 `windows-sys` 最小特性依赖，确保 Windows 条件编译与跨平台单测完整。
+
+### 11.3 M9：PaddleOCR 离线图片识别服务（方案 A）
+
+1. **架构选型（方案 A）**：
+   - 使用 Rust `ort`（开启 `load-dynamic` 特性，**不静态链接 ONNX Runtime**，彻底避免与 `sherpa-onnx` 静态内置 `libonnxruntime` 发生符号冲突）。
+   - `wx ocr install` 按需下载并校验 **PP-OCRv4/v5 ONNX 模型**（`det.onnx`、`rec.onnx`、可选 `cls.onnx`、字符字典 `ppocr_keys_v1.txt`）及对应平台的 `onnxruntime` 动态库（macOS `.dylib` / Windows `.dll`）到 `~/.wechatcli/models/ocr/`。
+2. **全内存流水线（遵守 D1/D6）**：
+   - 复用 `attachment::resolver` + `attachment::decoder` 直接将加密 `.dat` 在内存中解密为原始图片字节（JPEG/PNG/WEBP/GIF/BMP），经 `image` crate 解码为 RGB 像素缓冲，全程不落盘明文图片。
+   - 推理管线：DBNet 文本检测（缩放归一化 → 概率图阈值化 → 连通域/外接框提取与扩张）→ 按阅读顺序排序裁切与透视/缩放归一化 → SVTR 文本识别 + CTC 贪心解码（映射词典）。
+   - 有界异步队列 + 空闲超时自动释放模型内存（`idle_seconds`）+ 同键并发合并（singleflight）。
+3. **缓存与接口**：
+   - `state.db` 升级至 **schema v4**，新增 `ocr_result(account_id, image_md5, model_id, text, boxes_json, avg_confidence, created_at)` 表，仅存识别文本与轻量元数据。
+   - CLI：`wx ocr install | status`、`wx ocr recognize <chat> <msg_key|attachment_id>`、`wx history/sync pull --ocr`。
+   - MCP：新增 `ocr_image` 工具（共 12 个工具），`get_messages` / `sync_pull` 支持可选 `ocr: true`。
+
+### 11.4 M10：macOS 零修改官方微信取钥与 v0.8 收口
+
+1. **绝不原地修改 `/Applications/WeChat.app`**：
+   - 严禁脚本或文档默认对 `/Applications/WeChat.app` 执行原地 `codesign`，保护微信官方签名、截图功能、自动更新与 TCC 权限。
+   - 新增隔离临时副本辅助脚本 `scripts/macos-temp-extract.sh`：仅在用户明确确认下将微信复制到临时隔离目录，对临时副本完成一次性取钥后，通过 `trap` 自动彻底删除临时副本，官方 `/Applications/WeChat.app` 全程只读不改。
+   - 更新 `scripts/wechat-after-upgrade.sh`、`scanner/macos.rs` 错误提示、[deploy-new-mac.md](deploy-new-mac.md)、[README.md](README.md)、[AGENT_GUIDE.md](AGENT_GUIDE.md) 与 [SKILL.md](SKILL.md)。
+2. **版本与收口**：workspace 版本统一升级至 `0.8.0`，更新 JSON Schema 快照与 `THIRD_PARTY_NOTICES.md`，完成全量 `fmt` / `clippy` / `test` / Python 与 Shell 测试验收。
+
+| 里程碑 | 内容 | 状态 |
+|---|---|---|
+| **M7** | 性能、连接租借、搜索加速、Sync 读放大与 baseline 原子性、ASR singleflight、attachments 游标、冗余依赖清理 | 已完成 |
+| **M8** | Windows 全面支持（DPAPI keystore、4.x salt-adjacent 扫描、Windows daemon/IPC/文件原子写、PowerShell 脚本） | 已实现（Windows 真机运行待 Windows 环境验收） |
+| **M9** | PaddleOCR 离线图片识别（方案 A：`ort` `load-dynamic`、PP-OCRv4/v5、全内存解密、state.db v4 缓存、CLI + MCP） | 已实现（真实 ONNX 模型下载与识别待本机联网验收） |
+| **M10** | macOS 零修改官方微信取钥（临时副本脚本、移除原地重签名引导）、v0.8.0 文档/Schema 收口与全量验证 | 已完成 |

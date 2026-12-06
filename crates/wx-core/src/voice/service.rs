@@ -10,7 +10,11 @@ use crate::{
 };
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension};
-use std::path::PathBuf;
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Transcription {
     #[serde(flatten)]
@@ -22,22 +26,98 @@ pub struct Service {
     pub queue: Queue,
     pub state_path: PathBuf,
     pub account: String,
+    state: Mutex<Option<State>>,
+    in_flight: tokio::sync::Mutex<HashMap<i64, Arc<tokio::sync::Notify>>>,
+}
+struct InFlightGuard<'a> {
+    service: &'a Service,
+    server_id: i64,
+    notify: Arc<tokio::sync::Notify>,
+}
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.service.in_flight.try_lock() {
+            map.remove(&self.server_id);
+        }
+        self.notify.notify_waiters();
+    }
 }
 impl Service {
+    pub fn new(queue: Queue, state_path: PathBuf, account: String) -> Self {
+        Self {
+            queue,
+            state_path,
+            account,
+            state: Mutex::new(None),
+            in_flight: tokio::sync::Mutex::new(HashMap::new()),
+        }
+    }
+    fn lookup_cached(&self, server_id: i64) -> Result<Option<Transcription>> {
+        let mut guard = self.state.lock().unwrap();
+        if guard.is_none() {
+            *guard = Some(State::open(&self.state_path, &self.account)?);
+        }
+        let state = guard.as_ref().unwrap();
+        Ok(state
+            .conn
+            .query_row(
+                "SELECT text,lang,duration_ms FROM transcript WHERE account_id=?1 AND server_id=?2 AND model_id=?3",
+                params![self.account, server_id, models::MODEL_ID],
+                |r| {
+                    Ok(Transcription {
+                        transcript: Transcript {
+                            text: r.get(0)?,
+                            lang: r.get(1)?,
+                            model_id: models::MODEL_ID.into(),
+                            elapsed_ms: 0,
+                        },
+                        duration_ms: r.get(2)?,
+                        cached: true,
+                    })
+                },
+            )
+            .optional()?)
+    }
     pub async fn transcribe(&self, db: &DbCache, server_id: i64) -> Result<Transcription> {
-        let state = State::open(&self.state_path, &self.account)?;
-        if let Some(cached)=state.conn.query_row("SELECT text,lang,duration_ms FROM transcript WHERE account_id=?1 AND server_id=?2 AND model_id=?3", params![self.account,server_id,models::MODEL_ID],|r|Ok(Transcription{transcript:Transcript{text:r.get(0)?,lang:r.get(1)?,model_id:models::MODEL_ID.into(),elapsed_ms:0},duration_ms:r.get(2)?,cached:true})).optional()? {return Ok(cached);}
-        drop(state);
-        let bytes = read_voice(db, server_id).await?;
-        let audio = decode::decode(&bytes)?;
-        let duration_ms = audio.duration_ms;
-        let transcript = self.queue.transcribe(audio).await?;
-        self.store(server_id, &transcript, duration_ms)?;
-        Ok(Transcription {
-            transcript,
-            duration_ms,
-            cached: false,
-        })
+        loop {
+            if let Some(cached) = self.lookup_cached(server_id)? {
+                return Ok(cached);
+            }
+            let waiter = {
+                let mut map = self.in_flight.lock().await;
+                if let Some(cached) = self.lookup_cached(server_id)? {
+                    return Ok(cached);
+                }
+                if let Some(existing) = map.get(&server_id) {
+                    Some(Arc::clone(existing))
+                } else {
+                    let notify = Arc::new(tokio::sync::Notify::new());
+                    map.insert(server_id, Arc::clone(&notify));
+                    drop(map);
+                    let _guard = InFlightGuard {
+                        service: self,
+                        server_id,
+                        notify,
+                    };
+                    let bytes = read_voice(db, server_id).await?;
+                    let audio = decode::decode(&bytes)?;
+                    let duration_ms = audio.duration_ms;
+                    let transcript = self.queue.transcribe(audio).await?;
+                    self.store(server_id, &transcript, duration_ms)?;
+                    let mut map = self.in_flight.lock().await;
+                    map.remove(&server_id);
+                    drop(map);
+                    return Ok(Transcription {
+                        transcript,
+                        duration_ms,
+                        cached: false,
+                    });
+                }
+            };
+            if let Some(notify) = waiter {
+                notify.notified().await;
+            }
+        }
     }
     fn store(&self, server_id: i64, transcript: &Transcript, duration_ms: i64) -> Result<()> {
         let root = self
@@ -45,7 +125,11 @@ impl Service {
             .parent()
             .ok_or_else(|| Error::new("asr_invalid_config", "state.db 路径无效"))?;
         crate::disk::ensure_capacity(root, transcript.text.len() as u64 + 65536)?;
-        let state = State::open(&self.state_path, &self.account)?;
+        let mut guard = self.state.lock().unwrap();
+        if guard.is_none() {
+            *guard = Some(State::open(&self.state_path, &self.account)?);
+        }
+        let state = guard.as_ref().unwrap();
         state.conn.execute("INSERT INTO transcript VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(account_id,server_id,model_id) DO NOTHING",params![self.account,server_id,transcript.model_id,transcript.text,transcript.lang,duration_ms,chrono::Utc::now().timestamp()])?;
         Ok(())
     }
@@ -184,11 +268,11 @@ mod tests {
     #[tokio::test]
     async fn cache_is_account_and_model_scoped() {
         let f = crate::testutil::Fixture::new();
-        let service = Service {
-            queue: Queue::new(f.root.join("models"), Default::default()).unwrap(),
-            state_path: f.root.join("state.db"),
-            account: "synthetic-account".into(),
-        };
+        let service = Service::new(
+            Queue::new(f.root.join("models"), Default::default()).unwrap(),
+            f.root.join("state.db"),
+            "synthetic-account".into(),
+        );
         service
             .store(
                 42,

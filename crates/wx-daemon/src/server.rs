@@ -14,6 +14,7 @@ use super::query::Names;
 use crate::ipc::{Request, Response};
 
 static VOICE: std::sync::OnceLock<wx_core::voice::service::Service> = std::sync::OnceLock::new();
+static OCR: std::sync::OnceLock<wx_core::ocr::service::Service> = std::sync::OnceLock::new();
 static SYNC: std::sync::OnceLock<tokio::sync::Mutex<wx_core::sync::Sync>> =
     std::sync::OnceLock::new();
 pub async fn start_sync(db: Arc<DbCache>) -> Result<()> {
@@ -24,15 +25,18 @@ pub async fn start_sync(db: Arc<DbCache>) -> Result<()> {
     let mut engine = wx_core::sync::Sync::new(state);
     let cfg = crate::config::load_config()?;
     VOICE
-        .set(wx_core::voice::service::Service {
-            queue: wx_core::voice::asr::Queue::new(
-                crate::config::cli_dir().join("models"),
-                cfg.asr,
-            )?,
-            state_path: crate::config::cli_dir().join("state.db"),
-            account: wx_core::keystore::account_hash(db.db_dir()),
-        })
+        .set(wx_core::voice::service::Service::new(
+            wx_core::voice::asr::Queue::new(crate::config::cli_dir().join("models"), cfg.asr)?,
+            crate::config::cli_dir().join("state.db"),
+            wx_core::keystore::account_hash(db.db_dir()),
+        ))
         .map_err(|_| anyhow::anyhow!("voice already initialized"))?;
+    OCR.set(wx_core::ocr::service::Service::new(
+        wx_core::ocr::engine::Queue::new(crate::config::cli_dir().join("models"), cfg.ocr)?,
+        crate::config::cli_dir().join("state.db"),
+        wx_core::keystore::account_hash(db.db_dir()),
+    ))
+    .map_err(|_| anyhow::anyhow!("ocr already initialized"))?;
     let settings = cfg.sync;
     engine.journal_limit = settings.journal_limit;
     engine.tail_limit = settings.tail_rows;
@@ -121,20 +125,23 @@ async fn handle_connection_unix(
         }
     };
 
-    // Dropping the dispatch future cancels queued voice jobs when a client exits.
-    let voice_request = matches!(
+    // Dropping the dispatch future cancels queued voice/OCR jobs when a client exits.
+    let cancelable_request = matches!(
         &req,
         Request::TranscribeVoice { .. }
+            | Request::OcrRecognize { .. }
             | Request::History {
                 transcribe: true,
                 ..
             }
+            | Request::History { ocr: true, .. }
             | Request::SyncPull {
                 transcribe: true,
                 ..
             }
+            | Request::SyncPull { ocr: true, .. }
     );
-    let resp = if voice_request {
+    let resp = if cancelable_request {
         tokio::select! {
             response = dispatch(req, &db, &names) => response,
             _ = lines.next_line() => return Ok(()),
@@ -147,27 +154,29 @@ async fn handle_connection_unix(
 }
 
 #[cfg(windows)]
+const WINDOWS_PIPE_NAME: &str = r"\\.\pipe\wx-cli-daemon";
+
+#[cfg(windows)]
 async fn serve_windows(
     db: Arc<DbCache>,
     names: Arc<tokio::sync::RwLock<Arc<Names>>>,
 ) -> Result<()> {
-    use interprocess::local_socket::{tokio::prelude::*, GenericNamespaced, ListenerOptions};
+    use tokio::net::windows::named_pipe::ServerOptions;
 
-    // interprocess 的 GenericNamespaced 在 Windows 上会自动拼接 `\\.\pipe\` 前缀，
-    // 这里必须传相对名；client 端用 `\\.\pipe\wx-cli-daemon` 直接打开可以对上
-    let name = "wx-cli-daemon".to_ns_name::<GenericNamespaced>()?;
-    let opts = ListenerOptions::new().name(name);
-    let listener = opts.create_tokio()?;
-
-    crate::event!("[server] 监听 \\\\.\\pipe\\wx-cli-daemon");
+    let mut server = ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(WINDOWS_PIPE_NAME)?;
+    crate::event!("[server] 监听 {}", WINDOWS_PIPE_NAME);
 
     loop {
-        let conn = listener.accept().await?;
+        server.connect().await?;
+        let connected = server;
+        server = ServerOptions::new().create(WINDOWS_PIPE_NAME)?;
+
         let db2 = Arc::clone(&db);
         let names2 = Arc::clone(&names);
-
         tokio::spawn(async move {
-            if let Err(e) = handle_connection_windows(conn, db2, names2).await {
+            if let Err(e) = handle_connection_windows(connected, db2, names2).await {
                 crate::event!("[server] 连接处理错误: {}", e);
             }
         });
@@ -176,7 +185,7 @@ async fn serve_windows(
 
 #[cfg(windows)]
 async fn handle_connection_windows(
-    conn: interprocess::local_socket::tokio::Stream,
+    conn: tokio::net::windows::named_pipe::NamedPipeServer,
     db: Arc<DbCache>,
     names: Arc<tokio::sync::RwLock<Arc<Names>>>,
 ) -> Result<()> {
@@ -197,20 +206,23 @@ async fn handle_connection_windows(
         }
     };
 
-    // Dropping the dispatch future cancels queued voice jobs when a client exits.
-    let voice_request = matches!(
+    // Dropping the dispatch future cancels queued voice/OCR jobs when a client exits.
+    let cancelable_request = matches!(
         &req,
         Request::TranscribeVoice { .. }
+            | Request::OcrRecognize { .. }
             | Request::History {
                 transcribe: true,
                 ..
             }
+            | Request::History { ocr: true, .. }
             | Request::SyncPull {
                 transcribe: true,
                 ..
             }
+            | Request::SyncPull { ocr: true, .. }
     );
-    let resp = if voice_request {
+    let resp = if cancelable_request {
         tokio::select! {
             response = dispatch(req, &db, &names) => response,
             _ = lines.next_line() => return Ok(()),
@@ -233,6 +245,10 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
             ..
         }
     );
+    let ocr = matches!(
+        &req,
+        Request::History { ocr: true, .. } | Request::SyncPull { ocr: true, .. }
+    );
     if let Request::TranscribeVoice { chat, id } = &req {
         let result: Result<serde_json::Value> = async {
             let service = VOICE
@@ -249,11 +265,36 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
             Err(e) => Response::from_error(&e),
         };
     }
+    if let Request::OcrRecognize { chat, id } = &req {
+        let result: Result<serde_json::Value> = async {
+            let service = OCR
+                .get()
+                .ok_or_else(|| anyhow::anyhow!("ocr unavailable"))?;
+            let names = names.read().await.clone();
+            let attachment_id = wx_core::ocr::service::resolve(db, &names, chat, id).await?;
+            let result = service.recognize_attachment(db, &attachment_id).await?;
+            Ok(serde_json::json!({"data":[result],"meta":wx_core::model::Meta::default()}))
+        }
+        .await;
+        return match result {
+            Ok(v) => Response::ok(v),
+            Err(e) => Response::from_error(&e),
+        };
+    }
     let mut response = dispatch_query(req, db, names).await;
     if transcribe && response.ok {
         let result = match VOICE.get() {
             Some(service) => service.enrich_response(db, &mut response.data).await,
             None => Err(anyhow::anyhow!("voice unavailable")),
+        };
+        if let Err(e) = result {
+            return Response::from_error(&e);
+        }
+    }
+    if ocr && response.ok {
+        let result = match OCR.get() {
+            Some(service) => service.enrich_response(db, &mut response.data).await,
+            None => Err(anyhow::anyhow!("ocr unavailable")),
         };
         if let Err(e) = result {
             return Response::from_error(&e);
@@ -372,7 +413,7 @@ async fn dispatch_query(
         | SyncBaseline { .. } => {
             unreachable!()
         }
-        TranscribeVoice { .. } => unreachable!(),
+        TranscribeVoice { .. } | OcrRecognize { .. } => unreachable!(),
         ResolveChat { chat } => match query::resolve_username(db, &chat, &names_arc).await {
             Ok(Some(username)) => Response::ok(
                 serde_json::json!({"data":[{"username":username}],"meta":wx_core::model::Meta::default(),"next_cursor":null}),
@@ -624,6 +665,7 @@ async fn dispatch_query(
             kinds,
             limit,
             offset,
+            cursor,
             since,
             until,
             with_meta,
@@ -636,6 +678,7 @@ async fn dispatch_query(
                 kinds,
                 limit,
                 offset,
+                cursor.as_deref(),
                 since,
                 until,
                 with_meta,

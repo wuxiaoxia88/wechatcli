@@ -10,13 +10,23 @@ pub struct State {
 }
 impl State {
     pub fn open(path: &Path, account: &str) -> Result<Self> {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(path)?;
-        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(path)?;
+            std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?;
+        }
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(
@@ -158,10 +168,10 @@ COMMIT;";
 
 fn migrate(conn: &Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version > 3 {
+    if version > 4 {
         bail!("unsupported state schema version");
     }
-    if version == 3 {
+    if version == 4 {
         return Ok(());
     }
     if version == 0 {
@@ -170,7 +180,12 @@ fn migrate(conn: &Connection) -> Result<()> {
     if version < 2 {
         migrate_v2(conn)?;
     }
-    conn.execute_batch("BEGIN IMMEDIATE; CREATE TABLE transcript(account_id TEXT NOT NULL,server_id INTEGER NOT NULL,model_id TEXT NOT NULL,text TEXT NOT NULL,lang TEXT,duration_ms INTEGER NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY(account_id,server_id,model_id)); UPDATE meta SET value='3' WHERE key='schema_version'; PRAGMA user_version=3; COMMIT;")?;
+    if version < 3 {
+        conn.execute_batch("BEGIN IMMEDIATE; CREATE TABLE transcript(account_id TEXT NOT NULL,server_id INTEGER NOT NULL,model_id TEXT NOT NULL,text TEXT NOT NULL,lang TEXT,duration_ms INTEGER NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY(account_id,server_id,model_id)); UPDATE meta SET value='3' WHERE key='schema_version'; PRAGMA user_version=3; COMMIT;")?;
+    }
+    if version < 4 {
+        conn.execute_batch("BEGIN IMMEDIATE; CREATE TABLE ocr_result(account_id TEXT NOT NULL,image_md5 TEXT NOT NULL,model_id TEXT NOT NULL,text TEXT NOT NULL,boxes_json TEXT NOT NULL,avg_confidence REAL NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY(account_id,image_md5,model_id)); UPDATE meta SET value='4' WHERE key='schema_version'; PRAGMA user_version=4; COMMIT;")?;
+    }
     Ok(())
 }
 fn migrate_v2(conn: &Connection) -> Result<()> {
@@ -331,12 +346,20 @@ INSERT INTO table_hw VALUES('synthetic','message/message_0.db','Msg_synthetic',1
                 .conn
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            3
+            4
         );
         assert_eq!(
             state
                 .conn
                 .query_row("SELECT COUNT(*) FROM transcript", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            state
+                .conn
+                .query_row("SELECT COUNT(*) FROM ocr_result", [], |r| r
                     .get::<_, i64>(0))
                 .unwrap(),
             0
@@ -350,7 +373,7 @@ INSERT INTO table_hw VALUES('synthetic','message/message_0.db','Msg_synthetic',1
                     |r| r.get::<_, String>(0)
                 )
                 .unwrap(),
-            "3"
+            "4"
         );
     }
     #[test]
@@ -423,7 +446,7 @@ INSERT INTO table_hw VALUES('synthetic','message/message_0.db','Msg_synthetic',1
             a.conn
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            3
+            4
         );
     }
 }

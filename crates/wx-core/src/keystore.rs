@@ -44,16 +44,160 @@ impl KeyStore for Keychain {
         })
     }
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+impl KeyStore for Keychain {
+    fn delete(&self, account: &str) -> Result<()> {
+        let path = crate::config::cli_dir().join("keys.dpapi");
+        vault_delete(&path, account, dpapi_protect, dpapi_unprotect)
+    }
+    fn get(&self, account: &str) -> Result<Option<Vec<u8>>> {
+        let path = crate::config::cli_dir().join("keys.dpapi");
+        vault_get(&path, account, dpapi_unprotect)
+    }
+    fn set(&self, account: &str, value: &[u8]) -> Result<()> {
+        let path = crate::config::cli_dir().join("keys.dpapi");
+        vault_set(&path, account, value, dpapi_protect, dpapi_unprotect)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: plain.len() as u32,
+        pbData: plain.as_ptr() as *mut u8,
+    };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: standard Win32 DPAPI call; output buffer is freed via LocalFree.
+    unsafe {
+        CryptProtectData(
+            &input,
+            windows::core::PCWSTR::null(),
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+        .map_err(|_| crate::Error::new("keychain_unavailable", "Windows DPAPI 加密密钥失败"))?;
+        let slice = std::slice::from_raw_parts(output.pbData, output.cbData as usize);
+        let encrypted = slice.to_vec();
+        let _ = LocalFree(HLOCAL(output.pbData as *mut core::ffi::c_void));
+        Ok(encrypted)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: cipher.len() as u32,
+        pbData: cipher.as_ptr() as *mut u8,
+    };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: standard Win32 DPAPI call; output buffer is freed via LocalFree.
+    unsafe {
+        CryptUnprotectData(
+            &input,
+            None,
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+        .map_err(|_| {
+            crate::Error::new(
+                "keychain_auth_required",
+                "Windows DPAPI 无法解密密钥（请确认使用同一 Windows 用户）",
+            )
+        })?;
+        let slice = std::slice::from_raw_parts(output.pbData, output.cbData as usize);
+        let plain = slice.to_vec();
+        let _ = LocalFree(HLOCAL(output.pbData as *mut core::ffi::c_void));
+        Ok(plain)
+    }
+}
+
+/// Platform-agnostic encrypted vault envelope helper (used by Windows DPAPI and tests).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn vault_read_map(
+    path: &Path,
+    unprotect: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    let raw = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(e.into()),
+    };
+    if raw.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let plain = unprotect(&raw)?;
+    serde_json::from_slice(&plain).context("密钥库密文格式无效")
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn vault_get(
+    path: &Path,
+    account: &str,
+    unprotect: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+) -> Result<Option<Vec<u8>>> {
+    let mut map = vault_read_map(path, unprotect)?;
+    Ok(map.remove(account))
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn vault_set(
+    path: &Path,
+    account: &str,
+    value: &[u8],
+    protect: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+    unprotect: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+) -> Result<()> {
+    let mut map = vault_read_map(path, unprotect)?;
+    map.insert(account.to_owned(), value.to_vec());
+    let plain = serde_json::to_vec(&map)?;
+    let cipher = protect(&plain)?;
+    crate::disk::atomic_write(path, cipher)
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn vault_delete(
+    path: &Path,
+    account: &str,
+    protect: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+    unprotect: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+) -> Result<()> {
+    let mut map = vault_read_map(path, unprotect)?;
+    if map.remove(account).is_none() {
+        return Ok(());
+    }
+    if map.is_empty() {
+        let _ = std::fs::remove_file(path);
+        return Ok(());
+    }
+    let plain = serde_json::to_vec(&map)?;
+    let cipher = protect(&plain)?;
+    crate::disk::atomic_write(path, cipher)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 impl KeyStore for Keychain {
     fn delete(&self, _: &str) -> Result<()> {
-        bail!("需要 macOS Keychain")
+        bail!("当前平台不支持系统密钥库")
     }
     fn get(&self, _: &str) -> Result<Option<Vec<u8>>> {
-        bail!("需要 macOS Keychain")
+        bail!("当前平台不支持系统密钥库")
     }
     fn set(&self, _: &str, _: &[u8]) -> Result<()> {
-        bail!("需要 macOS Keychain")
+        bail!("当前平台不支持系统密钥库")
     }
 }
 pub fn account_hash(db_dir: &Path) -> String {
@@ -558,6 +702,26 @@ mod tests {
         assert_eq!(crate::Error::from_anyhow(&error).code, "keychain_timeout");
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
         assert_eq!(auth_required().hint.as_deref(), Some(AUTH_HINT));
+    }
+    #[test]
+    fn dpapi_vault_envelope_roundtrip_and_cleanup() {
+        let f = crate::testutil::Fixture::new();
+        let vault = f.root.join("keys.dpapi");
+        let protect =
+            |plain: &[u8]| -> Result<Vec<u8>> { Ok(plain.iter().map(|b| b ^ 0x5A).collect()) };
+        let unprotect =
+            |cipher: &[u8]| -> Result<Vec<u8>> { Ok(cipher.iter().map(|b| b ^ 0x5A).collect()) };
+        assert_eq!(vault_get(&vault, "acct-1", unprotect).unwrap(), None);
+        vault_set(&vault, "acct-1", b"synthetic-payload", protect, unprotect).unwrap();
+        // Raw file must not store plaintext payload directly.
+        let disk = std::fs::read(&vault).unwrap();
+        assert!(!disk.windows(9).any(|w| w == b"synthetic"));
+        assert_eq!(
+            vault_get(&vault, "acct-1", unprotect).unwrap().as_deref(),
+            Some(b"synthetic-payload".as_slice())
+        );
+        vault_delete(&vault, "acct-1", protect, unprotect).unwrap();
+        assert!(!vault.exists());
     }
     #[cfg(target_os = "macos")]
     #[test]

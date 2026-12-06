@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
 };
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheMode {
     Online,
@@ -16,23 +17,121 @@ impl CacheMode {
         "online"
     }
 }
+
+/// Cross-platform file fingerprint used for connection & metadata cache invalidation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FileFingerprint {
+    pub id: u64,
+    pub len: u64,
+    pub mtime_secs: i64,
+    pub mtime_nanos: u32,
+}
+
+pub fn file_fingerprint(path: &Path) -> Result<FileFingerprint> {
+    let metadata = std::fs::metadata(path).map_err(|e| {
+        crate::Error::new(
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                "permission_denied"
+            } else {
+                "db_open_failed"
+            },
+            "源数据库不可读",
+        )
+    })?;
+    Ok(fingerprint_from_metadata(&metadata))
+}
+
+pub fn optional_file_fingerprint(path: &Path) -> FileFingerprint {
+    match std::fs::metadata(path) {
+        Ok(m) => fingerprint_from_metadata(&m),
+        Err(_) => FileFingerprint::default(),
+    }
+}
+
+fn fingerprint_from_metadata(metadata: &std::fs::Metadata) -> FileFingerprint {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        FileFingerprint {
+            id: metadata.ino(),
+            len: metadata.len(),
+            mtime_secs: metadata.mtime(),
+            mtime_nanos: metadata.mtime_nsec() as u32,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let (mtime_secs, mtime_nanos) = metadata
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
+            .unwrap_or((0, 0));
+        let ctime_secs = metadata
+            .created()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        FileFingerprint {
+            id: ctime_secs,
+            len: metadata.len(),
+            mtime_secs,
+            mtime_nanos,
+        }
+    }
+}
+
+type Id2uCacheSlot = Option<(
+    (FileFingerprint, FileFingerprint),
+    Arc<HashMap<i64, String>>,
+)>;
+
 #[derive(Clone)]
 pub struct Database {
     path: PathBuf,
     key: String,
     idle: Arc<Mutex<Option<(u64, Connection)>>>,
+    id2u_cache: Arc<Mutex<Id2uCacheSlot>>,
 }
+
 pub struct Lease {
     conn: Option<Connection>,
+    path: PathBuf,
     inode: u64,
+    db_fp: FileFingerprint,
     idle: Arc<Mutex<Option<(u64, Connection)>>>,
+    id2u_cache: Arc<Mutex<Id2uCacheSlot>>,
 }
+
+impl Lease {
+    /// Returns the shard-level `Name2Id` map, cached in memory while neither
+    /// the database file nor its `-wal` changes.
+    pub fn cached_id2u(&self, rel: &str) -> Arc<HashMap<i64, String>> {
+        let wal_path = PathBuf::from(format!("{}-wal", self.path.display()));
+        let key = (self.db_fp, optional_file_fingerprint(&wal_path));
+        if let Ok(guard) = self.id2u_cache.lock() {
+            if let Some((cached_key, map)) = guard.as_ref() {
+                if *cached_key == key {
+                    return Arc::clone(map);
+                }
+            }
+        }
+        let map = Arc::new(crate::query::load_id2u(self, rel));
+        if let Ok(mut guard) = self.id2u_cache.lock() {
+            *guard = Some((key, Arc::clone(&map)));
+        }
+        map
+    }
+}
+
 impl std::ops::Deref for Lease {
     type Target = Connection;
     fn deref(&self) -> &Connection {
         self.conn.as_ref().unwrap()
     }
 }
+
 impl Drop for Lease {
     fn drop(&mut self) {
         if let Ok(mut idle) = self.idle.lock() {
@@ -40,25 +139,15 @@ impl Drop for Lease {
         }
     }
 }
+
 impl Database {
     pub fn open(&self) -> Result<Lease> {
-        let metadata = std::fs::metadata(&self.path).map_err(|e| {
-            crate::Error::new(
-                if e.kind() == std::io::ErrorKind::PermissionDenied {
-                    "permission_denied"
-                } else {
-                    "db_open_failed"
-                },
-                "源数据库不可读",
-            )
-        })?;
+        let db_fp = file_fingerprint(&self.path)?;
         #[cfg(unix)]
-        let inode = {
-            use std::os::unix::fs::MetadataExt;
-            metadata.ino()
-        };
+        let inode = db_fp.id;
         #[cfg(not(unix))]
-        let inode = metadata.len();
+        let inode = db_fp.len ^ ((db_fp.mtime_secs as u64) << 32) ^ u64::from(db_fp.mtime_nanos);
+
         let cached = self.idle.lock().unwrap().take();
         let conn = match cached {
             Some((i, c)) if i == inode => c,
@@ -67,16 +156,21 @@ impl Database {
         };
         Ok(Lease {
             conn: Some(conn),
+            path: self.path.clone(),
             inode,
+            db_fp,
             idle: self.idle.clone(),
+            id2u_cache: self.id2u_cache.clone(),
         })
     }
 }
+
 pub struct DbCache {
     db_dir: PathBuf,
     all_keys: RwLock<HashMap<String, String>>,
     databases: Mutex<HashMap<String, Database>>,
 }
+
 impl DbCache {
     pub async fn new(db_dir: PathBuf, all_keys: HashMap<String, String>) -> Result<Self> {
         Ok(Self {
@@ -99,32 +193,90 @@ impl DbCache {
         *self.all_keys.write().unwrap() = keys;
         databases.clear();
     }
-    pub async fn get(&self, rel: &str) -> Result<Option<Database>> {
-        let mut databases = self.databases.lock().unwrap();
+    fn database_entry(&self, rel: &str) -> Result<Database> {
         let key = self.key_hex(rel).ok_or_else(|| {
             let mut e = crate::Error::new("missing_key", "分片缺少密钥");
             e.details = serde_json::json!({"source":rel});
             e.hint = Some("请重新提取密钥".into());
             e
         })?;
-        let db = databases
+        let mut databases = self.databases.lock().unwrap();
+        Ok(databases
             .entry(rel.to_owned())
             .or_insert_with(|| Database {
                 path: self.source_path(rel),
                 key,
                 idle: Arc::new(Mutex::new(None)),
+                id2u_cache: Arc::new(Mutex::new(None)),
             })
-            .clone();
-        db.open()
+            .clone())
+    }
+    pub async fn get(&self, rel: &str) -> Result<Option<Database>> {
+        let db = self.database_entry(rel)?;
+        // Validate readability outside the registry lock to avoid serializing I/O.
+        let _lease = db
+            .open()
             .with_context(|| format!("{rel}: online_open_failed"))?;
         Ok(Some(db))
     }
     pub async fn open_query_conn(&self, rel: &str) -> Result<Option<(Lease, CacheMode)>> {
-        let db = self.get(rel).await?.unwrap();
-        Ok(Some((
-            db.open()
-                .with_context(|| format!("{rel}: online_open_failed"))?,
-            CacheMode::Online,
-        )))
+        let db = self.database_entry(rel)?;
+        let lease = db
+            .open()
+            .with_context(|| format!("{rel}: online_open_failed"))?;
+        Ok(Some((lease, CacheMode::Online)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn single_lease_reuses_connection_and_caches_name2id() {
+        let fixture = crate::testutil::Fixture::new();
+        let msg_dir = fixture.root.join("message");
+        std::fs::create_dir_all(&msg_dir).unwrap();
+        let db_path = msg_dir.join("message_0.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(&format!(
+            "PRAGMA key=\"x'{}'\";
+             PRAGMA journal_mode=WAL;
+             CREATE TABLE Name2Id(rowid INTEGER PRIMARY KEY, user_name TEXT);
+             INSERT INTO Name2Id VALUES (1, 'wxid_alice');",
+            crate::testutil::KEY
+        ))
+        .unwrap();
+
+        let db = DbCache::new(
+            fixture.root.clone(),
+            HashMap::from([("message/message_0.db".into(), crate::testutil::KEY.into())]),
+        )
+        .await
+        .unwrap();
+
+        let (lease, mode) = db
+            .open_query_conn("message/message_0.db")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mode, CacheMode::Online);
+        let first = lease.cached_id2u("message/message_0.db");
+        assert_eq!(first.get(&1).map(String::as_str), Some("wxid_alice"));
+        let second = lease.cached_id2u("message/message_0.db");
+        assert!(Arc::ptr_eq(&first, &second));
+        drop(lease);
+
+        // Mutating WAL invalidates the cached Name2Id entry.
+        conn.execute("INSERT INTO Name2Id VALUES (2, 'wxid_bob')", [])
+            .unwrap();
+        let (lease2, _) = db
+            .open_query_conn("message/message_0.db")
+            .await
+            .unwrap()
+            .unwrap();
+        let third = lease2.cached_id2u("message/message_0.db");
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert_eq!(third.get(&2).map(String::as_str), Some("wxid_bob"));
     }
 }

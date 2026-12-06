@@ -85,15 +85,15 @@ async fn d6_transcription_and_cache_have_no_audio_files() {
     let state = wx_core::state::State::open(&data.join("state.db"), "synthetic").unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
-    let service = Service {
-        queue: Queue::with_factory(
+    let service = Arc::new(Service::new(
+        Queue::with_factory(
             Settings::default(),
             Arc::new(move || Ok(Box::new(Backend(count.clone())))),
         )
         .unwrap(),
-        state_path: data.join("state.db"),
-        account: "synthetic".into(),
-    };
+        data.join("state.db"),
+        "synthetic".into(),
+    ));
     let data_before = snapshot(&data, true);
     let temp_before = snapshot(&temp, false);
     let tree_before = snapshot(&root, true);
@@ -153,4 +153,28 @@ async fn d6_transcription_and_cache_have_no_audio_files() {
     service.enrich_response(&db, &mut sync).await.unwrap();
     assert_eq!(sync["data"][0]["message"]["text"], "synthetic result");
     assert_eq!(sync["meta"]["complete"], true);
+
+    // Concurrent singleflight: multiple requests for the same uncached voice ID only run ASR once.
+    let silk2 = silk_codec::EncoderBuilder::default()
+        .build()
+        .unwrap()
+        .encode(&samples, true)
+        .unwrap();
+    writer
+        .execute("INSERT INTO VoiceInfo VALUES (44,?1)", [silk2])
+        .unwrap();
+    let db = Arc::new(db);
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let svc = Arc::clone(&service);
+        let db_ref = Arc::clone(&db);
+        handles.push(tokio::spawn(async move {
+            svc.transcribe(&db_ref, 44).await.unwrap()
+        }));
+    }
+    for h in handles {
+        let r = h.await.unwrap();
+        assert_eq!(r.transcript.text, "synthetic result");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }

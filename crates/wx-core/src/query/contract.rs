@@ -98,11 +98,12 @@ pub fn envelope(mut value: Value) -> Result<Value> {
             vec![row]
         }
     };
+    let next_cursor = obj.remove("next_cursor").unwrap_or(Value::Null);
     if !obj.is_empty() {
         meta["context"] = Value::Object(std::mem::take(obj));
     }
     let meta: Meta = serde_json::from_value(meta)?;
-    Ok(json!({"data":data,"meta":meta,"next_cursor":null}))
+    Ok(json!({"data":data,"meta":meta,"next_cursor":next_cursor}))
 }
 
 fn typed<T: serde::de::DeserializeOwned + serde::Serialize>(

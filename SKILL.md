@@ -7,7 +7,7 @@ description: 在 macOS 上通过 wx CLI 只读查询本机微信 4.x 的会话�
 
 完整对接手册（全部命令、MCP 工具、输出字段、增量同步与错误码）见 `docs/AGENT_GUIDE.md`。
 
-适用于 macOS Apple Silicon、已登录的微信 4.x。单二进制 `wx`；密钥保存在 macOS Keychain。初始化和补密钥由用户在本机终端执行。不要输出或持久化真实消息、联系人标识或密钥到调试日志。
+适用于 macOS（Apple Silicon）与 Windows（x86_64）已登录的微信 4.x。单二进制 `wx`；密钥保存在 macOS Keychain 或 Windows DPAPI（`keys.dpapi`）。初始化和补密钥由用户在本机终端执行，绝不修改官方微信安装文件。不要输出或持久化真实消息、联系人标识或密钥到调试日志。
 
 ## 查询
 
@@ -24,6 +24,10 @@ wx search '<keyword>' --in '<chat>' --json -n 20 --cursor '<next_cursor>'
 wx timeline --json -n 50
 wx timeline --json -n 50 --cursor '<next_cursor>'
 wx attachments '<chat>' --json
+wx attachments '<chat>' --json --cursor '<next_cursor>'
+wx ocr status --json
+wx ocr recognize '<chat>' '<msg_key|attachment_id>' --json
+wx history '<chat>' --ocr --json -n 20
 wx export '<chat>' --json
 wx daemon status --json
 wx doctor --json

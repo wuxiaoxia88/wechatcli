@@ -1,4 +1,52 @@
 use super::*;
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttachmentCursor {
+    v: u8,
+    scope: String,
+    ts: i64,
+    shard: String,
+    local_id: i64,
+}
+
+fn invalid_attachment_cursor() -> crate::Error {
+    crate::Error::new("invalid_cursor", "游标无效或与当前查询不匹配")
+}
+
+fn decode_attachment_cursor(s: &str, scope: &str) -> Result<(i64, String, i64)> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    if s.len() > 4096 {
+        return Err(invalid_attachment_cursor().into());
+    }
+    let bytes = URL_SAFE_NO_PAD
+        .decode(s)
+        .map_err(|_| invalid_attachment_cursor())?;
+    let c: AttachmentCursor =
+        serde_json::from_slice(&bytes).map_err(|_| invalid_attachment_cursor())?;
+    if c.v != 1 || c.scope != scope {
+        return Err(invalid_attachment_cursor().into());
+    }
+    Ok((c.ts, c.shard, c.local_id))
+}
+
+fn encode_attachment_cursor(
+    scope: String,
+    ts: i64,
+    shard: String,
+    local_id: i64,
+) -> Result<String> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    Ok(
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&AttachmentCursor {
+            v: 1,
+            scope,
+            ts,
+            shard,
+            local_id,
+        })?),
+    )
+}
+
 pub async fn q_attachments(
     db: &DbCache,
     names: &Names,
@@ -6,6 +54,7 @@ pub async fn q_attachments(
     kinds: Option<Vec<String>>,
     limit: usize,
     offset: usize,
+    cursor: Option<&str>,
     since: Option<i64>,
     until: Option<i64>,
     with_meta: bool,
@@ -13,6 +62,17 @@ pub async fn q_attachments(
 ) -> Result<Value> {
     let (result, warnings) = observe::capture(async {
         use crate::attachment::{AttachmentId, AttachmentKind};
+
+        if limit == 0 || limit > 10000 {
+            return Err(
+                crate::Error::new("invalid_argument", "limit 必须在 1 到 10000 之间").into(),
+            );
+        }
+        if offset > 0 && cursor.is_some() {
+            return Err(
+                crate::Error::new("invalid_argument", "不能同时使用 offset 和 cursor").into(),
+            );
+        }
 
         let username = resolve_username(db, chat, names)
             .await?
@@ -31,6 +91,20 @@ pub async fn q_attachments(
         let type_to_kind: HashMap<i64, AttachmentKind> =
             kind_filters.iter().map(|(k, t)| (*t, *k)).collect();
 
+        let scope = format!(
+            "{:x}",
+            md5::compute(serde_json::to_vec(&(
+                db.db_dir(),
+                &username,
+                &lo32_types,
+                since,
+                until,
+            ))?)
+        );
+        let cursor_key = cursor
+            .map(|c| decode_attachment_cursor(c, &scope))
+            .transpose()?;
+
         let (shards, scanned) = find_msg_shards(db, names, &username, None, None).await?;
         if shards.is_empty() {
             anyhow::bail!("找不到 {} 的消息记录", display);
@@ -46,7 +120,10 @@ pub async fn q_attachments(
             HashMap::new()
         };
 
-        type AttachmentRow = ((i64, i64, i64, String, String), Vec<crate::model::Warning>);
+        type AttachmentRow = (
+            (i64, String, i64, i64, String, String),
+            Vec<crate::model::Warning>,
+        );
         let mut all_rows: Vec<AttachmentRow> = Vec::new();
         let mut shard_hits = 0usize;
         // sender_username 是稳定 wxid，用来让 sender_contact_display / sender_group_nickname
@@ -61,15 +138,16 @@ pub async fn q_attachments(
             let lo32_types2 = lo32_types.clone();
             let since2 = since;
             let until2 = until;
+            let cursor_key2 = cursor_key.clone();
             // per-DB 软上限避免巨群全量加载
-            let per_db_cap = (offset + limit).max(limit) * 2;
+            let per_db_cap = (offset + limit + 1).max(limit + 1) * 2;
 
             let Some((conn, _)) = db.open_query_conn(&rel).await? else {
                 continue;
             };
 
             let rows: Vec<AttachmentRow> = observe::spawn_blocking(move || {
-                let id2u = load_id2u(&conn, &rel);
+                let id2u = conn.cached_id2u(&rel);
 
                 // local_type 在 DB 里可能带高位 flag，过滤要 mask 低 32 bit
                 let placeholders = lo32_types2
@@ -91,12 +169,19 @@ pub async fn q_attachments(
                     clauses.push("create_time <= ?".into());
                     params.push(Box::new(u));
                 }
+                if let Some((c_ts, c_shard, c_id)) = cursor_key2 {
+                    clauses.push("(create_time, ?, local_id) < (?, ?, ?)".into());
+                    params.push(Box::new(rel.clone()));
+                    params.push(Box::new(c_ts));
+                    params.push(Box::new(c_shard));
+                    params.push(Box::new(c_id));
+                }
                 let where_clause = format!("WHERE {}", clauses.join(" AND "));
 
                 let sql = format!(
                     "SELECT local_id, local_type, create_time, real_sender_id,
                             message_content, WCDB_CT_message_content
-                     FROM [{}] {} ORDER BY create_time DESC LIMIT ?",
+                     FROM [{}] {} ORDER BY create_time DESC, local_id DESC LIMIT ?",
                     tname, where_clause
                 );
                 params.push(Box::new(per_db_cap as i64));
@@ -131,7 +216,7 @@ pub async fn q_attachments(
                             } else {
                                 (String::new(), String::new())
                             };
-                            (local_id, lo32, ts, sender, sender_uname)
+                            (local_id, rel.clone(), lo32, ts, sender, sender_uname)
                         }))
                     })?
                     .filter_map(|r| r.inspect_err(|_| observe::partial(&rel)).ok())
@@ -145,13 +230,25 @@ pub async fn q_attachments(
             all_rows.extend(rows);
         }
 
-        // 全局按 ts DESC 排序后分页
-        all_rows.sort_by_key(|(row, _)| std::cmp::Reverse(row.2));
-        let paged: Vec<_> = all_rows.into_iter().skip(offset).take(limit).collect();
+        // 全局按 (ts, shard, local_id) DESC 确定性排序后分页
+        all_rows.sort_by(|(a, _), (b, _)| (b.3, &b.1, b.0).cmp(&(a.3, &a.1, a.0)));
+        let mut paged: Vec<_> = all_rows.into_iter().skip(offset).take(limit + 1).collect();
+        let has_more = paged.len() > limit;
+        paged.truncate(limit);
+        let next_cursor = if has_more {
+            paged
+                .last()
+                .map(|((local_id, shard, _, ts, _, _), _)| {
+                    encode_attachment_cursor(scope, *ts, shard.clone(), *local_id)
+                })
+                .transpose()?
+        } else {
+            None
+        };
 
         // 翻成 JSON
         let mut results: Vec<Value> = Vec::with_capacity(paged.len());
-        for ((local_id, lo32, ts, sender, sender_uname), warnings) in paged {
+        for ((local_id, _shard, lo32, ts, sender, sender_uname), warnings) in paged {
             observe::publish(warnings);
             let kind = type_to_kind
                 .get(&lo32)
@@ -207,6 +304,7 @@ pub async fn q_attachments(
             "chat_type": chat_type,
             "count": results.len(),
             "attachments": results,
+            "next_cursor": next_cursor,
             "meta": meta,
         }))
     })
@@ -412,7 +510,6 @@ fn validate_output(path: &std::path::Path, overwrite: bool) -> Result<()> {
 // Same-directory staging; the guard removes temporary files on every error path.
 fn atomic_output(path: &std::path::Path, data: &[u8], overwrite: bool) -> Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     struct Cleanup(std::path::PathBuf);
     impl Drop for Cleanup {
@@ -425,12 +522,14 @@ fn atomic_output(path: &std::path::Path, data: &[u8], overwrite: bool) -> Result
         let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let temp =
             output_parent(path).join(format!(".wx-extract-{}-{seq}.tmp", std::process::id()));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&temp) {
             Ok(file) => break (file, Cleanup(temp)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(extract_io_error(&e, false).into()),
@@ -441,17 +540,32 @@ fn atomic_output(path: &std::path::Path, data: &[u8], overwrite: bool) -> Result
         .map_err(|e| extract_io_error(&e, false))?;
     drop(file);
     if overwrite {
-        std::fs::rename(&cleanup.0, path).map_err(|e| extract_io_error(&e, false))?;
+        crate::disk::replace_file(&cleanup.0, path).map_err(|e| {
+            if let Some(io) = e.downcast_ref::<std::io::Error>() {
+                extract_io_error(io, false).into()
+            } else {
+                e
+            }
+        })?;
     } else {
-        use std::os::unix::ffi::OsStrExt;
-        let from = std::ffi::CString::new(cleanup.0.as_os_str().as_bytes())
-            .map_err(|_| crate::Error::new("invalid_argument", "输出路径无效"))?;
-        let to = std::ffi::CString::new(path.as_os_str().as_bytes())
-            .map_err(|_| crate::Error::new("invalid_argument", "输出路径无效"))?;
-        // RENAME_EXCL prevents replacing a destination created after validation.
-        // SAFETY: both pointers are valid NUL-terminated paths for the call.
-        if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } != 0 {
-            return Err(extract_io_error(&std::io::Error::last_os_error(), false).into());
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let from = std::ffi::CString::new(cleanup.0.as_os_str().as_bytes())
+                .map_err(|_| crate::Error::new("invalid_argument", "输出路径无效"))?;
+            let to = std::ffi::CString::new(path.as_os_str().as_bytes())
+                .map_err(|_| crate::Error::new("invalid_argument", "输出路径无效"))?;
+            // RENAME_EXCL prevents replacing a destination created after validation.
+            // SAFETY: both pointers are valid NUL-terminated paths for the call.
+            if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } != 0 {
+                return Err(extract_io_error(&std::io::Error::last_os_error(), false).into());
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            // hard_link fails atomically with AlreadyExists if `path` exists (both Windows & Linux).
+            std::fs::hard_link(&cleanup.0, path).map_err(|e| extract_io_error(&e, false))?;
+            let _ = std::fs::remove_file(&cleanup.0);
         }
     }
     Ok(())
@@ -529,5 +643,97 @@ mod output_tests {
             .await
             .unwrap_err();
         assert_eq!(crate::Error::from_anyhow(&e).code, "invalid_argument");
+    }
+
+    #[tokio::test]
+    async fn attachments_cursor_paginates_deterministically() {
+        let f = crate::testutil::Fixture::new();
+        let msg_dir = f.root.join("message");
+        std::fs::create_dir_all(&msg_dir).unwrap();
+        let uname = "synthetic_att_user";
+        let table = format!("Msg_{:x}", md5::compute(uname.as_bytes()));
+        let conn = rusqlite::Connection::open(msg_dir.join("message_0.db")).unwrap();
+        conn.execute_batch(&format!(
+            "PRAGMA key=\"x'{}'\";
+             CREATE TABLE Name2Id(rowid INTEGER PRIMARY KEY, user_name TEXT);
+             INSERT INTO Name2Id VALUES (1, '{uname}');
+             CREATE TABLE [{table}](
+               local_id INTEGER PRIMARY KEY AUTOINCREMENT,
+               local_type INTEGER,
+               create_time INTEGER,
+               real_sender_id INTEGER,
+               message_content TEXT,
+               WCDB_CT_message_content INTEGER
+             );
+             INSERT INTO [{table}](local_type, create_time, real_sender_id, message_content, WCDB_CT_message_content)
+             VALUES (3, 100, 1, '<msg/>', 0),
+                    (3, 100, 1, '<msg/>', 0),
+                    (3, 200, 1, '<msg/>', 0);",
+            crate::testutil::KEY
+        ))
+        .unwrap();
+        let db = DbCache::new(
+            f.root.clone(),
+            HashMap::from([("message/message_0.db".into(), crate::testutil::KEY.into())]),
+        )
+        .await
+        .unwrap();
+        let names = Names {
+            aliases: Default::default(),
+            map: HashMap::from([(uname.into(), "Peer".into())]),
+            md5_to_uname: HashMap::from([(table[4..].into(), uname.into())]),
+            msg_db_keys: vec!["message/message_0.db".into()],
+            biz_msg_db_keys: vec![],
+            verify_flags: Default::default(),
+        };
+        let p1 = q_attachments(
+            &db, &names, uname, None, 2, 0, None, None, None, false, false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(p1["data"].as_array().unwrap().len(), 2);
+        let c1 = p1["next_cursor"].as_str().unwrap();
+        let p2 = q_attachments(
+            &db,
+            &names,
+            uname,
+            None,
+            2,
+            0,
+            Some(c1),
+            None,
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(p2["data"].as_array().unwrap().len(), 1);
+        assert!(p2["next_cursor"].is_null());
+        let mut ids: Vec<i64> = p1["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(p2["data"].as_array().unwrap().iter())
+            .map(|v| v["local_id"].as_i64().unwrap())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec![1, 2, 3]);
+        let bad = q_attachments(
+            &db,
+            &names,
+            uname,
+            None,
+            2,
+            0,
+            Some("not-a-cursor"),
+            None,
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(crate::Error::from_anyhow(&bad).code, "invalid_cursor");
     }
 }

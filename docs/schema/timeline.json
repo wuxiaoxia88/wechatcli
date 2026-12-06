@@ -240,6 +240,18 @@
                 "null"
               ]
             },
+            "ocr_cached": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "ocr_text": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "raw": {
               "type": "string"
             }

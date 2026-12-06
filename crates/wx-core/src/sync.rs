@@ -6,17 +6,18 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Stamp(Vec<(u64, u64, i64, i64)>);
+struct Stamp(Vec<crate::cache::FileFingerprint>);
 fn stamp(path: &std::path::Path) -> Result<Stamp> {
-    use std::os::unix::fs::MetadataExt;
-    let mut parts = vec![];
+    let mut parts = Vec::with_capacity(2);
     for p in [
         path.to_path_buf(),
         std::path::PathBuf::from(format!("{}-wal", path.display())),
     ] {
-        match std::fs::metadata(p) {
-            Ok(m) => parts.push((m.ino(), m.len(), m.mtime(), m.mtime_nsec())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => parts.push((0, 0, 0, 0)),
+        match std::fs::metadata(&p) {
+            Ok(_) => parts.push(crate::cache::optional_file_fingerprint(&p)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                parts.push(crate::cache::FileFingerprint::default())
+            }
             Err(e) => return Err(e.into()),
         }
     }
@@ -47,6 +48,8 @@ pub struct Sync {
     pub journal_limit: usize,
     pub tail_limit: usize,
     writes: usize,
+    baseline_ready: Option<bool>,
+    known_shards: Option<Vec<String>>,
     #[cfg(test)]
     fail_before_hw: bool,
 }
@@ -63,6 +66,8 @@ impl Sync {
             journal_limit: 500_000,
             tail_limit: 50,
             writes: 0,
+            baseline_ready: None,
+            known_shards: None,
             #[cfg(test)]
             fail_before_hw: false,
         }
@@ -71,17 +76,43 @@ impl Sync {
         self.ingest(db, None).await
     }
     pub async fn baseline(&mut self, db: &DbCache, days: Option<u32>) -> Result<()> {
+        // Pre-validate source directory & shards before mutating state so a failed
+        // baseline rebuild never wipes existing consumer positions and cursors.
+        let mut discovered = vec![];
+        for e in std::fs::read_dir(db.db_dir().join("message"))? {
+            let e = e?;
+            let rel = format!("message/{}", e.file_name().to_string_lossy());
+            if crate::scanner::is_chat_message_shard(&rel) {
+                discovered.push(rel);
+            }
+        }
+        discovered.sort();
+        for shard in &discovered {
+            let _ = db
+                .open_query_conn(shard)
+                .await?
+                .ok_or_else(|| crate::Error::new("db_open_failed", "分片不可读"))?;
+        }
         self.state.reset_all()?;
         self.stamps.clear();
+        self.baseline_ready = Some(false);
+        self.known_shards = Some(vec![]);
         self.ingest(db, days).await?;
         self.state.checkpoint()
     }
     async fn ingest(&mut self, db: &DbCache, backfill: Option<u32>) -> Result<()> {
-        let baseline: bool = self.state.conn.query_row(
-            "SELECT baseline FROM accounts WHERE account_id=?1",
-            [&self.state.account],
-            |r| r.get(0),
-        )?;
+        let baseline = match self.baseline_ready {
+            Some(true) => true,
+            _ => {
+                let b: bool = self.state.conn.query_row(
+                    "SELECT baseline FROM accounts WHERE account_id=?1",
+                    [&self.state.account],
+                    |r| r.get(0),
+                )?;
+                self.baseline_ready = Some(b);
+                b
+            }
+        };
         let mut shards = vec![];
         for e in std::fs::read_dir(db.db_dir().join("message"))? {
             let e = e?;
@@ -92,13 +123,19 @@ impl Sync {
         }
         shards.sort();
         self.statuses.retain(|s, _| shards.contains(s));
-        // Include persisted shards, so a missing file is reported after daemon restart too.
-        let known: Vec<String> = self
-            .state
-            .conn
-            .prepare("SELECT DISTINCT shard FROM table_hw_read WHERE account_id=?1")?
-            .query_map([&self.state.account], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+        // Cache persisted shard list in memory so idle polls do zero SQLite reads.
+        let known = if let Some(cached) = self.known_shards.as_ref() {
+            cached.clone()
+        } else {
+            let list: Vec<String> = self
+                .state
+                .conn
+                .prepare("SELECT DISTINCT shard FROM table_hw_read WHERE account_id=?1")?
+                .query_map([&self.state.account], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            self.known_shards = Some(list.clone());
+            list
+        };
         for shard in known
             .iter()
             .chain(self.stamps.keys())
@@ -119,11 +156,10 @@ impl Sync {
             if self.stamps.get(&shard) == Some(&current) {
                 continue;
             }
-            let handle = db.get(&shard).await;
+            let conn = db.open_query_conn(&shard).await;
             let result: Result<Vec<Table>> = (|| {
-                let handle =
-                    handle?.ok_or_else(|| crate::Error::new("db_open_failed", "分片不可读"))?;
-                let conn = handle.open()?;
+                let (conn, _) =
+                    conn?.ok_or_else(|| crate::Error::new("db_open_failed", "分片不可读"))?;
                 // One consistent source snapshot includes sequence, new keys and tail.
                 conn.execute_batch("BEGIN")?;
                 let read = (|| -> Result<Vec<Table>> {
@@ -282,6 +318,14 @@ impl Sync {
                 )?;
             }
             tx.commit()?;
+            self.baseline_ready = Some(true);
+            if let Some(known) = self.known_shards.as_mut() {
+                for t in tables.iter().filter(|t| t.dirty) {
+                    if !known.contains(&t.shard) {
+                        known.push(t.shard.clone());
+                    }
+                }
+            }
             for t in &tables {
                 if t.reset {
                     #[cfg(not(test))]
@@ -664,6 +708,8 @@ impl Sync {
             }
             self.state.reset_all()?;
             self.stamps.clear();
+            self.baseline_ready = Some(false);
+            self.known_shards = Some(vec![]);
         } else {
             let name =
                 name.ok_or_else(|| crate::Error::new("invalid_argument", "指定 consumer 或 all"))?;
@@ -1311,5 +1357,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(a.data.len(), 2);
+    }
+    #[tokio::test]
+    async fn baseline_preserves_existing_state_when_source_unreadable() {
+        let (f, db, mut s) = setup().await;
+        s.poll(&db).await.unwrap();
+        let w = writer(&f);
+        w.execute(
+            "INSERT INTO Msg_synthetic(server_id,sort_seq,create_time,local_type,real_sender_id) VALUES(1,1,100,1,1)",
+            [],
+        )
+        .unwrap();
+        s.poll(&db).await.unwrap();
+        assert_eq!(count(&s), 1);
+        let epoch_before = s.state.epoch.clone();
+        // Remove keys so shard opening fails; baseline must abort before reset_all.
+        db.replace_keys(HashMap::new()).await;
+        assert!(s.baseline(&db, None).await.is_err());
+        assert_eq!(s.state.epoch, epoch_before);
+        assert_eq!(count(&s), 1);
     }
 }

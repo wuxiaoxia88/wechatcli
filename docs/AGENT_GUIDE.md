@@ -1,7 +1,7 @@
 # wechatcli Agent 对接手册
 
 > 本文写给 **AI Agent** 阅读。读完即可通过 MCP 或命令行，只读访问本机微信的历史聊天记录、增量新消息以及本项目提供的全部功能。
-> 适用版本：wx 0.7.0，macOS（Apple Silicon），微信 4.x。字段定义以 `docs/schema/*.json` 为准。
+> 适用版本：wx 0.8.0，macOS（Apple Silicon）与 Windows（x86_64），微信 4.x。字段定义以 `docs/schema/*.json` 为准。
 
 ---
 
@@ -16,7 +16,7 @@
 7. **翻页只用 `next_cursor`**：原样传回，直到它为 `null`。不要自己拼游标，也不要解码。
 8. **去重键是 `key`**（形如 `message_0:Msg_<32位哈希>:<local_id>`），不是 `local_id`，也不是 `server_id`。
 9. **隐私**：不要把聊天正文、联系人名、wxid 写进日志、调试输出或公开位置；只在完成用户任务所必需的范围内使用数据。
-10. **不要自行执行**以下操作，需要时请让用户自己在本机终端运行：`sudo`、`wx init`、`wx key extract`、`wx key set`、`wx keychain authorize`、`wx sync reset`、`wx sync baseline`、`wx asr install`。
+10. **不要自行执行**以下操作，需要时请让用户自己在本机终端运行：`sudo`、`wx init`、`wx key extract`、`wx key set`、`wx keychain authorize`、`wx sync reset`、`wx sync baseline`、`wx asr install`、`wx ocr install`。
 
 ---
 
@@ -81,7 +81,7 @@ command = "/Users/<用户名>/.local/bin/wx"
 args = ["mcp"]
 ```
 
-### 2.2 工具清单（共 11 个）
+### 2.2 工具清单（共 12 个）
 
 带 `*` 的是必填参数。时间格式见 3.3 节。
 
@@ -92,12 +92,13 @@ args = ["mcp"]
 | `list_contacts` | 查联系人 | `query`，`limit` | 默认 50，最多 200；无游标 |
 | `get_chat_members` | 群成员 | `chat*` | 无分页 |
 | `get_unread` | 有未读消息的会话 | `limit` | 默认 20，最多 200；无游标 |
-| `get_messages` | 读某个会话的消息（从新到旧） | `chat*`，`limit`，`cursor`，`since`，`until`，`types`，`transcribe` | 默认 50，最多 200；用 `next_cursor` 翻页 |
+| `get_messages` | 读某个会话的消息（从新到旧） | `chat*`，`limit`，`cursor`，`since`，`until`，`types`，`transcribe`，`ocr` | 默认 50，最多 200；用 `next_cursor` 翻页 |
 | `search_messages` | 关键词搜索消息 | `keyword*`，`chat`，`since`，`until`，`limit`，`cursor` | 默认 20，最多 200；用 `next_cursor` 翻页 |
-| `sync_pull` | 拉取增量新消息 | `consumer*`，`limit`，`transcribe` | 默认 100，最多 200 |
+| `sync_pull` | 拉取增量新消息 | `consumer*`，`limit`，`transcribe`，`ocr` | 默认 100，最多 200 |
 | `sync_ack` | 确认已处理到的位置 | `consumer*`，`cursor*` | 幂等 |
 | `sync_status` | 同步状态与各消费者位置 | 无 | — |
 | `transcribe_voice` | 离线把一条语音转成文字 | `chat*`，`message*`（`key` 或 `server_id`） | 需要已安装语音模型 |
+| `ocr_image` | 离线识别单条图片文字（PaddleOCR） | `chat*`，`message*`（`key` 或 `attachment_id`） | 全程内存解密；需安装 OCR 模型与 ORT 动态库 |
 
 补充说明：
 

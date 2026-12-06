@@ -122,6 +122,10 @@ pub enum MessageContent {
     },
     Image {
         md5: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ocr_text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ocr_cached: Option<bool>,
         raw: String,
     },
     Voice {

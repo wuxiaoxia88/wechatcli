@@ -10,7 +10,7 @@ import stat
 import tempfile
 import time
 
-ALLOWED = frozenset(("config.json", "pending_keys.json", "state.db", "state.db-wal",
+ALLOWED = frozenset(("config.json", "pending_keys.json", "keys.dpapi", "state.db", "state.db-wal",
                      "state.db-shm", "logs", "models", "daemon.pid", "daemon.lock",
                      "daemon.status", "daemon.sock"))
 

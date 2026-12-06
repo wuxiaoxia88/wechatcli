@@ -48,6 +48,8 @@ pub fn message_content(local_type: i64, raw: &str, meta: &mut Meta) -> (K, Optio
             K::Image,
             C::Image {
                 md5: attr("img", "md5"),
+                ocr_text: None,
+                ocr_cached: None,
                 raw: xml,
             },
         ),

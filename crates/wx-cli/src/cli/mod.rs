@@ -12,6 +12,7 @@ pub mod key_cmd;
 pub mod media;
 pub mod members;
 pub mod new_messages;
+pub mod ocr;
 pub mod output;
 pub mod search;
 pub mod sessions;
@@ -66,6 +67,11 @@ enum Commands {
         #[command(subcommand)]
         command: voice::VoiceCommand,
     },
+    /// 离线图片文字识别（PaddleOCR PP-OCRv4 ONNX，方案 A 动态加载）
+    Ocr {
+        #[command(subcommand)]
+        command: ocr::OcrCommand,
+    },
     /// 增量同步：pull → 处理 → ack
     Sync {
         #[command(subcommand)]
@@ -99,6 +105,9 @@ enum Commands {
         chat: String,
         #[arg(long)]
         transcribe: bool,
+        /// 对图片消息执行离线 PaddleOCR 文字识别
+        #[arg(long)]
+        ocr: bool,
         /// 消息数量
         #[arg(short = 'n', long, default_value = "50")]
         limit: usize,
@@ -337,6 +346,9 @@ enum Commands {
         /// 分页偏移
         #[arg(long, default_value = "0")]
         offset: usize,
+        /// 翻页游标（原样传回上页 next_cursor）
+        #[arg(long)]
+        cursor: Option<String>,
         /// 起始时间 YYYY-MM-DD
         #[arg(long)]
         since: Option<String>,
@@ -541,6 +553,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         Commands::History {
             chat,
             transcribe,
+            ocr,
             cursor,
             limit,
             offset,
@@ -553,6 +566,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         } => history::cmd_history(
             chat,
             transcribe,
+            ocr,
             cursor,
             limit,
             offset,
@@ -639,6 +653,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         Commands::Sync { command } => sync::run(command),
         Commands::Asr { command } => voice::asr(command),
         Commands::Voice { command } => voice::voice(command),
+        Commands::Ocr { command } => ocr::run(command),
         Commands::NewMessages { limit, json } => new_messages::cmd_new_messages(
             limit,
             OutputOpts {
@@ -703,6 +718,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             kinds,
             limit,
             offset,
+            cursor,
             since,
             until,
             json,
@@ -711,6 +727,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             kinds,
             limit,
             offset,
+            cursor,
             since,
             until,
             OutputOpts {
@@ -844,6 +861,9 @@ impl Cli {
         matches!(
             self.command,
             Commands::Asr { .. }
+                | Commands::Ocr {
+                    command: ocr::OcrCommand::Install { .. } | ocr::OcrCommand::Status { .. }
+                }
                 | Commands::Daemon {
                     cmd: DaemonCommands::Stop | DaemonCommands::Status { .. }
                 }

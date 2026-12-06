@@ -1,24 +1,21 @@
-# wechatcli 0.7.0
+# wechatcli 0.8.0
 
-面向 Agent 的 macOS 微信消息读取器：单二进制 wx，提供 CLI 和 MCP stdio，
-支持会话、联系人、群成员、消息搜索、可确认的增量同步和离线语音转写。不发送消息。
+面向 Agent 的 **macOS + Windows** 微信 4.x 消息读取器：单二进制 `wx`，提供 CLI 和 MCP stdio，
+支持会话、联系人、群成员、消息搜索、可确认的增量同步、离线语音转写（SenseVoice）以及离线图片文字识别（PaddleOCR）。不发送消息。
 
 在上游 wx-cli / wx-cli-again 的读取解析能力上重构，ChatMe 仅作参考：
-SQLCipher 在线只读访问加密库，不解密整库落盘；密钥进入 macOS Keychain；
-空闲 ingest 只检查文件状态、不写盘；语音解码与识别在内存进行。
-普通查询可能更新必要状态或日志，“空闲零写入”指 daemon 无新消息时的 ingest 循环。
+SQLCipher 在线只读访问加密库，不解密整库落盘；密钥进入系统安全存储（macOS Keychain / Windows DPAPI）；
+空闲 ingest 只检查文件状态、不写盘；语音解码/转写与图片 `.dat` 解密/OCR 全程在内存进行，不落盘明文媒体文件。
+**绝不原地重签名或修改官方微信安装文件**，完整保留微信自带截图、自动更新和系统权限。
 
 ## 要求与安装
 
-微信升级后恢复：在系统自带“终端”运行 `sh scripts/wechat-after-upgrade.sh --check`；本人使用 `--fix` 逐步确认，详见 [部署清单](docs/deploy-new-mac.md#2-系统权限与微信重签名你在新-mac-上做)。
-
-部署到另一台 Mac：按 [新 Mac 部署清单](docs/deploy-new-mac.md) 逐项执行。
-给 AI Agent 对接：把 [Agent 对接手册](docs/AGENT_GUIDE.md) 交给 Agent 阅读。
-
-- macOS、微信 4.x 已安装且已登录。主要验收平台为 Apple Silicon。
-  安装器接受 arm64/x86_64，Intel 的取钥和语音原生库仍需独立本机验收。
-- Rust stable（cargo/rustc）、Xcode Command Line Tools、Python 3（验收脚本）。
-- 首次构建联网下载 Rust 依赖与 sherpa-onnx 原生静态包；查询与已安装模型识别离线运行。
+- **macOS（Apple Silicon，微信 4.x）**：`sh scripts/install.sh`（支持 `--sign '<证书>'`）；微信升级后运行 `sh scripts/wechat-after-upgrade.sh --check` 检查。如需取钥，**切勿原地重签名 `/Applications/WeChat.app`**，请使用零修改隔离临时副本脚本 `sh scripts/macos-temp-extract.sh --run`。
+- **Windows（x86_64，微信 4.x）**：在 PowerShell 运行 `.\scripts\install.ps1`；Windows 下通过标准管理员内存只读扫描取钥，**天然无需修改微信安装文件**，密钥以 Windows DPAPI 加密存储在 `~/.wechatcli/keys.dpapi`。
+- 部署到另一台 Mac：按 [新 Mac 部署清单](docs/deploy-new-mac.md) 逐项执行。
+- 给 AI Agent 对接：把 [Agent 对接手册](docs/AGENT_GUIDE.md) 交给 Agent 阅读。
+- Rust stable（cargo/rustc）、macOS 需 Xcode Command Line Tools、Windows 需 MSVC Build Tools、Python 3（验收脚本）。
+- 首次构建联网下载 Rust 依赖与 sherpa-onnx 原生静态包；OCR 采用 `ort` 动态加载方案（方案 A），避免与 `sherpa-onnx` 产生 ONNX Runtime 符号冲突；查询与已安装模型识别全程离线运行。
 - 本项目仅本地源码安装，没有远程 release 或 npm 包。
 
 在仓库根目录运行：
@@ -34,42 +31,32 @@ SQLCipher 在线只读访问加密库，不解密整库落盘；密钥进入 mac
 
     export PATH="$HOME/.local/bin:$PATH"
 
-### 首次权限和取钥
+### 首次权限和取钥（绝不修改官方微信安装文件）
 
-以下由用户在本机 GUI 终端执行，安装器只打印指引。
+#### macOS（隔离临时副本方案，保护截图与官方权限）
 
-1. 系统设置 → 隐私与安全性 → 完全磁盘访问权限，添加终端，重新打开终端。
-2. 检查微信签名（命令如下）。Hardened Runtime 可能阻止内存读取与 LLDB hook。
-   如果取钥被阻止，可以退出微信后决定是否重签名。
-   这会替换官方签名，降低代码完整性保障，可能影响更新、权限和启动；
-   **恢复方法是从 App Store 或微信官网下载并重新安装官方微信**。
-   不需要关闭 SIP，不建议修改 TCC 数据库。
-3. 重新打开微信并登录，提取密钥，再用普通用户授权 Keychain。
+1. 系统设置 → 隐私与安全性 → 完全磁盘访问权限，添加系统自带“终端”，重新打开终端。
+2. **切勿对 `/Applications/WeChat.app` 原地执行 `codesign`**（会破坏微信截图功能、自动更新与 TCC 权限）。
+3. 先完全退出官方微信（⌘Q），运行隔离临时副本取钥脚本（取钥完成后自动删除临时副本，官方微信保持原样）：
 
-    codesign -dv /Applications/WeChat.app 2>&1
-
-    # 可选且有上述风险；用户手动执行，先退出微信
-    sudo codesign --force --deep --sign - /Applications/WeChat.app
-
-    # 首次提取
-    sudo "$HOME/.local/bin/wx" init
-    # 后续命令均使用普通用户
-    "$HOME/.local/bin/wx" keychain authorize
+    sh scripts/macos-temp-extract.sh --dry-run   # 预览步骤
+    sh scripts/macos-temp-extract.sh --run       # 临时副本一次性取钥并自动清理
+    wx keychain authorize
     wx doctor --json
     wx doctor --disk --json
 
-内存扫描未命中时，可使用 LLDB hook 捕获数据库打开时的密钥：
+#### Windows（原生无需修改微信）
 
-    sudo "$HOME/.local/bin/wx" key extract --hook-seconds 120
-    wx keychain authorize
+1. 正常登录 Windows 微信 4.x（`Weixin.exe`）。
+2. 右键“终端 / PowerShell”选择“以管理员身份运行”，执行取钥：
 
-已打开的数据库不会重新触发 hook：先停留在微信登录界面，启动提取，看到“LLDB 正在附加，等待 120s（到期自动 detach）…”后再登录；
-该提示仅表示子进程已启动，若随后报告附加错误，需处理后重试。
-必要时在等待期间打开相关会话。不要假定 SSH 与本机终端的取钥权限相同。
-升级或重新构建的 ad-hoc 签名可能使 Keychain 授权失效，再运行
-wx keychain authorize 并选择“始终允许”。稳定证书签名见
-[开发签名](docs/dev-signing.md)。
-keychain_auth_required 需授权；keychain_timeout 需检查登录钥匙串是否解锁。
+    wx init
+    # 后续查询均在普通用户终端运行
+    wx doctor --json
+    wx doctor --disk --json
+
+升级或重新构建的 ad-hoc 签名可能使 macOS Keychain 授权失效，再运行
+`wx keychain authorize` 并选择“始终允许”。稳定证书签名见 [开发签名](docs/dev-signing.md)。
 不要将密钥或真实查询输出复制到 issue、日志或报告。
 
 ## 常用命令
@@ -81,11 +68,15 @@ keychain_auth_required 需授权；keychain_timeout 需检查登录钥匙串是�
     wx history '<会话>' --json -n 20
     wx search '<关键词>' --in '<会话>' --json -n 20
     wx sync status --json
-    wx asr install                  # 可选，独立下载并校验模型
+    wx asr install                  # 可选，独立下载并校验 SenseVoice 语音模型
     wx asr status --json
     wx voice transcribe '<会话>' '<msg_key 或 server_id>' --json
     wx history '<会话>' --transcribe --json -n 10
-    wx attachments '<会话>' --json
+    wx ocr install                  # 可选，独立下载并校验 PaddleOCR PP-OCRv4 模型（支持 --from 离线目录）
+    wx ocr status --json
+    wx ocr recognize '<会话>' '<msg_key 或 attachment_id>' --json
+    wx history '<会话>' --ocr --json -n 10
+    wx attachments '<会话>' --json  # 支持 --cursor 稳定翻页
     wx daemon status
     wx daemon stop
 

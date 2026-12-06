@@ -169,17 +169,18 @@ fn start_daemon() -> Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let stdout_stdio = std::process::Stdio::null();
         let stderr_stdio = std::process::Stdio::null();
-        let child = std::process::Command::new(&exe)
+        let _child = std::process::Command::new(&exe)
             .env("WX_DAEMON_MODE", "1")
             .stdin(std::process::Stdio::null())
             .stdout(stdout_stdio)
             .stderr(stderr_stdio)
-            .creation_flags(0x00000008) // DETACHED_PROCESS
+            .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
             .spawn()
             .context("无法启动 daemon 进程")?;
-        child_pid = child.id();
     }
 
     drop(reservation);
@@ -252,17 +253,36 @@ fn ping_unix() -> Result<bool> {
 }
 
 #[cfg(windows)]
+const WINDOWS_PIPE_NAME: &str = r"\\.\pipe\wx-cli-daemon";
+
+#[cfg(windows)]
+fn open_windows_pipe() -> Result<std::fs::File> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(WINDOWS_PIPE_NAME)
+        {
+            Ok(file) => return Ok(file),
+            // ERROR_PIPE_BUSY (231): briefly retry while server rotates pipe instance.
+            Err(e) if e.raw_os_error() == Some(231) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => return Err(e).context("连接 daemon named pipe 失败"),
+        }
+    }
+}
+
+#[cfg(windows)]
 fn ping_windows() -> Result<bool> {
-    use interprocess::local_socket::{prelude::*, GenericNamespaced, Stream};
-
-    let name = "wx-cli-daemon".to_ns_name::<GenericNamespaced>()?;
-    let stream = Stream::connect(name)?;
-    let mut reader = BufReader::new(stream);
-
+    let mut stream = open_windows_pipe()?;
     let req = serde_json::to_string(&Request::Ping)? + "\n";
-    reader.get_mut().write_all(req.as_bytes())?;
+    stream.write_all(req.as_bytes())?;
+    stream.flush()?;
 
     let mut line = String::new();
+    let mut reader = BufReader::new(stream);
     reader.read_line(&mut line)?;
 
     let resp: Response = serde_json::from_str(&line)?;
@@ -469,20 +489,13 @@ fn send_unix(req: Request) -> Result<Response> {
 
 #[cfg(windows)]
 fn send_windows(req: Request) -> Result<Response> {
-    use interprocess::local_socket::{prelude::*, GenericNamespaced, Stream};
-
-    let name = "wx-cli-daemon"
-        .to_ns_name::<GenericNamespaced>()
-        .context("构造 pipe name 失败")?;
-    let stream = Stream::connect(name).context("连接 daemon named pipe 失败")?;
-
-    // interprocess::Stream 同时实现 Read + Write，但需要拆分读写端
-    let mut reader = BufReader::new(stream);
-
+    let mut stream = open_windows_pipe()?;
     let req_str = serde_json::to_string(&req)? + "\n";
-    reader.get_mut().write_all(req_str.as_bytes())?;
+    stream.write_all(req_str.as_bytes())?;
+    stream.flush()?;
 
     let mut line = String::new();
+    let mut reader = BufReader::new(stream);
     reader.read_line(&mut line)?;
 
     let resp: Response = serde_json::from_str(&line).context("解析 daemon 响应失败")?;

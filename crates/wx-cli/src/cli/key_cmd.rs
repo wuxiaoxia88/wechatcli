@@ -95,6 +95,9 @@ pub fn cmd_key_list(json: bool, show_secrets: bool) -> Result<()> {
             }))?
         );
     } else {
+        #[cfg(target_os = "windows")]
+        println!("密钥存储: Windows DPAPI (~/.wechatcli/keys.dpapi)");
+        #[cfg(not(target_os = "windows"))]
         println!("密钥存储: macOS Keychain");
         println!("数据目录: {}", cfg.db_dir.display());
         println!("共 {} 个密钥", rows.len());
