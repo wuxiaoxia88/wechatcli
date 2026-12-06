@@ -186,12 +186,17 @@ fn run_checks() -> Vec<Check> {
         } else {
             "其他"
         };
+        let (ok, detail) = match kind {
+            "Hardened Runtime" => (true, "Hardened Runtime（官方完整签名，推荐）"),
+            "ad-hoc" => (true, "ad-hoc（建议恢复官方微信以保留截图等功能）"),
+            other => (false, other),
+        };
         out.push(Check {
-                missing_sources: Vec::new(),
+            missing_sources: Vec::new(),
             name: "WeChat 签名".into(),
-            ok: kind == "ad-hoc",
-            detail: kind.into(),
-            fix: Some("Hardened Runtime 取钥前需重签名：退出微信，运行 sudo codesign --force --deep --sign - /Applications/WeChat.app，然后重启微信并运行 sudo wx key extract --hook-seconds 90".into()),
+            ok,
+            detail: detail.into(),
+            fix: Some("如需取钥切勿原地重签名 /Applications/WeChat.app，请运行 sh scripts/macos-temp-extract.sh --run 通过临时副本一次性取钥".into()),
         });
     }
 
@@ -255,7 +260,7 @@ fn run_checks() -> Vec<Check> {
     // keys + missing shards
     if let Some(ref c) = cfg {
         let current = config::wechat_version();
-        out.push(Check { missing_sources: Vec::new(), name:"微信版本变化".into(), ok:version_matches(&c.wechat_version, &current), detail:if c.wechat_version.is_empty(){"未记录，下次取钥时写入".into()}else if current==c.wechat_version{"版本一致".into()}else{"版本已变化或无法读取".into()}, fix:Some("微信升级可能需重新签名：sudo codesign --force --deep --sign - /Applications/WeChat.app；重启微信后 sudo wx key extract --hook-seconds 90".into()) });
+        out.push(Check { missing_sources: Vec::new(), name:"微信版本变化".into(), ok:version_matches(&c.wechat_version, &current), detail:if c.wechat_version.is_empty(){"未记录，下次取钥时写入".into()}else if current==c.wechat_version{"版本一致".into()}else{"版本已变化或无法读取".into()}, fix:Some("微信已升级；若 SQLCipher 在线打开正常则无需重取密钥。如出现缺钥，切勿原地重签名官方微信，请运行 sh scripts/macos-temp-extract.sh --run 临时副本取钥".into()) });
         let keys_ok = true;
         let (n_keys, known) = if keys_ok {
             load_known_entries(&c.db_dir)
