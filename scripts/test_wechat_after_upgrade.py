@@ -135,7 +135,7 @@ else: sys.exit(99)
         self.assertEqual(res.returncode, 0)
         self.assertIn('绝不触碰 /Applications/WeChat.app', res.stdout)
         self.assertIn('ditto /Applications/WeChat.app <TMP_DIR>/WeChat.app', res.stdout)
-        self.assertIn('codesign --force --deep --sign - <TMP_DIR>/WeChat.app', res.stdout)
+        self.assertIn('codesign --force --deep --sign - --entitlements <TMP_DIR>/ent.plist <TMP_DIR>/WeChat.app', res.stdout)
         self.assertNotIn('codesign --force --deep --sign - /Applications/WeChat.app', res.stdout)
         self.assertNotIn('tccutil reset', TEMP_SCRIPT.read_text())
 

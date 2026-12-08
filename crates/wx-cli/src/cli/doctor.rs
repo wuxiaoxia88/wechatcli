@@ -20,10 +20,10 @@ struct Check {
 impl Check {
     fn known_key_gap(&self) -> bool {
         !self.missing_sources.is_empty()
-            && self.missing_sources.iter().all(|s| {
-                !scanner::is_critical_missing_db(s)
-                    || !wx_core::meta::shard_relevant(s, Some(false))
-            })
+            && self
+                .missing_sources
+                .iter()
+                .all(|s| !requires_database(s) || !wx_core::meta::shard_relevant(s, Some(false)))
     }
 }
 
@@ -47,6 +47,68 @@ mod coverage_tests {
         assert!(!check.known_key_gap());
         check.missing_sources.clear();
         assert!(!check.known_key_gap());
+    }
+
+    #[test]
+    fn probes_configured_sqlcipher_libraries_and_classifies_failures() {
+        const KEY: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+        const WRONG: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = std::env::temp_dir().join(format!("wx-doctor-probe-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let fixture = Fixture(root);
+        let database = |rel: &str, configured_key: &str| {
+            let path = fixture.0.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.execute_batch(&format!(
+                "PRAGMA key=\"x'{KEY}'\"; CREATE TABLE synthetic(id INTEGER);"
+            ))
+            .unwrap();
+            KeyEntry {
+                db_name: rel.into(),
+                enc_key: configured_key.into(),
+                salt: String::new(),
+            }
+        };
+        let known = [
+            database("session/session.db", KEY),
+            database("migrate/synthetic.db", WRONG),
+            database("message/message_resource.db", WRONG),
+            database("message/media_2.db", WRONG),
+            database("message/message_0.db", WRONG),
+        ];
+        assert!(sqlcipher_check(&fixture.0, &known[..1]).ok);
+        let optional = sqlcipher_check(&fixture.0, &known[..2]);
+        assert!(!optional.ok);
+        assert!(optional.known_key_gap());
+        for entry in &known[2..] {
+            let required = sqlcipher_check(&fixture.0, std::slice::from_ref(entry));
+            assert!(!required.ok);
+            assert!(!required.known_key_gap());
+        }
+        let check = sqlcipher_check(&fixture.0, &known);
+        assert!(!check.ok);
+        assert!(!check.known_key_gap());
+        assert_eq!(
+            check
+                .missing_sources
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            known[1..]
+                .iter()
+                .map(|entry| entry.db_name.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert!(check.detail.contains("已验证 1/5 个库"));
+        assert!(!check.detail.contains(KEY));
+        assert!(!check.detail.contains(WRONG));
     }
 }
 
@@ -246,10 +308,21 @@ fn run_checks() -> Vec<Check> {
     });
 
     if let Some(c) = &cfg {
+        let mut known = Vec::new();
         let access = wx_core::keystore::load_keys(&c.db_dir);
         let (ok, detail) = match access {
             Ok(keys) if keys.is_empty() => (false, "条目不存在".into()),
-            Ok(_) => (true, "ok".into()),
+            Ok(keys) => {
+                known = keys
+                    .into_iter()
+                    .map(|(db_name, enc_key)| KeyEntry {
+                        db_name,
+                        enc_key,
+                        salt: String::new(),
+                    })
+                    .collect();
+                (true, "ok".into())
+            }
             Err(e) => {
                 let error = wx_core::Error::from_anyhow(&e);
                 (false, format!("{}: {}", error.code, error.message))
@@ -265,17 +338,11 @@ fn run_checks() -> Vec<Check> {
         if !ok {
             return out;
         }
-    }
-    // keys + missing shards
-    if let Some(ref c) = cfg {
+
+        // keys + missing shards
         let current = config::wechat_version();
         out.push(Check { missing_sources: Vec::new(), name:"微信版本变化".into(), ok:version_matches(&c.wechat_version, &current), detail:if c.wechat_version.is_empty(){"未记录，下次取钥时写入".into()}else if current==c.wechat_version{"版本一致".into()}else{"版本已变化或无法读取".into()}, fix:Some("微信已升级；若 SQLCipher 在线打开正常则无需重取密钥。如出现缺钥，切勿原地重签名官方微信，请运行 sh scripts/macos-temp-extract.sh --run 临时副本取钥".into()) });
-        let keys_ok = true;
-        let (n_keys, known) = if keys_ok {
-            load_known_entries(&c.db_dir)
-        } else {
-            (0, Vec::new())
-        };
+        let n_keys = known.len();
         out.push(Check {
             missing_sources: Vec::new(),
             name: "数据库密钥".into(),
@@ -391,34 +458,16 @@ fn run_checks() -> Vec<Check> {
                 optional.iter().map(|m| m.rel.clone()).collect();
         }
 
-        // SQLCipher online probe
-        if let Some(session_key) = read_key_for(&c.db_dir, "session/session.db") {
-            let session_path = c.db_dir.join("session/session.db");
-            let online =
-                crate::crypto::sqlcipher::open_encrypted_readonly(&session_path, &session_key);
-            out.push(Check {
-                missing_sources: Vec::new(),
-                name: "SQLCipher 在线打开".into(),
-                ok: online.is_ok(),
-                detail: if online.is_ok() {
-                    "session.db OK".into()
-                } else {
-                    format!("{:#}", online.err().unwrap())
-                },
-                fix: Some(format!(
-                    "确认密钥与微信版本匹配；{}",
-                    config::RECOMMENDED_KEY_EXTRACT
-                )),
-            });
-        }
+        out.push(sqlcipher_check(&c.db_dir, &known));
 
-        // FTS key
-        let fts = read_key_for(&c.db_dir, "message/message_fts.db");
+        let fts = known
+            .iter()
+            .any(|entry| entry.db_name == "message/message_fts.db");
         out.push(Check {
             missing_sources: Vec::new(),
             name: "message_fts 密钥".into(),
-            ok: fts.is_some(),
-            detail: if fts.is_some() {
+            ok: fts,
+            detail: if fts {
                 "已配置（search 可走 FTS）".into()
             } else {
                 "缺失（search 将回退全库扫描）".into()
@@ -465,17 +514,67 @@ fn daemon_health_states() {
     assert!(failed.fix.is_some());
 }
 
-fn load_known_entries(db_dir: &Path) -> (usize, Vec<KeyEntry>) {
-    let known: Vec<_> = wx_core::keystore::load_keys(db_dir)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(db_name, enc_key)| KeyEntry {
-            db_name,
-            enc_key,
-            salt: String::new(),
-        })
-        .collect();
-    (known.len(), known)
+const INVALID_DB_PATH: &str = "<无效相对路径>";
+
+fn requires_database(rel: &str) -> bool {
+    let normalized = rel.replace('\\', "/");
+    normalized == INVALID_DB_PATH
+        || scanner::is_critical_missing_db(&normalized)
+        || normalized == "message/message_resource.db"
+        || normalized
+            .strip_prefix("message/media_")
+            .and_then(|n| n.strip_suffix(".db"))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn sqlcipher_check(db_dir: &Path, known: &[KeyEntry]) -> Check {
+    let mut check = Check {
+        name: "SQLCipher 在线打开".into(),
+        ok: true,
+        detail: String::new(),
+        fix: None,
+        missing_sources: Vec::new(),
+    };
+    let mut invalid_paths = 0;
+    for entry in known {
+        let rel = entry.db_name.replace('\\', "/");
+        if rel.is_empty()
+            || rel.contains(':')
+            || rel.split('/').any(|part| {
+                part.is_empty() || part == "." || part == ".." || part.chars().any(char::is_control)
+            })
+        {
+            invalid_paths += 1;
+            continue;
+        }
+        // The shared opener validates sqlite_master. Drop each connection before opening the next.
+        if crate::crypto::sqlcipher::open_encrypted_readonly(&db_dir.join(&rel), &entry.enc_key)
+            .is_err()
+        {
+            check.missing_sources.push(rel);
+        }
+    }
+    check.ok = invalid_paths == 0 && check.missing_sources.is_empty();
+    check.detail = format!(
+        "已验证 {}/{} 个库",
+        known.len() - invalid_paths - check.missing_sources.len(),
+        known.len()
+    );
+    if !check.missing_sources.is_empty() {
+        check.detail.push_str("；打开失败：");
+        check.detail.push_str(&check.missing_sources.join("、"));
+    }
+    if invalid_paths > 0 {
+        check
+            .detail
+            .push_str(&format!("；{invalid_paths} 个无效相对路径"));
+        // Invalid paths are never treated as optional gaps.
+        check.missing_sources.push(INVALID_DB_PATH.into());
+    }
+    if !check.ok {
+        check.fix = Some("请核对失败库的配置和密钥，再运行 wx doctor --json".into());
+    }
+    check
 }
 
 fn format_missing_preview(items: &[scanner::MissingDb], max: usize) -> String {
@@ -502,10 +601,6 @@ fn find_wechat_pid() -> Option<u32> {
         .trim()
         .parse()
         .ok()
-}
-
-fn read_key_for(db_dir: &Path, rel: &str) -> Option<String> {
-    wx_core::keystore::load_keys(db_dir).ok()?.remove(rel)
 }
 
 fn version_matches(recorded: &str, current: &str) -> bool {
