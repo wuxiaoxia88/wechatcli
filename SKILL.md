@@ -25,7 +25,7 @@ wx timeline --json -n 50
 wx timeline --json -n 50 --cursor '<next_cursor>'
 wx attachments '<chat>' --json
 wx attachments '<chat>' --json --cursor '<next_cursor>'
-wx ocr status --json
+wx ocr status --json  # 系统内置 OCR，Windows 需简体中文 OCR 语言包
 wx ocr recognize '<chat>' '<msg_key|attachment_id>' --json
 wx history '<chat>' --ocr --json -n 20
 wx export '<chat>' --json

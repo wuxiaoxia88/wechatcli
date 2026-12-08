@@ -67,7 +67,7 @@ enum Commands {
         #[command(subcommand)]
         command: voice::VoiceCommand,
     },
-    /// 离线图片文字识别（PaddleOCR PP-OCRv4 ONNX，方案 A 动态加载）
+    /// 离线图片文字识别（系统内置 OCR）
     Ocr {
         #[command(subcommand)]
         command: ocr::OcrCommand,
@@ -105,7 +105,7 @@ enum Commands {
         chat: String,
         #[arg(long)]
         transcribe: bool,
-        /// 对图片消息执行离线 PaddleOCR 文字识别
+        /// 对图片消息执行系统内置 OCR 文字识别
         #[arg(long)]
         ocr: bool,
         /// 消息数量

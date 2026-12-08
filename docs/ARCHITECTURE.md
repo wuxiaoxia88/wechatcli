@@ -1,6 +1,6 @@
 # wechatcli 架构与里程碑
 
-状态：M0–M6k（v0.7.0）已完成并通过本机端到端验收；正在推进 **v0.8.0（M7–M10）** 全面升级：性能与资源治理、Windows 全面支持、PaddleOCR 离线图片识别（方案 A）、以及 macOS 零修改官方微信取钥方案。依据见 `docs/research/wx-cli-again.md`、`docs/research/chatme.md`。
+状态：v0.9.0（M11）将图片识别切换到系统 OCR。v0.8.0 的性能治理、Windows 支持和 macOS 官方微信零修改取钥见第 11 节。
 
 ## 1. 目标
 
@@ -9,7 +9,7 @@
 1. 解密读取：会话、联系人、群、消息（含引用/链接/文件/系统消息的结构化解析）。
 2. 增量同步：可断点续传、不丢不重（至少一次 + 稳定消息键去重）。
 3. 语音转文字：本地 SenseVoice，完全离线。
-4. 图片文字识别（OCR，v0.8 新增）：本地 PaddleOCR（PP-OCRv4/v5 ONNX，`ort` 动态加载方案 A），完全离线、全程内存解密与识别。
+4. 图片文字识别（OCR）：macOS Vision 或 Windows.Media.Ocr，离线识别，全程内存解密与解码。
 5. 磁盘占用有硬上界，空闲时零写入；macOS 不原地修改或重签名 `/Applications/WeChat.app`。
 
 不做：HTTP API、launchd/Windows Service 常驻、Webhook、Linux 适配、微信 3.x、发消息。
@@ -209,19 +209,9 @@ wx daemon {status,stop,logs}
    - `config.rs` 完善 Windows `%APPDATA%\Tencent\xwechat\config\*.ini` 及 `%USERPROFILE%\Documents\xwechat_files` 数据目录自动探测。
 4. **构建与脚本**：新增 `scripts/install.ps1`、`scripts/uninstall.ps1` 及 `windows-sys` 最小特性依赖，确保 Windows 条件编译与跨平台单测完整。
 
-### 11.3 M9：PaddleOCR 离线图片识别服务（方案 A）
+### 11.3 M9：v0.8.0 图片识别接口
 
-1. **架构选型（方案 A）**：
-   - 使用 Rust `ort`（开启 `load-dynamic` 特性，**不静态链接 ONNX Runtime**，彻底避免与 `sherpa-onnx` 静态内置 `libonnxruntime` 发生符号冲突）。
-   - `wx ocr install` 按需下载并校验 **PP-OCRv4/v5 ONNX 模型**（`det.onnx`、`rec.onnx`、可选 `cls.onnx`、字符字典 `ppocr_keys_v1.txt`）及对应平台的 `onnxruntime` 动态库（macOS `.dylib` / Windows `.dll`）到 `~/.wechatcli/models/ocr/`。
-2. **全内存流水线（遵守 D1/D6）**：
-   - 复用 `attachment::resolver` + `attachment::decoder` 直接将加密 `.dat` 在内存中解密为原始图片字节（JPEG/PNG/WEBP/GIF/BMP），经 `image` crate 解码为 RGB 像素缓冲，全程不落盘明文图片。
-   - 推理管线：DBNet 文本检测（缩放归一化 → 概率图阈值化 → 连通域/外接框提取与扩张）→ 按阅读顺序排序裁切与透视/缩放归一化 → SVTR 文本识别 + CTC 贪心解码（映射词典）。
-   - 有界异步队列 + 空闲超时自动释放模型内存（`idle_seconds`）+ 同键并发合并（singleflight）。
-3. **缓存与接口**：
-   - `state.db` 升级至 **schema v4**，新增 `ocr_result(account_id, image_md5, model_id, text, boxes_json, avg_confidence, created_at)` 表，仅存识别文本与轻量元数据。
-   - CLI：`wx ocr install | status`、`wx ocr recognize <chat> <msg_key|attachment_id>`、`wx history/sync pull --ocr`。
-   - MCP：新增 `ocr_image` 工具（共 12 个工具），`get_messages` / `sync_pull` 支持可选 `ocr: true`。
+M9 引入图片 OCR 的 CLI、IPC、MCP 和 `state.db` v4 文本缓存。v0.9.0 保留这些接口，系统实现见第 12 节。
 
 ### 11.4 M10：macOS 零修改官方微信取钥与 v0.8 收口
 
@@ -235,5 +225,12 @@ wx daemon {status,stop,logs}
 |---|---|---|
 | **M7** | 性能、连接租借、搜索加速、Sync 读放大与 baseline 原子性、ASR singleflight、attachments 游标、冗余依赖清理 | 已完成 |
 | **M8** | Windows 全面支持（DPAPI keystore、4.x salt-adjacent 扫描、Windows daemon/IPC/文件原子写、PowerShell 脚本） | 已实现（Windows 真机运行待 Windows 环境验收） |
-| **M9** | PaddleOCR 离线图片识别（方案 A：`ort` `load-dynamic`、PP-OCRv4/v5、全内存解密、state.db v4 缓存、CLI + MCP） | 已实现（真实 ONNX 模型下载与识别待本机联网验收） |
+| **M9** | PaddleOCR 离线图片识别（方案 A：`ort` `load-dynamic`、PP-OCRv4/v5、全内存解密、state.db v4 缓存、CLI + MCP） | v0.8.0 实现，v0.9.0 由系统 OCR 接替 |
 | **M10** | macOS 零修改官方微信取钥（临时副本脚本、移除原地重签名引导）、v0.8.0 文档/Schema 收口与全量验证 | 已完成 |
+
+## 12. v0.9.0 系统 OCR（M11）
+
+- v0.8.0 在 daemon 中加载第二份 ONNX Runtime 时，创建检测会话触发原生崩溃。旧解码入口还会拒绝微信 wxgf / HEVC 图片。M11 移除了图片 OCR 的动态运行库和模型下载。
+- macOS 使用 Vision Accurate，优先简体中文和英文；wxgf 分离 HEVC 参数集与首个随机访问帧，VideoToolbox 解码后在内存中交给 Vision。Windows 使用 Windows.Media.Ocr，需安装简体中文语言功能，HEVC 通过 ffmpeg 内存管道解码。
+- 图像尺寸和 worker 并发受限，队列超时以 `ocr_timeout` 返回。识别缓存保持 v4 的 `ocr_result`，按系统后端的 `model_id` 区分，缓存仍只保存文本和框等元数据。
+- `wx ocr install` 是兼容入口，`wx ocr status` 报告系统能力。`wx doctor` 提示手动清理旧模型目录。

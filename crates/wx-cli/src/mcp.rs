@@ -76,7 +76,7 @@ fn tools() -> Vec<Tool> {
     tool::<Ack>("sync_ack", "确认 consumer 已处理的 next_cursor；仅改变本程序消费位置，幂等；无分页。"),
     tool::<Empty>("sync_status", "读取同步状态、消费者位置和完整性；无分页。"),
     tool::<Voice>("transcribe_voice", "离线转写单条语音，message 为完整 msg_key 或 server_id；chat 接受名称或 username；无分页，需安装模型。"),
-    tool::<ImageOcr>("ocr_image", "离线识别单条图片文字（PaddleOCR），message 为完整 msg_key 或 attachment_id；chat 接受名称或 username；无分页，需安装 OCR 模型。"),
+    tool::<ImageOcr>("ocr_image", "离线识别单条图片文字（系统内置 OCR），message 为完整 msg_key 或 attachment_id；chat 接受名称或 username；无分页。"),
 ]
 }
 fn parse<T: serde::de::DeserializeOwned>(v: Value) -> anyhow::Result<T> {

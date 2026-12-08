@@ -4,14 +4,14 @@ use std::path::PathBuf;
 
 #[derive(Subcommand)]
 pub enum OcrCommand {
-    /// 下载并校验 PaddleOCR PP-OCRv4 ONNX 模型（支持 --from 本地目录离线安装）
+    /// 兼容命令，系统内置 OCR 无需安装
     Install {
         #[arg(long)]
         from: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
-    /// 检查 PaddleOCR 模型与 ONNX Runtime 动态库安装状态
+    /// 检查系统 OCR 与 HEVC 解码能力
     Status {
         #[arg(long)]
         json: bool,
@@ -27,13 +27,21 @@ pub enum OcrCommand {
 }
 
 pub fn run(command: OcrCommand) -> Result<()> {
-    let root = crate::config::cli_dir().join("models");
     match command {
         OcrCommand::Install { from, json } => {
-            wx_core::ocr::models::install(&root, from.as_deref())?;
-            print_status(&root, json)
+            let message = if from.is_some() {
+                "OCR 由系统内置，无需安装；已忽略 --from"
+            } else {
+                "OCR 由系统内置，无需安装"
+            };
+            if json {
+                print_json(serde_json::json!({"message": message}))?;
+            } else {
+                println!("{message}");
+            }
+            Ok(())
         }
-        OcrCommand::Status { json } => print_status(&root, json),
+        OcrCommand::Status { json } => print_status(json),
         OcrCommand::Recognize { chat, id, json } => {
             let response = super::transport::send(crate::ipc::Request::OcrRecognize { chat, id })?;
             if json {
@@ -48,22 +56,25 @@ pub fn run(command: OcrCommand) -> Result<()> {
     }
 }
 
-fn print_status(root: &std::path::Path, json: bool) -> Result<()> {
-    let data = wx_core::ocr::models::status(root);
+fn print_json(data: serde_json::Value) -> Result<()> {
+    println!(
+        "{}",
+        serde_json::to_string(&wx_core::query::contract::envelope(data)?)?
+    );
+    Ok(())
+}
+
+fn print_status(json: bool) -> Result<()> {
+    let data = wx_core::ocr::status();
     if json {
-        println!(
-            "{}",
-            serde_json::json!({"data":[data],"meta":wx_core::model::Meta::default()})
-        );
+        print_json(data)?;
     } else {
         println!(
-            "{} installed={} models_present={} ort_runtime_ready={} verified={} bytes={}",
-            data["model_id"].as_str().unwrap_or(""),
-            data["installed"],
-            data["models_present"],
-            data["ort_runtime_ready"],
-            data["verified"],
-            data["size"]
+            "{} available={} languages={} hevc_decoder={}",
+            data["backend"].as_str().unwrap_or(""),
+            data["available"],
+            data["languages"],
+            data["hevc_decoder"].as_str().unwrap_or("")
         );
     }
     Ok(())

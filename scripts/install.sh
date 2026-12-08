@@ -72,6 +72,6 @@ cat <<'NEXT'
 2. 若需取钥，切勿原地重签名 /Applications/WeChat.app，请运行 sh scripts/macos-temp-extract.sh --run。
 3. "$HOME/.local/bin/wx" keychain authorize
 4. "$HOME/.local/bin/wx" asr install（可选，语音转文字）
-5. "$HOME/.local/bin/wx" ocr install（可选，PaddleOCR 图片识别）
+5. "$HOME/.local/bin/wx" ocr status（查看系统 OCR 可用性）
 6. 按 docs/integrations.md 配置 Agent，使用 wx 的绝对路径。
 NEXT

@@ -1,7 +1,7 @@
-//! Stateful PaddleOCR service with `state.db` v4 text caching and per-image singleflight.
+//! Stateful system OCR service with `state.db` v4 text caching and per-image singleflight.
 use super::{
     engine::{OcrOutput, Queue},
-    models, read_image_in_memory, resolve_image_md5,
+    read_image_in_memory, resolve_image_md5, MODEL_ID,
 };
 use crate::{
     attachment::{AttachmentId, AttachmentKind},
@@ -31,7 +31,7 @@ pub struct Service {
     pub state_path: PathBuf,
     pub account: String,
     state: Mutex<Option<State>>,
-    in_flight: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    in_flight: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
 }
 
 struct InFlightGuard<'a> {
@@ -42,9 +42,7 @@ struct InFlightGuard<'a> {
 
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut map) = self.service.in_flight.try_lock() {
-            map.remove(&self.md5);
-        }
+        self.service.in_flight.lock().unwrap().remove(&self.md5);
         self.notify.notify_waiters();
     }
 }
@@ -56,7 +54,7 @@ impl Service {
             state_path,
             account,
             state: Mutex::new(None),
-            in_flight: tokio::sync::Mutex::new(HashMap::new()),
+            in_flight: Mutex::new(HashMap::new()),
         }
     }
 
@@ -70,7 +68,7 @@ impl Service {
             .conn
             .query_row(
                 "SELECT text,boxes_json,avg_confidence FROM ocr_result WHERE account_id=?1 AND image_md5=?2 AND model_id=?3",
-                params![self.account, image_md5, models::MODEL_ID],
+                params![self.account, image_md5, MODEL_ID],
                 |r| {
                     let text: String = r.get(0)?;
                     let boxes_json: String = r.get(1)?;
@@ -81,7 +79,7 @@ impl Service {
                             text,
                             boxes,
                             avg_confidence: avg_confidence as f32,
-                            model_id: models::MODEL_ID.into(),
+                            model_id: MODEL_ID.into(),
                             elapsed_ms: 0,
                         },
                         image_md5: image_md5.to_owned(),
@@ -131,37 +129,38 @@ impl Service {
             if let Some(cached) = self.lookup_cached(&md5)? {
                 return Ok(cached);
             }
-            let waiter = {
-                let mut map = self.in_flight.lock().await;
+            let wait = {
+                let mut map = self.in_flight.lock().unwrap();
                 if let Some(cached) = self.lookup_cached(&md5)? {
                     return Ok(cached);
                 }
                 if let Some(existing) = map.get(&md5) {
-                    Some(Arc::clone(existing))
+                    let mut wait = Box::pin(existing.clone().notified_owned());
+                    // Register before unlocking, so completion cannot race the first poll.
+                    wait.as_mut().enable();
+                    Ok(wait)
                 } else {
                     let notify = Arc::new(tokio::sync::Notify::new());
                     map.insert(md5.clone(), Arc::clone(&notify));
-                    drop(map);
-                    let _guard = InFlightGuard {
+                    Err(InFlightGuard {
                         service: self,
                         md5: md5.clone(),
                         notify,
-                    };
+                    })
+                }
+            };
+            match wait {
+                Ok(wait) => wait.await,
+                Err(_guard) => {
                     let image = read_image_in_memory(db, id).await?;
                     let output = self.queue.recognize(image.decoded.data).await?;
                     self.store(&image.md5, &output)?;
-                    let mut map = self.in_flight.lock().await;
-                    map.remove(&md5);
-                    drop(map);
                     return Ok(OcrRecognition {
                         output,
                         image_md5: image.md5,
                         cached: false,
                     });
                 }
-            };
-            if let Some(notify) = waiter {
-                notify.notified().await;
             }
         }
     }

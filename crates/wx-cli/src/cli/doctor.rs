@@ -74,7 +74,16 @@ pub fn cmd_doctor(json: bool, fix: bool, disk: bool) -> Result<()> {
         )?;
         return Ok(());
     }
-    let checks = run_checks();
+    let mut checks = run_checks();
+    if config::cli_dir().join("models/ocr").is_dir() {
+        checks.push(Check {
+            name: "旧 OCR 模型目录".into(),
+            ok: true,
+            detail: "系统 OCR 已启用，可手动删除 ~/.wechatcli/models/ocr/".into(),
+            fix: None,
+            missing_sources: Vec::new(),
+        });
+    }
     if json {
         let arr: Vec<_> = checks
             .iter()

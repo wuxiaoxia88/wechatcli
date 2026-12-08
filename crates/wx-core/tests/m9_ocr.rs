@@ -11,17 +11,16 @@ use wx_core::{
     attachment::{AttachmentId, AttachmentKind},
     cache::DbCache,
     ocr::{
-        engine::{OcrBackend, OcrOutput, Queue, Settings},
-        models,
-        pipeline::TextBox,
+        engine::{OcrBackend, OcrOutput, Queue, Settings, TextBox},
         service::Service,
+        MODEL_ID,
     },
 };
 
 const KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-struct FakePaddleOcr(Arc<AtomicUsize>);
-impl OcrBackend for FakePaddleOcr {
+struct FakeOcr(Arc<AtomicUsize>);
+impl OcrBackend for FakeOcr {
     fn recognize(&mut self, image_bytes: &[u8]) -> anyhow::Result<OcrOutput> {
         // Verify we received real decoded PNG bytes purely in memory.
         assert!(image_bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]));
@@ -37,7 +36,7 @@ impl OcrBackend for FakePaddleOcr {
                 confidence: 0.98,
             }],
             avg_confidence: 0.98,
-            model_id: models::MODEL_ID.into(),
+            model_id: MODEL_ID.into(),
             elapsed_ms: 2,
         })
     }
@@ -142,12 +141,16 @@ async fn d6_ocr_decrypts_in_memory_caches_text_and_coalesces_concurrent_requests
 
     // Warm SQLite WAL/SHM before observing D6 filesystem invariants.
     let _state = wx_core::state::State::open(&data.join("state.db"), "synthetic").unwrap();
+    rusqlite::Connection::open(data.join("state.db")).unwrap().execute(
+        "INSERT INTO ocr_result VALUES ('synthetic', ?1, 'ppocr-v4-mobile', 'old cached output', '[]', 0, 0)",
+        [md5_hex],
+    ).unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
     let service = Arc::new(Service::new(
         Queue::with_factory(
             Settings::default(),
-            Arc::new(move || Ok(Box::new(FakePaddleOcr(count.clone())))),
+            Arc::new(move || Ok(Box::new(FakeOcr(count.clone())))),
         )
         .unwrap(),
         data.join("state.db"),
@@ -234,67 +237,4 @@ async fn d6_ocr_decrypts_in_memory_caches_text_and_coalesces_concurrent_requests
     );
     assert_eq!(history["data"][0]["content"]["ocr_cached"], true);
     assert_eq!(history["meta"]["complete"], true);
-}
-
-#[test]
-#[ignore = "真实 PaddleOCR 模型与 ONNX Runtime 端到端推理验证；安装模型后运行 cargo test -p wx-core --test m9_ocr real_paddleocr_model -- --ignored --nocapture"]
-fn real_paddleocr_model() {
-    use wx_core::ocr::engine::{OcrBackend, PaddleOcr};
-    let models_root = wx_core::config::cli_dir().join("models");
-    let dir = models::model_dir(&models_root);
-    let mut engine = PaddleOcr::load(&dir, 960).expect("load real PaddleOCR model & ORT dylib");
-
-    // Draw clean high-contrast synthetic block digits "2026" on a white canvas (zero private data).
-    let mut img = image::RgbImage::from_pixel(320, 96, image::Rgb([255, 255, 255]));
-    let glyphs: [&[&str]; 4] = [
-        // 2
-        &["11111", "00001", "11111", "10000", "11111"],
-        // 0
-        &["11111", "10001", "10001", "10001", "11111"],
-        // 2
-        &["11111", "00001", "11111", "10000", "11111"],
-        // 6
-        &["11111", "10000", "11111", "10001", "11111"],
-    ];
-    let scale = 6u32;
-    for (gi, glyph) in glyphs.iter().enumerate() {
-        let ox = 48 + (gi as u32) * 56;
-        let oy = 24;
-        for (ry, row) in glyph.iter().enumerate() {
-            for (rx, ch) in row.bytes().enumerate() {
-                if ch == b'1' {
-                    for dy in 0..scale {
-                        for dx in 0..scale {
-                            img.put_pixel(
-                                ox + rx as u32 * scale + dx,
-                                oy + ry as u32 * scale + dy,
-                                image::Rgb([10, 10, 10]),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let mut png = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgb8(img)
-        .write_to(&mut png, image::ImageFormat::Png)
-        .unwrap();
-
-    let out = engine
-        .recognize(&png.into_inner())
-        .expect("real PaddleOCR inference");
-    eprintln!(
-        "real PaddleOCR output: text={:?} boxes={} avg_conf={:.3} elapsed_ms={}",
-        out.text,
-        out.boxes.len(),
-        out.avg_confidence,
-        out.elapsed_ms
-    );
-    assert!(!out.text.trim().is_empty(), "expected non-empty OCR text");
-    assert!(
-        out.text.contains("2026"),
-        "unexpected OCR text: {:?}",
-        out.text
-    );
 }
