@@ -65,7 +65,7 @@ if [ "$MODE" = "dry-run" ]; then
     echo "3. ditto /Applications/WeChat.app <TMP_DIR>/WeChat.app"
     echo "4. xattr -dr com.apple.quarantine <TMP_DIR>/WeChat.app"
     echo "5. codesign -d --entitlements - --xml $APP > <TMP_DIR>/ent.plist && codesign --force --deep --sign - --entitlements <TMP_DIR>/ent.plist <TMP_DIR>/WeChat.app   # 仅签临时副本并保留官方 entitlements（沙盒等），绝不签官方包"
-    echo "6. 启动 <TMP_DIR>/WeChat.app/Contents/MacOS/WeChat（继承终端权限，不改 TCC）"
+    echo "6. open -n <TMP_DIR>/WeChat.app   # 必须经 LaunchServices 启动，直接执行二进制会崩溃"
     echo "7. sudo \"$WX\" key extract --hook-seconds $HOOK_SECONDS    # 登录临时副本捕获密钥"
     echo "8. trap 自动退出临时副本进程并 rm -rf <TMP_DIR>"
     echo "9. \"$WX\" keychain authorize && \"$WX\" doctor --json"
@@ -97,6 +97,8 @@ case "$ans" in
 esac
 
 TMP_DIR=$(mktemp -d /tmp/wechatcli-extract-XXXXXX)
+# /tmp 是 /private/tmp 的符号链接；进程命令行里是真实路径，清理时按真实路径匹配。
+TMP_DIR=$(cd "$TMP_DIR" && pwd -P)
 chmod 700 "$TMP_DIR"
 TEMP_PID=""
 
@@ -128,8 +130,19 @@ fi
 codesign --force --deep --sign - --entitlements "$TMP_DIR/ent.plist" "$TMP_DIR/WeChat.app"
 
 echo "[temp-extract] 启动临时副本（停留在登录界面，先不要点击登录）..."
-"$TMP_DIR/WeChat.app/Contents/MacOS/WeChat" >/dev/null 2>&1 &
-TEMP_PID=$!
+# 必须经 LaunchServices（open）启动；直接执行二进制会在图形初始化时 SIGSEGV。
+open -n "$TMP_DIR/WeChat.app"
+TEMP_PID=""
+i=0
+while [ $i -lt 15 ] && [ -z "$TEMP_PID" ]; do
+    sleep 1
+    TEMP_PID=$(pgrep -f "^$TMP_DIR/WeChat.app/Contents/MacOS/WeChat" | head -n 1)
+    i=$((i + 1))
+done
+if [ -z "$TEMP_PID" ]; then
+    echo "错误: 临时微信副本未能启动，已中止。" >&2
+    exit 1
+fi
 sleep 3
 
 echo "[temp-extract] 启动密钥提取：看到 LLDB 附加提示后，请在临时微信窗口中登录（必要时滚动旧会话捕获冷分片）..."
