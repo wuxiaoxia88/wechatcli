@@ -94,7 +94,7 @@ async fn serve_unix(db: Arc<DbCache>, names: Arc<tokio::sync::RwLock<Arc<Names>>
         let names2 = Arc::clone(&names);
 
         tokio::spawn(async move {
-            if let Err(e) = handle_connection_unix(stream, db2, names2).await {
+            if let Err(e) = handle_connection_unix(stream, db2, names2, OCR.get()).await {
                 crate::event!("[server] 连接处理错误: {}", e);
             }
         });
@@ -106,6 +106,7 @@ async fn handle_connection_unix(
     stream: tokio::net::UnixStream,
     db: Arc<DbCache>,
     names: Arc<tokio::sync::RwLock<Arc<Names>>>,
+    ocr_service: Option<&wx_core::ocr::service::Service>,
 ) -> Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
@@ -143,11 +144,11 @@ async fn handle_connection_unix(
     );
     let resp = if cancelable_request {
         tokio::select! {
-            response = dispatch(req, &db, &names) => response,
+            response = dispatch(req, &db, &names, ocr_service) => response,
             _ = lines.next_line() => return Ok(()),
         }
     } else {
-        dispatch(req, &db, &names).await
+        dispatch(req, &db, &names, ocr_service).await
     };
     writer.write_all(resp.to_json_line()?.as_bytes()).await?;
     Ok(())
@@ -224,17 +225,22 @@ async fn handle_connection_windows(
     );
     let resp = if cancelable_request {
         tokio::select! {
-            response = dispatch(req, &db, &names) => response,
+            response = dispatch(req, &db, &names, OCR.get()) => response,
             _ = lines.next_line() => return Ok(()),
         }
     } else {
-        dispatch(req, &db, &names).await
+        dispatch(req, &db, &names, OCR.get()).await
     };
     writer.write_all(resp.to_json_line()?.as_bytes()).await?;
     Ok(())
 }
 
-async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Names>>) -> Response {
+async fn dispatch(
+    req: Request,
+    db: &DbCache,
+    names: &tokio::sync::RwLock<Arc<Names>>,
+    ocr_service: Option<&wx_core::ocr::service::Service>,
+) -> Response {
     let transcribe = matches!(
         &req,
         Request::History {
@@ -267,9 +273,7 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
     }
     if let Request::OcrRecognize { chat, id } = &req {
         let result: Result<serde_json::Value> = async {
-            let service = OCR
-                .get()
-                .ok_or_else(|| anyhow::anyhow!("ocr unavailable"))?;
+            let service = ocr_service.ok_or_else(|| anyhow::anyhow!("ocr unavailable"))?;
             let names = names.read().await.clone();
             let attachment_id = wx_core::ocr::service::resolve(db, &names, chat, id).await?;
             let result = service.recognize_attachment(db, &attachment_id).await?;
@@ -292,7 +296,7 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
         }
     }
     if ocr && response.ok {
-        let result = match OCR.get() {
+        let result = match ocr_service {
             Some(service) => service.enrich_response(db, &mut response.data).await,
             None => Err(anyhow::anyhow!("ocr unavailable")),
         };
@@ -773,10 +777,15 @@ mod ocr_regression {
     async fn request(
         db: &Arc<DbCache>,
         names: &Arc<tokio::sync::RwLock<Arc<Names>>>,
+        service: &Arc<wx_core::ocr::service::Service>,
         request: Request,
     ) -> serde_json::Value {
         let (client, server) = UnixStream::pair().unwrap();
-        let handler = tokio::spawn(handle_connection_unix(server, db.clone(), names.clone()));
+        let (db, names, service) = (db.clone(), names.clone(), service.clone());
+        let handler =
+            tokio::spawn(
+                async move { handle_connection_unix(server, db, names, Some(&service)).await },
+            );
         let (reader, mut writer) = client.into_split();
         writer
             .write_all(format!("{}\n", serde_json::to_string(&request).unwrap()).as_bytes())
@@ -846,13 +855,12 @@ mod ocr_regression {
             biz_msg_db_keys: Vec::new(),
             verify_flags: HashMap::new(),
         })));
-        let service = wx_core::ocr::service::Service::new(
+        let service = Arc::new(wx_core::ocr::service::Service::new(
             wx_core::ocr::engine::Queue::new(Default::default()).unwrap(),
             root.0.join("state.db"),
             "synthetic".into(),
-        );
-        assert!(OCR.set(service).is_ok());
-        let status = request(&db, &names, Request::OcrStatus).await;
+        ));
+        let status = request(&db, &names, &service, Request::OcrStatus).await;
         assert_eq!(status["ok"], true);
         assert_eq!(status["data"][0]["backend"], "apple-vision");
         assert_eq!(status["data"][0]["hevc_decoder"], "videotoolbox");
@@ -902,6 +910,7 @@ mod ocr_regression {
             let response = request(
                 &db,
                 &names,
+                &service,
                 Request::OcrRecognize {
                     chat: CHAT.into(),
                     id,
@@ -913,6 +922,7 @@ mod ocr_regression {
             let sessions = request(
                 &db,
                 &names,
+                &service,
                 Request::Sessions {
                     include_folded: true,
                     limit: 1,

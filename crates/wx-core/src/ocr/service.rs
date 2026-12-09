@@ -12,11 +12,7 @@ use crate::{
 };
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension};
-use std::{
-    collections::HashMap,
-    path::PathBuf,
-    sync::{Arc, Mutex},
-};
+use std::{collections::HashMap, path::PathBuf, sync::Mutex};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct OcrRecognition {
@@ -26,24 +22,30 @@ pub struct OcrRecognition {
     pub cached: bool,
 }
 
+type FlightResult = Option<Result<(), Error>>;
+
 pub struct Service {
     pub queue: Queue,
     pub state_path: PathBuf,
     pub account: String,
     state: Mutex<Option<State>>,
-    in_flight: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    in_flight: Mutex<HashMap<String, tokio::sync::watch::Receiver<FlightResult>>>,
 }
 
 struct InFlightGuard<'a> {
     service: &'a Service,
     md5: String,
-    notify: Arc<tokio::sync::Notify>,
+    sender: tokio::sync::watch::Sender<FlightResult>,
+    result: FlightResult,
 }
 
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
-        self.service.in_flight.lock().unwrap().remove(&self.md5);
-        self.notify.notify_waiters();
+        let mut map = self.service.in_flight.lock().unwrap();
+        map.remove(&self.md5);
+        if self.result.is_some() {
+            self.sender.send_replace(self.result.take());
+        }
     }
 }
 
@@ -125,41 +127,61 @@ impl Service {
         let md5 = resolve_image_md5(db, id)
             .await?
             .ok_or_else(|| Error::new("image_not_found", "未找到该图片的资源索引"))?;
+        self.recognize_image(md5, || async {
+            let image = read_image_in_memory(db, id).await?;
+            Ok((image.md5, image.decoded.data))
+        })
+        .await
+    }
+
+    async fn recognize_image(
+        &self,
+        md5: String,
+        load: impl AsyncFnOnce() -> Result<(String, Vec<u8>)>,
+    ) -> Result<OcrRecognition> {
         loop {
             if let Some(cached) = self.lookup_cached(&md5)? {
                 return Ok(cached);
             }
-            let wait = {
+            let flight = {
                 let mut map = self.in_flight.lock().unwrap();
-                if let Some(cached) = self.lookup_cached(&md5)? {
-                    return Ok(cached);
-                }
                 if let Some(existing) = map.get(&md5) {
-                    let mut wait = Box::pin(existing.clone().notified_owned());
-                    // Register before unlocking, so completion cannot race the first poll.
-                    wait.as_mut().enable();
-                    Ok(wait)
+                    Ok(existing.clone())
                 } else {
-                    let notify = Arc::new(tokio::sync::Notify::new());
-                    map.insert(md5.clone(), Arc::clone(&notify));
+                    if let Some(cached) = self.lookup_cached(&md5)? {
+                        return Ok(cached);
+                    }
+                    let (sender, receiver) = tokio::sync::watch::channel(None);
+                    map.insert(md5.clone(), receiver);
                     Err(InFlightGuard {
                         service: self,
                         md5: md5.clone(),
-                        notify,
+                        sender,
+                        result: None,
                     })
                 }
             };
-            match wait {
-                Ok(wait) => wait.await,
-                Err(_guard) => {
-                    let image = read_image_in_memory(db, id).await?;
-                    let output = self.queue.recognize(image.decoded.data).await?;
-                    self.store(&image.md5, &output)?;
-                    return Ok(OcrRecognition {
-                        output,
-                        image_md5: image.md5,
-                        cached: false,
-                    });
+            match flight {
+                Ok(mut receiver) => {
+                    if receiver.changed().await.is_ok() {
+                        receiver.borrow().clone().unwrap()?;
+                    }
+                    // Read the durable result on success, or retry if the leader was cancelled.
+                }
+                Err(mut guard) => {
+                    let result: Result<_> = async {
+                        let (md5, data) = load().await?;
+                        let output = self.queue.recognize(data).await?;
+                        self.store(&md5, &output)?;
+                        Ok(OcrRecognition {
+                            output,
+                            image_md5: md5,
+                            cached: false,
+                        })
+                    }
+                    .await;
+                    guard.result = Some(result.as_ref().map(|_| ()).map_err(Error::from_anyhow));
+                    return result;
                 }
             }
         }
@@ -276,4 +298,75 @@ pub async fn resolve(
         return Err(Error::new("image_not_found", "附件不属于指定会话").into());
     }
     Ok(att)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ocr::engine::{OcrBackend, Settings};
+    use std::{
+        future::{poll_fn, Future},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        task::Poll,
+    };
+
+    struct BadImage(Arc<AtomicUsize>);
+
+    impl OcrBackend for BadImage {
+        fn recognize(&mut self, _: &[u8]) -> Result<OcrOutput> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Err(Error::new("ocr_invalid_image", "合成坏图").into())
+        }
+    }
+
+    #[tokio::test]
+    async fn shares_failure_with_current_waiters_only() {
+        let root = std::env::temp_dir().join(format!("wx-ocr-flight-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let queue = Queue::with_factory(
+            Settings::default(),
+            Arc::new(move || Ok(Box::new(BadImage(counter.clone())))),
+        )
+        .unwrap();
+        let service = Service::new(queue, root.join("state.db"), "synthetic".into());
+        let load = || async { Ok(("bad-image".into(), vec![0])) };
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let mut leader = Box::pin(service.recognize_image("bad-image".into(), || async {
+            wait.await.unwrap();
+            load().await
+        }));
+        let mut followers: Vec<_> = (0..7)
+            .map(|_| Box::pin(service.recognize_image("bad-image".into(), load)))
+            .collect();
+        poll_fn(|cx| {
+            assert!(leader.as_mut().poll(cx).is_pending());
+            for follower in &mut followers {
+                assert!(follower.as_mut().poll(cx).is_pending());
+            }
+            Poll::Ready(())
+        })
+        .await;
+        release.send(()).unwrap();
+        let expected = Error::from_anyhow(&leader.await.unwrap_err());
+        assert_eq!(expected.code, "ocr_invalid_image");
+        for follower in followers {
+            let error = Error::from_anyhow(&follower.await.unwrap_err());
+            assert_eq!(error.code, expected.code);
+            assert_eq!(error.message, expected.message);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(service.lookup_cached("bad-image").unwrap().is_none());
+        assert!(service
+            .recognize_image("bad-image".into(), load)
+            .await
+            .is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        drop(service);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

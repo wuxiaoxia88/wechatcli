@@ -4,7 +4,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU8, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -60,24 +60,136 @@ impl Default for Settings {
     }
 }
 
+const QUEUED: u8 = 0;
+const RUNNING: u8 = 1;
+const FINISHED: u8 = 2;
+const RETIRED: u8 = 3;
+
 struct Job {
     image_bytes: Vec<u8>,
     deadline: Instant,
-    cancel: Arc<AtomicBool>,
+    state: Arc<AtomicU8>,
     reply: tokio::sync::oneshot::Sender<Result<OcrOutput>>,
 }
 
-struct Cancel(Arc<AtomicBool>);
+type Jobs = crossbeam_channel::Receiver<Job>;
+pub type Factory = Arc<dyn Fn() -> Result<Box<dyn OcrBackend>> + Send + Sync>;
+
+#[derive(Clone)]
+struct Workers {
+    jobs: Jobs,
+    factory: Factory,
+    idle: Duration,
+}
+
+struct Cancel {
+    runtime: tokio::runtime::Handle,
+    state: Arc<AtomicU8>,
+    workers: Workers,
+    deadline: Instant,
+}
+
 impl Drop for Cancel {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+        if self
+            .state
+            .compare_exchange(QUEUED, FINISHED, Ordering::AcqRel, Ordering::Acquire)
+            != Err(RUNNING)
+        {
+            return;
+        }
+        if Instant::now() >= self.deadline {
+            self.workers.replace_if_running(&self.state);
+        } else {
+            // A disconnected client still leaves a native call running until its deadline.
+            let workers = self.workers.clone();
+            let state = self.state.clone();
+            let deadline = self.deadline;
+            self.runtime.spawn(async move {
+                tokio::time::sleep_until(deadline.into()).await;
+                workers.replace_if_running(&state);
+            });
+        }
     }
 }
 
-pub type Factory = Arc<dyn Fn() -> Result<Box<dyn OcrBackend>> + Send + Sync>;
+impl Workers {
+    fn replace_if_running(&self, state: &AtomicU8) {
+        if state
+            .compare_exchange(RUNNING, RETIRED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            // The retired worker must never take another job, even if its native call returns.
+            self.spawn();
+        }
+    }
+
+    fn spawn(&self) {
+        let Self {
+            jobs,
+            factory,
+            idle,
+        } = self.clone();
+        std::thread::spawn(move || {
+            let mut model: Option<Box<dyn OcrBackend>> = None;
+            loop {
+                let next = match model {
+                    Some(_) => jobs.recv_timeout(idle),
+                    None => jobs
+                        .recv()
+                        .map_err(|_| crossbeam_channel::RecvTimeoutError::Disconnected),
+                };
+                match next {
+                    Ok(job) => {
+                        if job
+                            .state
+                            .compare_exchange(QUEUED, RUNNING, Ordering::AcqRel, Ordering::Acquire)
+                            .is_err()
+                        {
+                            continue;
+                        }
+                        let result = if Instant::now() >= job.deadline {
+                            Err(Error::new("ocr_timeout", "图片识别超时").into())
+                        } else {
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                if model.is_none() {
+                                    model = Some(factory()?);
+                                }
+                                model
+                                    .as_mut()
+                                    .unwrap()
+                                    .recognize_until(&job.image_bytes, job.deadline)
+                            }))
+                            .unwrap_or_else(|_| {
+                                model = None;
+                                Err(Error::new("ocr_failed", "图片识别任务异常中止").into())
+                            })
+                        };
+                        if job
+                            .state
+                            .compare_exchange(
+                                RUNNING,
+                                FINISHED,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_err()
+                        {
+                            break;
+                        }
+                        let _ = job.reply.send(result);
+                    }
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => model = None,
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        });
+    }
+}
 
 pub struct Queue {
     sender: crossbeam_channel::Sender<Job>,
+    workers: Workers,
     timeout: Duration,
 }
 
@@ -100,72 +212,30 @@ impl Queue {
             return Err(Error::new("ocr_invalid_config", "OCR 配置超出范围").into());
         }
         let (sender, receiver) = crossbeam_channel::bounded::<Job>(settings.queue_length);
+        let workers = Workers {
+            jobs: receiver,
+            factory,
+            idle: Duration::from_secs(settings.idle_seconds),
+        };
         for _ in 0..settings.concurrency {
-            let rx = receiver.clone();
-            let factory = factory.clone();
-            let idle = Duration::from_secs(settings.idle_seconds);
-            std::thread::spawn(move || {
-                let mut model: Option<Box<dyn OcrBackend>> = None;
-                loop {
-                    let next = match model {
-                        Some(_) => rx.recv_timeout(idle),
-                        None => rx
-                            .recv()
-                            .map_err(|_| crossbeam_channel::RecvTimeoutError::Disconnected),
-                    };
-                    match next {
-                        Ok(job) => {
-                            if job.cancel.load(Ordering::Acquire) {
-                                continue;
-                            }
-                            if Instant::now() >= job.deadline {
-                                let _ =
-                                    job.reply.send(Err(
-                                        Error::new("ocr_timeout", "图片识别超时").into()
-                                    ));
-                                continue;
-                            }
-                            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                                || -> Result<OcrOutput> {
-                                    if model.is_none() {
-                                        model = Some(factory()?);
-                                    }
-                                    model
-                                        .as_mut()
-                                        .unwrap()
-                                        .recognize_until(&job.image_bytes, job.deadline)
-                                },
-                            ));
-                            let result = result.unwrap_or_else(|_| {
-                                model = None;
-                                Err(Error::new("ocr_failed", "图片识别任务异常中止").into())
-                            });
-                            let _ = job.reply.send(result);
-                        }
-                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                            // Drop worker-owned native resources after idle timeout.
-                            model = None;
-                        }
-                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
-                    }
-                }
-            });
+            workers.spawn();
         }
         Ok(Self {
             sender,
+            workers,
             timeout: Duration::from_secs(settings.timeout_seconds),
         })
     }
 
     pub async fn recognize(&self, image_bytes: Vec<u8>) -> Result<OcrOutput> {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let _guard = Cancel(cancel.clone());
+        let state = Arc::new(AtomicU8::new(QUEUED));
+        let deadline = Instant::now() + self.timeout;
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.sender
             .try_send(Job {
                 image_bytes,
-                deadline: Instant::now() + self.timeout,
-                cancel,
+                deadline,
+                state: state.clone(),
                 reply: tx,
             })
             .map_err(|e| match e {
@@ -176,7 +246,13 @@ impl Queue {
                     Error::new("ocr_failed", "图片识别服务已停止")
                 }
             })?;
-        match tokio::time::timeout(self.timeout, rx).await {
+        let _guard = Cancel {
+            runtime: tokio::runtime::Handle::current(),
+            state,
+            workers: self.workers.clone(),
+            deadline,
+        };
+        match tokio::time::timeout_at(deadline.into(), rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(Error::new("ocr_failed", "图片识别任务异常中止").into()),
             Err(_) => Err(Error::new("ocr_timeout", "图片识别超时").into()),
@@ -199,6 +275,9 @@ mod tests {
     }
     impl OcrBackend for FakeOcr {
         fn recognize(&mut self, bytes: &[u8]) -> Result<OcrOutput> {
+            if bytes == b"slow" {
+                std::thread::sleep(Duration::from_secs(3));
+            }
             Ok(OcrOutput {
                 text: format!("bytes:{}", bytes.len()),
                 boxes: vec![],
@@ -221,6 +300,34 @@ mod tests {
             settings.timeout_seconds,
             Settings::default().timeout_seconds
         );
+    }
+
+    #[tokio::test]
+    async fn timed_out_worker_is_replaced() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let d = drops.clone();
+        let queue = Queue::with_factory(
+            Settings {
+                timeout_seconds: 1,
+                ..Settings::default()
+            },
+            Arc::new(move || Ok(Box::new(FakeOcr { drops: d.clone() }))),
+        )
+        .unwrap();
+        let error = queue.recognize(b"slow".to_vec()).await.unwrap_err();
+        assert_eq!(Error::from_anyhow(&error).code, "ocr_timeout");
+        assert_eq!(
+            queue.recognize(b"next".to_vec()).await.unwrap().text,
+            "bytes:4"
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while drops.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

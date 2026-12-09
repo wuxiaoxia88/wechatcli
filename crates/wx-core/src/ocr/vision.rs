@@ -48,6 +48,7 @@ impl OcrBackend for VisionOcr {
         let mut json = ptr::null_mut();
         let mut size = 0;
         let mut decoder_status = 0;
+        // The bridge is synchronous; the queue retires this worker if its deadline expires.
         let status = if hevc::is_hevc(bytes) {
             let picture = hevc::first_picture(bytes)?;
             let sample = picture.length_prefixed();

@@ -22,6 +22,7 @@ use std::{
     os::windows::process::CommandExt,
     path::PathBuf,
     process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -147,20 +148,35 @@ fn decode_hevc(bytes: &[u8], deadline: Instant) -> Result<Vec<u8>> {
     let mut input = child.stdin.take().expect("piped stdin");
     let stdout = child.stdout.take().expect("piped stdout");
     let stream = picture.annex_b();
+    let overflow = AtomicBool::new(false);
     thread::scope(|scope| {
         let writer = scope.spawn(move || input.write_all(&stream));
+        let owner = thread::current();
+        let overflow = &overflow;
         let reader = scope.spawn(move || {
             let mut png = Vec::new();
             // Bound encoded output as well as the decoder's pixel allocation.
             stdout
                 .take(super::MAX_IMAGE_BYTES as u64 + 1)
                 .read_to_end(&mut png)?;
+            if png.len() > super::MAX_IMAGE_BYTES {
+                overflow.store(true, Ordering::Release);
+                owner.unpark();
+            }
             Ok::<_, std::io::Error>(png)
         });
         let status = loop {
+            if overflow.load(Ordering::Acquire) {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(invalid());
+            }
             match child.try_wait() {
                 Ok(Some(status)) => break Ok(status),
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                Ok(None) if Instant::now() < deadline => thread::park_timeout(
+                    Duration::from_millis(10)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                ),
                 result => {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -173,7 +189,7 @@ fn decode_hevc(bytes: &[u8], deadline: Instant) -> Result<Vec<u8>> {
             .join()
             .map_err(|_| failed())?
             .map_err(|_| invalid())?;
-        if !status?.success() || png.is_empty() || png.len() > super::MAX_IMAGE_BYTES {
+        if png.len() > super::MAX_IMAGE_BYTES || !status?.success() || png.is_empty() {
             return Err(invalid().into());
         }
         Ok(png)
