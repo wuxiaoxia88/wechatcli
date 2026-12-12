@@ -340,7 +340,11 @@ async fn dispatch_query(
                 .ok_or_else(|| anyhow::anyhow!("sync unavailable"))?
                 .lock()
                 .await;
-            sync.poll(db).await?;
+            // The rebuild performs its own source scan. An ordinary poll could
+            // trim the old journal before the rebuild has a chance to fail.
+            if !matches!(req, SyncBaseline { .. }) {
+                sync.poll(db).await?;
+            }
             match req {
                 SyncPull {
                     consumer,
