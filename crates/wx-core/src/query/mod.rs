@@ -2,8 +2,6 @@ pub mod observe;
 use observe::{Observed, ObservedSql};
 mod sessions;
 pub use sessions::*;
-mod contacts;
-pub use contacts::*;
 mod members;
 pub use members::*;
 mod history;
@@ -606,6 +604,34 @@ pub(crate) fn load_id2u(conn: &Connection, source: &str) -> HashMap<i64, String>
     map
 }
 
+pub(crate) async fn load_group_nicknames_batch(
+    db: &DbCache,
+    chats: Vec<String>,
+) -> Result<HashMap<String, HashMap<String, String>>> {
+    let rooms: Vec<String> = chats
+        .into_iter()
+        .filter(|c| c.contains("@chatroom"))
+        .collect();
+    if rooms.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let Some(contact_p) = db.get("contact/contact.db").await? else {
+        return Ok(HashMap::new());
+    };
+    observe::spawn_blocking(move || {
+        let conn = contact_p.open()?;
+        let mut out = HashMap::with_capacity(rooms.len());
+        for chat in rooms {
+            if let std::collections::hash_map::Entry::Vacant(e) = out.entry(chat) {
+                let map = load_group_nickname_map_from_conn(&conn, e.key(), None);
+                e.insert(map);
+            }
+        }
+        Ok::<_, anyhow::Error>(out)
+    })
+    .await?
+}
+
 pub(crate) async fn load_group_nicknames(
     db: &DbCache,
     chat_username: &str,
@@ -613,15 +639,8 @@ pub(crate) async fn load_group_nicknames(
     if !chat_username.contains("@chatroom") {
         return Ok(HashMap::new());
     }
-    let Some(contact_p) = db.get("contact/contact.db").await? else {
-        return Ok(HashMap::new());
-    };
-    let chat = chat_username.to_string();
-    observe::spawn_blocking(move || {
-        let conn = contact_p.open()?;
-        Ok::<_, anyhow::Error>(load_group_nickname_map_from_conn(&conn, &chat, None))
-    })
-    .await?
+    let mut batch = load_group_nicknames_batch(db, vec![chat_username.to_string()]).await?;
+    Ok(batch.remove(chat_username).unwrap_or_default())
 }
 
 pub(crate) fn load_group_nickname_map_from_conn(
@@ -980,25 +999,35 @@ pub(crate) fn sender_label(
     String::new()
 }
 
-// 读取消息内容列（兼容 TEXT 和 BLOB 两种存储类型）
-//
-// SQLite 中 message_content 在未压缩时为 TEXT，zstd 压缩后为 BLOB。
-// rusqlite 的 Vec<u8> FromSql 只接受 BLOB，读 TEXT 会静默返回空。
-
-// WeChat `local_type` 低 32 位（高位常是 WCDB/业务 flag）。
-
-// Agent 稳定英文 slug（与 CLI `--type` 对齐）；未知类型为 `type_<code>`。
-
-// 从 appmsg XML 提取 `<type>` 子类型（57=引用, 6=文件, 5=链接…）。
-
-// 写入 Agent 友好的类型字段（不覆盖已有 `type` 显示名）。
-
-// 解析撤回消息 XML，提取被撤回的内容摘要
-// `<sysmsg type="revokemsg"><revokemsg><content>...</content></revokemsg></sysmsg>`
-
-// 解析系统消息 XML（群通知等）
-
-// 从 appmsg XML 中提取链接 URL（优先取 <url>，fallback 到 <url1>）
+pub async fn q_contacts(names: &Names, query: Option<&str>, limit: usize) -> Result<Value> {
+    let matcher = query.map(SearchMatcher::new);
+    let mut data: Vec<_> = names
+        .map
+        .iter()
+        .filter(|(u, _)| chat_type_of(u, names) == "private")
+        .filter(|(u, d)| {
+            matcher
+                .as_ref()
+                .is_none_or(|m| m.matches(u) || m.matches(d))
+        })
+        .map(|(u, d)| crate::model::Contact {
+            username: u.clone(),
+            display_name: d.clone(),
+            kind: crate::model::ChatKind::Private,
+        })
+        .collect();
+    data.sort_by(|a, b| {
+        a.display_name
+            .cmp(&b.display_name)
+            .then(a.username.cmp(&b.username))
+    });
+    data.truncate(limit);
+    Ok(serde_json::to_value(crate::model::ListResponse {
+        data,
+        meta: crate::model::Meta::default(),
+        next_cursor: None,
+    })?)
+}
 
 #[cfg(test)]
 mod type_fields_tests {

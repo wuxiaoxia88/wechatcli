@@ -8,15 +8,12 @@ use crate::{
     cache::DbCache,
     model::{Message, MessageContent, Meta as ResponseMeta},
     state::State,
+    worker::{enrich_json_messages, SingleFlight},
     Error,
 };
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension};
-use std::{
-    collections::HashMap,
-    path::PathBuf,
-    sync::{Arc, Mutex},
-};
+use std::{path::PathBuf, sync::Mutex};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct OcrRecognition {
@@ -31,22 +28,7 @@ pub struct Service {
     pub state_path: PathBuf,
     pub account: String,
     state: Mutex<Option<State>>,
-    in_flight: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
-}
-
-struct InFlightGuard<'a> {
-    service: &'a Service,
-    md5: String,
-    notify: Arc<tokio::sync::Notify>,
-}
-
-impl Drop for InFlightGuard<'_> {
-    fn drop(&mut self) {
-        if let Ok(mut map) = self.service.in_flight.try_lock() {
-            map.remove(&self.md5);
-        }
-        self.notify.notify_waiters();
-    }
+    in_flight: SingleFlight<String>,
 }
 
 impl Service {
@@ -56,7 +38,7 @@ impl Service {
             state_path,
             account,
             state: Mutex::new(None),
-            in_flight: tokio::sync::Mutex::new(HashMap::new()),
+            in_flight: SingleFlight::default(),
         }
     }
 
@@ -127,43 +109,22 @@ impl Service {
         let md5 = resolve_image_md5(db, id)
             .await?
             .ok_or_else(|| Error::new("image_not_found", "未找到该图片的资源索引"))?;
-        loop {
-            if let Some(cached) = self.lookup_cached(&md5)? {
-                return Ok(cached);
-            }
-            let waiter = {
-                let mut map = self.in_flight.lock().await;
-                if let Some(cached) = self.lookup_cached(&md5)? {
-                    return Ok(cached);
-                }
-                if let Some(existing) = map.get(&md5) {
-                    Some(Arc::clone(existing))
-                } else {
-                    let notify = Arc::new(tokio::sync::Notify::new());
-                    map.insert(md5.clone(), Arc::clone(&notify));
-                    drop(map);
-                    let _guard = InFlightGuard {
-                        service: self,
-                        md5: md5.clone(),
-                        notify,
-                    };
+        self.in_flight
+            .run(
+                md5.clone(),
+                || self.lookup_cached(&md5),
+                || async move {
                     let image = read_image_in_memory(db, id).await?;
                     let output = self.queue.recognize(image.decoded.data).await?;
                     self.store(&image.md5, &output)?;
-                    let mut map = self.in_flight.lock().await;
-                    map.remove(&md5);
-                    drop(map);
-                    return Ok(OcrRecognition {
+                    Ok(OcrRecognition {
                         output,
                         image_md5: image.md5,
                         cached: false,
-                    });
-                }
-            };
-            if let Some(notify) = waiter {
-                notify.notified().await;
-            }
-        }
+                    })
+                },
+            )
+            .await
     }
 
     pub async fn enrich(&self, db: &DbCache, message: &mut Message, meta: &mut ResponseMeta) {
@@ -218,24 +179,11 @@ impl Service {
     }
 
     pub async fn enrich_response(&self, db: &DbCache, value: &mut serde_json::Value) -> Result<()> {
-        let mut meta: ResponseMeta = serde_json::from_value(value["meta"].clone())?;
-        if let Some(rows) = value["data"].as_array_mut() {
-            for row in rows {
-                let item = if row.get("message").is_some() {
-                    &mut row["message"]
-                } else {
-                    row
-                };
-                if item.is_null() {
-                    continue;
-                }
-                let mut message: Message = serde_json::from_value(item.clone())?;
-                self.enrich(db, &mut message, &mut meta).await;
-                *item = serde_json::to_value(message)?;
-            }
-        }
-        value["meta"] = serde_json::to_value(meta)?;
-        Ok(())
+        enrich_json_messages(value, |mut message, mut meta| async move {
+            self.enrich(db, &mut message, &mut meta).await;
+            (message, meta)
+        })
+        .await
     }
 }
 

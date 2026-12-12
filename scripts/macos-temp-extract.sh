@@ -123,7 +123,22 @@ echo "[temp-extract] 启动临时副本（停留在登录界面，先不要点�
 TEMP_PID=$!
 sleep 3
 
-echo "[temp-extract] 启动密钥提取：看到 LLDB 附加提示后，请在临时微信窗口中登录（必要时滚动旧会话捕获冷分片）..."
+# 先让微信把库加载进内存，再扫描：冷启动时内存里没有密钥，过早扫描会一无所获。
+echo ""
+echo "[temp-extract] 请在刚弹出的【临时微信】窗口中完成以下操作："
+echo "  1) 扫码登录；"
+echo "  2) 打开 2~3 个有图片的聊天，点开几张图片看大图；"
+echo "  3) 再往上翻一些旧的图片消息并点开（触发图片资源库解密）。"
+echo "  完成后回到本终端按回车，开始扫描密钥。"
+printf "[temp-extract] 登录并浏览完图片后按回车继续... "
+# 从控制终端读取，避免受脚本 stdin 影响；非交互环境下回退为等待一段时间。
+if [ -r /dev/tty ]; then
+    read -r _ < /dev/tty || true
+else
+    sleep 60
+fi
+
+echo "[temp-extract] 启动密钥提取（内存扫描 + LLDB 冷分片兜底）..."
 sudo "$WX" key extract --hook-seconds "$HOOK_SECONDS"
 
 echo "[temp-extract] 停止临时副本并迁入登录钥匙串..."

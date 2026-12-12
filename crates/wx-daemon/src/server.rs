@@ -94,63 +94,11 @@ async fn serve_unix(db: Arc<DbCache>, names: Arc<tokio::sync::RwLock<Arc<Names>>
         let names2 = Arc::clone(&names);
 
         tokio::spawn(async move {
-            if let Err(e) = handle_connection_unix(stream, db2, names2).await {
+            if let Err(e) = handle_connection(stream, db2, names2).await {
                 crate::event!("[server] 连接处理错误: {}", e);
             }
         });
     }
-}
-
-#[cfg(unix)]
-async fn handle_connection_unix(
-    stream: tokio::net::UnixStream,
-    db: Arc<DbCache>,
-    names: Arc<tokio::sync::RwLock<Arc<Names>>>,
-) -> Result<()> {
-    let (reader, mut writer) = stream.into_split();
-    let mut lines = BufReader::new(reader).lines();
-
-    let line = match lines.next_line().await? {
-        Some(l) => l,
-        None => return Ok(()),
-    };
-
-    // 解析请求
-    let req: Request = match serde_json::from_str(&line) {
-        Ok(r) => r,
-        Err(e) => {
-            let resp = Response::err(format!("JSON 解析错误: {}", e));
-            writer.write_all(resp.to_json_line()?.as_bytes()).await?;
-            return Ok(());
-        }
-    };
-
-    // Dropping the dispatch future cancels queued voice/OCR jobs when a client exits.
-    let cancelable_request = matches!(
-        &req,
-        Request::TranscribeVoice { .. }
-            | Request::OcrRecognize { .. }
-            | Request::History {
-                transcribe: true,
-                ..
-            }
-            | Request::History { ocr: true, .. }
-            | Request::SyncPull {
-                transcribe: true,
-                ..
-            }
-            | Request::SyncPull { ocr: true, .. }
-    );
-    let resp = if cancelable_request {
-        tokio::select! {
-            response = dispatch(req, &db, &names) => response,
-            _ = lines.next_line() => return Ok(()),
-        }
-    } else {
-        dispatch(req, &db, &names).await
-    };
-    writer.write_all(resp.to_json_line()?.as_bytes()).await?;
-    Ok(())
 }
 
 #[cfg(windows)]
@@ -176,20 +124,22 @@ async fn serve_windows(
         let db2 = Arc::clone(&db);
         let names2 = Arc::clone(&names);
         tokio::spawn(async move {
-            if let Err(e) = handle_connection_windows(connected, db2, names2).await {
+            if let Err(e) = handle_connection(connected, db2, names2).await {
                 crate::event!("[server] 连接处理错误: {}", e);
             }
         });
     }
 }
 
-#[cfg(windows)]
-async fn handle_connection_windows(
-    conn: tokio::net::windows::named_pipe::NamedPipeServer,
+async fn handle_connection<S>(
+    stream: S,
     db: Arc<DbCache>,
     names: Arc<tokio::sync::RwLock<Arc<Names>>>,
-) -> Result<()> {
-    let (reader, mut writer) = tokio::io::split(conn);
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (reader, mut writer) = tokio::io::split(stream);
     let mut lines = BufReader::new(reader).lines();
 
     let line = match lines.next_line().await? {
@@ -308,16 +258,21 @@ async fn dispatch_query(
     db: &DbCache,
     names: &tokio::sync::RwLock<Arc<Names>>,
 ) -> Response {
+    match dispatch_query_inner(req, db, names).await {
+        Ok(v) => Response::ok(v),
+        Err(e) => Response::from_error(&e),
+    }
+}
+
+async fn dispatch_query_inner(
+    req: Request,
+    db: &DbCache,
+    names: &tokio::sync::RwLock<Arc<Names>>,
+) -> Result<serde_json::Value> {
     use super::query;
     use crate::ipc::Request::*;
 
-    // 取 guard → O(1) clone Arc → 立即 drop 锁。后续 await 期间不持有锁，
-    // 多个并发 IPC 请求可以真正并行。Names 本身不可变（由 daemon 启动时
-    // 一次性构建），共享 Arc 即可。
-    let names_arc: Arc<Names> = {
-        let guard = names.read().await;
-        Arc::clone(&*guard)
-    };
+    let names_arc = Arc::clone(&*names.read().await);
 
     if matches!(
         req,
@@ -330,79 +285,94 @@ async fn dispatch_query(
             | SyncBaseline { .. }
             | NewMessages { .. }
     ) {
-        let result: Result<serde_json::Value> = async {
-            let mut sync = SYNC
-                .get()
-                .ok_or_else(|| anyhow::anyhow!("sync unavailable"))?
-                .lock()
-                .await;
-            sync.poll(db).await?;
-            match req {
-                SyncPull {
-                    consumer,
-                    after,
-                    limit,
-                    ..
-                } => Ok(serde_json::to_value(
-                    sync.pull(db, &names_arc, consumer.as_deref(), after.as_deref(), limit)
-                        .await?,
-                )?),
-                WatchPull { limit } => Ok(serde_json::to_value(
-                    sync.pull_for_auto_ack(db, &names_arc, "__watch__", limit).await?,
-                )?),
-                SyncAck { consumer, cursor } => sync.ack(&consumer, &cursor),
-                SyncStatus => sync.status(),
-                McpStatus => {
-                    let mut value = sync.status()?;
-                    let audit = wx_core::disk::audit(&crate::config::cli_dir())?;
-                    value["data"][0]["disk"] = serde_json::json!({"total_bytes":audit.total_bytes,"state_db_bytes":audit.state_db_bytes,"logs_over_quota":audit.logs_over_quota,"data_over_quota":audit.data_over_quota});
-                    value["data"][0]["daemon_ready"] = serde_json::json!(true);
-                    value["data"][0]["keychain_authorized"] = serde_json::json!(true);
-                    let known = wx_core::keystore::load_keys(db.db_dir())?.into_keys().collect();
-                    let missing = wx_core::scanner::list_missing_encrypted_db_paths(db.db_dir(), &known);
-                    let critical_missing = missing.iter().filter(|m| wx_core::scanner::is_critical_missing_db(&m.rel)).count();
-                    value["data"][0]["keys_complete"] = serde_json::json!(critical_missing == 0);
-                    value["data"][0]["missing_critical_key_count"] = serde_json::json!(critical_missing);
-                    value["data"][0]["missing_optional_key_count"] = serde_json::json!(missing.len() - critical_missing);
-                    if critical_missing > 0 {
-                        value["meta"]["complete"] = serde_json::json!(false);
-                        if let Some(warnings) = value["meta"]["warnings"].as_array_mut() {
-                            for source in missing.iter().filter(|m| wx_core::scanner::is_critical_missing_db(&m.rel)) {
-                                warnings.push(serde_json::json!({"code":"missing_key","source":source.rel,"message":"核心数据库缺少密钥"}));
-                            }
+        let mut sync = SYNC
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("sync unavailable"))?
+            .lock()
+            .await;
+        sync.poll(db).await?;
+        return match req {
+            SyncPull {
+                consumer,
+                after,
+                limit,
+                ..
+            } => Ok(serde_json::to_value(
+                sync.pull(db, &names_arc, consumer.as_deref(), after.as_deref(), limit)
+                    .await?,
+            )?),
+            WatchPull { limit } => Ok(serde_json::to_value(
+                sync.pull_for_auto_ack(db, &names_arc, "__watch__", limit)
+                    .await?,
+            )?),
+            SyncAck { consumer, cursor } => sync.ack(&consumer, &cursor),
+            SyncStatus => sync.status(),
+            McpStatus => {
+                let mut value = sync.status()?;
+                let audit = wx_core::disk::audit(&crate::config::cli_dir())?;
+                value["data"][0]["disk"] = serde_json::json!({
+                    "total_bytes": audit.total_bytes,
+                    "state_db_bytes": audit.state_db_bytes,
+                    "logs_over_quota": audit.logs_over_quota,
+                    "data_over_quota": audit.data_over_quota,
+                });
+                value["data"][0]["daemon_ready"] = serde_json::json!(true);
+                value["data"][0]["keychain_authorized"] = serde_json::json!(true);
+                let known = wx_core::keystore::load_keys(db.db_dir())?
+                    .into_keys()
+                    .collect();
+                let missing =
+                    wx_core::scanner::list_missing_encrypted_db_paths(db.db_dir(), &known);
+                let critical_missing = missing
+                    .iter()
+                    .filter(|m| wx_core::scanner::is_critical_missing_db(&m.rel))
+                    .count();
+                value["data"][0]["keys_complete"] = serde_json::json!(critical_missing == 0);
+                value["data"][0]["missing_critical_key_count"] =
+                    serde_json::json!(critical_missing);
+                value["data"][0]["missing_optional_key_count"] =
+                    serde_json::json!(missing.len() - critical_missing);
+                if critical_missing > 0 {
+                    value["meta"]["complete"] = serde_json::json!(false);
+                    if let Some(warnings) = value["meta"]["warnings"].as_array_mut() {
+                        for source in missing
+                            .iter()
+                            .filter(|m| wx_core::scanner::is_critical_missing_db(&m.rel))
+                        {
+                            warnings.push(serde_json::json!({
+                                "code": "missing_key",
+                                "source": source.rel,
+                                "message": "核心数据库缺少密钥",
+                            }));
                         }
                     }
-                    Ok(value)
-                },
-                SyncReset {
-                    consumer,
-                    delete,
-                    all,
-                } => sync.reset(consumer.as_deref(), delete, all),
-                SyncBaseline { backfill_days } => {
-                    sync.baseline(db, backfill_days).await?;
-                    let mut response = sync.status()?;
-                    response["next_cursor"] = serde_json::json!(sync.cursor(0)?);
-                    Ok(response)
                 }
-                NewMessages { limit, .. } => {
-                    let response = sync
-                        .pull_for_auto_ack(db, &names_arc, "__new_messages__", limit)
-                        .await?;
-                    let output = serde_json::to_value(response)?;
-                    let cursor = output["next_cursor"].as_str().context("后台响应缺少游标")?;
-                    sync.ack("__new_messages__", cursor)?;
-                    Ok(output)
-                }
-                _ => unreachable!(),
+                Ok(value)
             }
-        }
-        .await;
-        return match result {
-            Ok(v) => Response::ok(v),
-            Err(e) => Response::from_error(&e),
+            SyncReset {
+                consumer,
+                delete,
+                all,
+            } => sync.reset(consumer.as_deref(), delete, all),
+            SyncBaseline { backfill_days } => {
+                sync.baseline(db, backfill_days).await?;
+                let mut response = sync.status()?;
+                response["next_cursor"] = serde_json::json!(sync.cursor(0)?);
+                Ok(response)
+            }
+            NewMessages { limit, .. } => {
+                let response = sync
+                    .pull_for_auto_ack(db, &names_arc, "__new_messages__", limit)
+                    .await?;
+                let output = serde_json::to_value(response)?;
+                let cursor = output["next_cursor"].as_str().context("后台响应缺少游标")?;
+                sync.ack("__new_messages__", cursor)?;
+                Ok(output)
+            }
+            _ => unreachable!(),
         };
     }
+
     match req {
         McpStatus
         | SyncPull { .. }
@@ -410,38 +380,37 @@ async fn dispatch_query(
         | SyncAck { .. }
         | SyncStatus
         | SyncReset { .. }
-        | SyncBaseline { .. } => {
-            unreachable!()
+        | SyncBaseline { .. }
+        | NewMessages { .. }
+        | TranscribeVoice { .. }
+        | OcrRecognize { .. } => unreachable!(),
+        ResolveChat { chat } => {
+            let username = query::resolve_username(db, &chat, &names_arc)
+                .await?
+                .ok_or_else(|| wx_core::Error::new("chat_not_found", "未找到会话"))?;
+            Ok(serde_json::json!({
+                "data": [{"username": username}],
+                "meta": wx_core::model::Meta::default(),
+                "next_cursor": null,
+            }))
         }
-        TranscribeVoice { .. } | OcrRecognize { .. } => unreachable!(),
-        ResolveChat { chat } => match query::resolve_username(db, &chat, &names_arc).await {
-            Ok(Some(username)) => Response::ok(
-                serde_json::json!({"data":[{"username":username}],"meta":wx_core::model::Meta::default(),"next_cursor":null}),
-            ),
-            Ok(None) => {
-                Response::from_error(&wx_core::Error::new("chat_not_found", "未找到会话").into())
-            }
-            Err(e) => Response::from_error(&e),
-        },
-        Ping => Response::ok(serde_json::json!({ "pong": true })),
+        Ping => Ok(serde_json::json!({ "pong": true })),
         Sessions {
             include_folded,
             limit,
             with_meta,
             debug_source,
-        } => match query::q_sessions_expanded(
-            db,
-            &names_arc,
-            limit,
-            with_meta,
-            debug_source,
-            include_folded,
-        )
-        .await
-        {
-            Ok(v) => Response::ok(v),
-            Err(e) => Response::from_error(&e),
-        },
+        } => {
+            query::q_sessions_expanded(
+                db,
+                &names_arc,
+                limit,
+                with_meta,
+                debug_source,
+                include_folded,
+            )
+            .await
+        }
         History {
             chat,
             limit,
@@ -464,27 +433,24 @@ async fn dispatch_query(
                 (u, None) => u,
                 (None, Some(a)) => Some(a.saturating_sub(1)),
             };
-            match query::page::messages_page(
-                db,
-                &names_arc,
-                Some(vec![chat]),
-                None,
-                query::page::PageOptions {
-                    global_scope: false,
-                    limit,
-                    offset,
-                    since,
-                    until,
-                    msg_type,
-                    cursor: cursor.as_deref(),
-                },
-            )
-            .await
-            .and_then(|v| Ok(serde_json::to_value(v)?))
-            {
-                Ok(v) => Response::ok(v),
-                Err(e) => Response::from_error(&e),
-            }
+            Ok(serde_json::to_value(
+                query::page::messages_page(
+                    db,
+                    &names_arc,
+                    Some(vec![chat]),
+                    None,
+                    query::page::PageOptions {
+                        global_scope: false,
+                        limit,
+                        offset,
+                        since,
+                        until,
+                        msg_type,
+                        cursor: cursor.as_deref(),
+                    },
+                )
+                .await?,
+            )?)
         }
         Search {
             keyword,
@@ -496,7 +462,7 @@ async fn dispatch_query(
             cursor,
             ..
         } => {
-            match query::page::messages_page(
+            let v = query::page::messages_page(
                 db,
                 &names_arc,
                 chats,
@@ -511,86 +477,49 @@ async fn dispatch_query(
                     cursor: cursor.as_deref(),
                 },
             )
-            .await
-            .and_then(|v| {
-                let out = wx_core::model::ListResponse {
-                    data: v
-                        .data
-                        .into_iter()
-                        .map(|message| wx_core::model::SearchHit { message })
-                        .collect::<Vec<_>>(),
-                    meta: v.meta,
-                    next_cursor: v.next_cursor,
-                };
-                Ok(serde_json::to_value(out)?)
-            }) {
-                Ok(v) => Response::ok(v),
-                Err(e) => Response::from_error(&e),
-            }
+            .await?;
+            Ok(serde_json::to_value(wx_core::model::ListResponse {
+                data: v
+                    .data
+                    .into_iter()
+                    .map(|message| wx_core::model::SearchHit { message })
+                    .collect::<Vec<_>>(),
+                meta: v.meta,
+                next_cursor: v.next_cursor,
+            })?)
         }
-        Contacts { query, limit } => {
-            match query::q_contacts(&names_arc, query.as_deref(), limit).await {
-                Ok(v) => Response::ok(v),
-                Err(e) => Response::from_error(&e),
-            }
-        }
+        Contacts { query, limit } => query::q_contacts(&names_arc, query.as_deref(), limit).await,
         Unread {
             limit,
             filter,
             with_meta,
             debug_source,
-        } => match query::q_unread(db, &names_arc, limit, filter, with_meta, debug_source).await {
-            Ok(v) => Response::ok(v),
-            Err(e) => Response::from_error(&e),
-        },
-        Members { chat } => match query::q_members(db, &names_arc, &chat).await {
-            Ok(v) => Response::ok(v),
-            Err(e) => Response::from_error(&e),
-        },
-        NewMessages { .. } => unreachable!(),
+        } => query::q_unread(db, &names_arc, limit, filter, with_meta, debug_source).await,
+        Members { chat } => query::q_members(db, &names_arc, &chat).await,
         Favorites {
             limit,
             fav_type,
             query,
-        } => match query::q_favorites(db, limit, fav_type, query).await {
-            Ok(v) => Response::ok(v),
-            Err(e) => Response::from_error(&e),
-        },
+        } => query::q_favorites(db, limit, fav_type, query).await,
         Stats {
             chat,
             since,
             until,
             with_meta,
             debug_source,
-        } => {
-            match query::q_stats(db, &names_arc, &chat, since, until, with_meta, debug_source).await
-            {
-                Ok(v) => Response::ok(v),
-                Err(e) => Response::from_error(&e),
-            }
-        }
+        } => query::q_stats(db, &names_arc, &chat, since, until, with_meta, debug_source).await,
         SnsNotifications {
             limit,
             since,
             until,
             include_read,
-        } => {
-            match query::q_sns_notifications(db, &names_arc, limit, since, until, include_read)
-                .await
-            {
-                Ok(v) => Response::ok(v),
-                Err(e) => Response::from_error(&e),
-            }
-        }
+        } => query::q_sns_notifications(db, &names_arc, limit, since, until, include_read).await,
         SnsFeed {
             limit,
             since,
             until,
             user,
-        } => match query::q_sns_feed(db, &names_arc, limit, since, until, user.as_deref()).await {
-            Ok(v) => Response::ok(v),
-            Err(e) => Response::from_error(&e),
-        },
+        } => query::q_sns_feed(db, &names_arc, limit, since, until, user.as_deref()).await,
         SnsSearch {
             keyword,
             limit,
@@ -598,7 +527,7 @@ async fn dispatch_query(
             until,
             user,
         } => {
-            match query::q_sns_search(
+            query::q_sns_search(
                 db,
                 &names_arc,
                 &keyword,
@@ -608,10 +537,6 @@ async fn dispatch_query(
                 user.as_deref(),
             )
             .await
-            {
-                Ok(v) => Response::ok(v),
-                Err(e) => Response::from_error(&e),
-            }
         }
         Timeline {
             limit,
@@ -624,7 +549,7 @@ async fn dispatch_query(
             with_meta,
             debug_source,
         } => {
-            match query::q_timeline(
+            query::q_timeline(
                 db,
                 &names_arc,
                 limit,
@@ -638,28 +563,15 @@ async fn dispatch_query(
                 debug_source,
             )
             .await
-            {
-                Ok(v) => Response::ok(v),
-                Err(e) => Response::from_error(&e),
-            }
         }
-        ReloadConfig => match reload_config(db, names).await {
-            Ok(v) => Response::ok(v),
-            Err(e) => Response::from_error(&e),
-        },
+        ReloadConfig => reload_config(db, names).await,
         BizArticles {
             limit,
             account,
             since,
             until,
             unread,
-        } => {
-            match query::q_biz_articles(db, &names_arc, limit, account, since, until, unread).await
-            {
-                Ok(v) => Response::ok(v),
-                Err(e) => Response::from_error(&e),
-            }
-        }
+        } => query::q_biz_articles(db, &names_arc, limit, account, since, until, unread).await,
         Attachments {
             chat,
             kinds,
@@ -671,7 +583,7 @@ async fn dispatch_query(
             with_meta,
             debug_source,
         } => {
-            match query::q_attachments(
+            query::q_attachments(
                 db,
                 &names_arc,
                 &chat,
@@ -685,19 +597,12 @@ async fn dispatch_query(
                 debug_source,
             )
             .await
-            {
-                Ok(v) => Response::ok(v),
-                Err(e) => Response::from_error(&e),
-            }
         }
         Extract {
             attachment_id,
             output,
             overwrite,
-        } => match query::q_extract(db, &names_arc, &attachment_id, &output, overwrite).await {
-            Ok(v) => Response::ok(v),
-            Err(e) => Response::from_error(&e),
-        },
+        } => query::q_extract(db, &names_arc, &attachment_id, &output, overwrite).await,
     }
 }
 

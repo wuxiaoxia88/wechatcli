@@ -156,75 +156,114 @@ async fn messages_page_inner(
     }
     let mut messages = Vec::new();
     let cap = opts.offset.saturating_add(opts.limit).saturating_add(1);
-    for rel in message_shards(db, names)
+    let matcher = keyword.map(SearchMatcher::new);
+    let target_tables: Option<Vec<(String, String)>> = if !usernames.is_empty() {
+        Some(
+            usernames
+                .iter()
+                .map(|u| (format!("Msg_{:x}", md5::compute(u.as_bytes())), u.clone()))
+                .collect(),
+        )
+    } else {
+        None
+    };
+
+    let shards: Vec<String> = message_shards(db, names)
         .await
-        .iter()
+        .into_iter()
         .filter(|s| crate::meta::shard_relevant(s, official_scope))
-    {
-        let conn = match db.open_query_conn(rel).await {
-            Ok(Some((c, _))) => c,
+        .collect();
+
+    // Open shard connections up front so missing-key diagnostics stay deterministic.
+    let mut open_shards = Vec::with_capacity(shards.len());
+    for rel in shards {
+        match db.open_query_conn(&rel).await {
+            Ok(Some((c, _))) => {
+                meta.sources.insert(rel.clone(), "online".into());
+                open_shards.push((rel, c));
+            }
             Ok(None) => {
-                meta.warn("missing_key", Some(rel.clone()), "分片不可用");
-                continue;
+                meta.warn("missing_key", Some(rel), "分片不可用");
             }
             Err(e) => {
                 let e = crate::Error::from_anyhow(&e);
-                meta.warn(&e.code, Some(rel.clone()), &e.message);
-                continue;
+                meta.warn(&e.code, Some(rel), &e.message);
             }
-        };
-        meta.sources.insert(rel.clone(), "online".into());
-        let tables: Vec<String> = {
-            let mut stmt = conn.prepare(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'",
-            )?;
-            let rows = stmt.query_map([], |r| r.get(0))?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
-        let shard = std::path::Path::new(rel)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| crate::Error::new("internal", "分片名无效"))?
-            .to_owned();
-        let id2u = conn.cached_id2u(rel);
-        for table in tables {
-            if !msg_table_re().is_match(&table) {
-                continue;
-            }
-            let username = names
-                .md5_to_uname
-                .get(&table[4..])
-                .cloned()
-                .or_else(|| {
-                    usernames
-                        .iter()
-                        .find(|u| format!("Msg_{:x}", md5::compute(u.as_bytes())) == table)
-                        .cloned()
-                })
-                .unwrap_or_default();
-            if !usernames.is_empty() && !usernames.contains(&username) {
-                continue;
-            }
-            let result = read_table(
-                &conn,
-                &shard,
-                &table,
-                &username,
-                names,
-                &id2u,
-                keyword,
-                &opts,
-                cursor.as_ref(),
-                cap,
-                None,
-            );
-            match result {
-                Ok(rows) => messages.extend(rows),
-                Err(_) => meta.warn(
+        }
+    }
+
+    // Dynamic Top-K create_time floor shared across all shards/tables: once we hold `cap`
+    // candidate messages, older rows cannot enter the top `cap` page and are pruned in SQL.
+    let min_ts = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(
+        opts.since.unwrap_or(i64::MIN),
+    ));
+
+    if open_shards.len() > 1 && usernames.is_empty() {
+        // Parallel multi-shard execution on blocking pool for global timeline & search.
+        let names_cloned = std::sync::Arc::new(names.clone());
+        let matcher_arc = matcher.map(std::sync::Arc::new);
+        let cursor_arc = cursor.clone().map(std::sync::Arc::new);
+        let until_opt = opts.until;
+        let msg_type_opt = opts.msg_type;
+        let since_opt = opts.since;
+
+        let mut handles = Vec::with_capacity(open_shards.len());
+        for (rel, conn) in open_shards {
+            let names_ref = std::sync::Arc::clone(&names_cloned);
+            let matcher_ref = matcher_arc.clone();
+            let cursor_ref = cursor_arc.clone();
+            let min_ts_ref = std::sync::Arc::clone(&min_ts);
+            handles.push(observe::spawn_blocking(
+                move || -> Result<(Vec<(Message, ResponseMeta)>, Vec<(String, String)>)> {
+                    scan_shard_tables(
+                        &conn,
+                        &rel,
+                        None,
+                        &names_ref,
+                        matcher_ref.as_deref(),
+                        since_opt,
+                        until_opt,
+                        msg_type_opt,
+                        cursor_ref.as_deref(),
+                        cap,
+                        &min_ts_ref,
+                    )
+                },
+            ));
+        }
+        for handle in handles {
+            let (rows, failed_tables) = handle.await??;
+            messages.extend(rows);
+            for (shard, table) in failed_tables {
+                meta.warn(
                     "table_read_failed",
                     Some(format!("{shard}:{table}")),
                     "消息表读取失败",
-                ),
+                );
+            }
+        }
+    } else {
+        for (rel, conn) in open_shards {
+            let (rows, failed_tables) = scan_shard_tables(
+                &conn,
+                &rel,
+                target_tables.as_deref(),
+                names,
+                matcher.as_ref(),
+                opts.since,
+                opts.until,
+                opts.msg_type,
+                cursor.as_ref(),
+                cap,
+                &min_ts,
+            )?;
+            messages.extend(rows);
+            for (shard, table) in failed_tables {
+                meta.warn(
+                    "table_read_failed",
+                    Some(format!("{shard}:{table}")),
+                    "消息表读取失败",
+                );
             }
         }
     }
@@ -251,17 +290,24 @@ async fn messages_page_inner(
     } else {
         None
     };
-    let mut nickname_cache = HashMap::new();
+    let group_rooms: Vec<String> = data
+        .iter()
+        .filter(|m| matches!(m.chat.kind, model::ChatKind::Group))
+        .map(|m| m.chat.username.clone())
+        .collect();
+    let nickname_cache = if group_rooms.is_empty() {
+        HashMap::new()
+    } else {
+        match load_group_nicknames_batch(db, group_rooms).await {
+            Ok(map) => map,
+            Err(_) => {
+                meta.warn("member_names_unavailable", None, "群昵称不可读");
+                HashMap::new()
+            }
+        }
+    };
     for m in &mut data {
         if matches!(m.chat.kind, model::ChatKind::Group) {
-            if !nickname_cache.contains_key(&m.chat.username) {
-                match load_group_nicknames(db, &m.chat.username).await {
-                    Ok(map) => {
-                        nickname_cache.insert(m.chat.username.clone(), map);
-                    }
-                    Err(_) => meta.warn("member_names_unavailable", None, "群昵称不可读"),
-                }
-            }
             if let Some(nick) = nickname_cache
                 .get(&m.chat.username)
                 .and_then(|map| map.get(&m.sender.username))
@@ -303,6 +349,134 @@ async fn messages_page_inner(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn scan_shard_tables(
+    conn: &crate::cache::Lease,
+    rel: &str,
+    target_tables: Option<&[(String, String)]>,
+    names: &Names,
+    matcher: Option<&SearchMatcher>,
+    since: Option<i64>,
+    until: Option<i64>,
+    msg_type: Option<i64>,
+    cursor: Option<&SortKey>,
+    cap: usize,
+    global_min_ts: &std::sync::atomic::AtomicI64,
+) -> Result<(Vec<(Message, ResponseMeta)>, Vec<(String, String)>)> {
+    use std::sync::atomic::Ordering;
+
+    let shard = std::path::Path::new(rel)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| crate::Error::new("internal", "分片名无效"))?
+        .to_owned();
+    let id2u = conn.cached_id2u(rel);
+    let cached_tables = conn.cached_msg_tables()?;
+
+    let mut shard_msgs: Vec<(Message, ResponseMeta)> = Vec::new();
+    let mut failed = Vec::new();
+    let mut zstd_buf = Vec::new();
+
+    // Build `(table, username, max_ts)` iterator ordered newest-first.
+    let work: Vec<(&str, String, i64)> = if let Some(targets) = target_tables {
+        let mut list = Vec::with_capacity(targets.len());
+        for (table, uname) in targets {
+            if let Some((_, max_ts)) = cached_tables.iter().find(|(t, _)| t == table) {
+                list.push((table.as_str(), uname.clone(), *max_ts));
+            }
+        }
+        list.sort_by_key(|(_, _, ts)| std::cmp::Reverse(*ts));
+        list
+    } else {
+        cached_tables
+            .iter()
+            .map(|(table, max_ts)| {
+                let username = names
+                    .md5_to_uname
+                    .get(&table[4..])
+                    .cloned()
+                    .unwrap_or_default();
+                (table.as_str(), username, *max_ts)
+            })
+            .collect()
+    };
+
+    for (table, username, table_max_ts) in work {
+        if table_max_ts == i64::MIN {
+            // Remaining tables are also empty (sorted descending by max_ts).
+            break;
+        }
+        let floor = global_min_ts.load(Ordering::Relaxed);
+        let eff_since = match (since, floor > i64::MIN) {
+            (Some(s), true) => Some(s.max(floor)),
+            (Some(s), false) => Some(s),
+            (None, true) => Some(floor),
+            (None, false) => None,
+        };
+        if let Some(s) = eff_since {
+            if table_max_ts < s {
+                // Tables are sorted by exact MAX(create_time) DESC; no later table can match.
+                break;
+            }
+        }
+        let opts = PageOptions {
+            global_scope: false,
+            limit: cap,
+            offset: 0,
+            since: eff_since,
+            until,
+            msg_type,
+            cursor: None,
+        };
+        match read_table(
+            conn,
+            &shard,
+            table,
+            &username,
+            names,
+            &id2u,
+            matcher,
+            &opts,
+            cursor,
+            cap,
+            None,
+            Some(global_min_ts),
+            &mut zstd_buf,
+        ) {
+            Ok(rows) => {
+                if !rows.is_empty() {
+                    shard_msgs.extend(rows);
+                    if shard_msgs.len() > cap {
+                        shard_msgs.sort_by_key(|(m, _)| std::cmp::Reverse(sort_key(m)));
+                        shard_msgs.truncate(cap);
+                    }
+                    if shard_msgs.len() >= cap {
+                        if let Some((oldest_kept, _)) = shard_msgs.last() {
+                            global_min_ts.fetch_max(oldest_kept.create_time, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            Err(_) => failed.push((shard.clone(), table.to_owned())),
+        }
+    }
+    Ok((shard_msgs, failed))
+}
+
+#[inline]
+fn static_type_label(base: i64) -> Option<&'static str> {
+    match base {
+        3 => Some("[图片]"),
+        34 => Some("[语音]"),
+        43 => Some("[视频]"),
+        47 => Some("[表情]"),
+        48 => Some("[位置]"),
+        50 => Some("[通话]"),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn read_table(
     conn: &Connection,
     shard: &str,
@@ -310,12 +484,16 @@ fn read_table(
     username: &str,
     names: &Names,
     id2u: &HashMap<i64, String>,
-    keyword: Option<&str>,
+    matcher: Option<&SearchMatcher>,
     opts: &PageOptions<'_>,
     cursor: Option<&SortKey>,
     cap: usize,
     local_id: Option<i64>,
+    global_min_ts: Option<&std::sync::atomic::AtomicI64>,
+    zstd_buf: &mut Vec<u8>,
 ) -> Result<Vec<(Message, ResponseMeta)>> {
+    use std::sync::atomic::Ordering;
+
     let mut clauses = vec!["1=1".to_owned()];
     if let Some(id) = local_id {
         clauses.push(format!("local_id={id}"));
@@ -345,17 +523,41 @@ fn read_table(
             Box::new(c.4.clone()),
         ]);
     }
-    let sql=format!("SELECT local_id,server_id,sort_seq,create_time,local_type,real_sender_id,message_content,WCDB_CT_message_content FROM [{table}] WHERE {} ORDER BY create_time DESC,sort_seq DESC,local_id DESC",clauses.join(" AND "));
+    if let Some((sql_filter, arg)) = matcher.and_then(SearchMatcher::sql_prefilter) {
+        clauses.push(sql_filter.into());
+        params.push(Box::new(arg));
+    }
+    // For non-keyword queries, push LIMIT into SQL with exact sort order so SQLite uses
+    // the create_time index and stops after `cap` rows. For keyword search, scan in reverse
+    // clustered B-tree order (`rowid DESC`) to eliminate temp-B-tree BLOB sorting while
+    // still encountering newest messages first and pruning via `global_min_ts`.
+    let sql = if matcher.is_none() {
+        format!(
+            "SELECT local_id,server_id,sort_seq,create_time,local_type,real_sender_id,message_content,WCDB_CT_message_content FROM [{table}] WHERE {} ORDER BY create_time DESC,sort_seq DESC,local_id DESC LIMIT {cap}",
+            clauses.join(" AND ")
+        )
+    } else {
+        format!(
+            "SELECT local_id,server_id,sort_seq,create_time,local_type,real_sender_id,message_content,WCDB_CT_message_content FROM [{table}] WHERE {} ORDER BY rowid DESC",
+            clauses.join(" AND ")
+        )
+    };
     let values: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(|p| p.as_ref()).collect();
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query(values.as_slice())?;
     let mut out = Vec::new();
-    let search = keyword.map(|kw| (kw, kw.to_lowercase()));
+    let is_group = username.contains("@chatroom");
     while let Some(row) = rows.next()? {
+        let ts: i64 = row.get(3)?;
+        if let Some(floor_atom) = global_min_ts {
+            let floor = floor_atom.load(Ordering::Relaxed);
+            if floor > i64::MIN && ts < floor {
+                continue;
+            }
+        }
         let local_id: i64 = row.get(0)?;
         let server_id: i64 = row.get(1)?;
         let sort_seq: i64 = row.get(2)?;
-        let ts: i64 = row.get(3)?;
         let local_type: i64 = row.get(4)?;
         let real_sender: i64 = row.get(5)?;
         let bytes = match row.get_ref(6)? {
@@ -366,25 +568,40 @@ fn read_table(
         let ct: Option<i64> = row.get(7)?;
         let mut diagnostics = ResponseMeta::default();
         let meta = &mut diagnostics;
-        let raw = match crate::parse::typed::decode_message(bytes, ct.unwrap_or(0)) {
-            Ok(raw) => raw,
+        let decoded = crate::parse::typed::decode_message_into(bytes, ct.unwrap_or(0), zstd_buf);
+        let raw_owned: String;
+        let raw_str: &str = match decoded {
+            Ok(s) => s,
             Err(e) => {
                 meta.warn(
                     &e.code,
                     Some(format!("{shard}:{table}:{local_id}")),
                     &e.message,
                 );
-                format!("base64:{}", URL_SAFE_NO_PAD.encode(bytes))
+                raw_owned = format!("base64:{}", URL_SAFE_NO_PAD.encode(bytes));
+                &raw_owned
             }
         };
-        let text = fmt_content(local_id, local_type, &raw, username.contains("@chatroom"));
-        if let Some((kw, lowercase)) = &search {
-            if !contains_search_text(&raw, kw, lowercase)
-                && !contains_search_text(&text, kw, lowercase)
-            {
-                continue;
+        if let Some(m) = matcher {
+            if !m.matches(raw_str) {
+                let base = crate::parse::type_code(local_type);
+                if base == 1 {
+                    // Plain text: formatted text is identical to (or a substring of) raw_str.
+                    continue;
+                }
+                if let Some(label) = static_type_label(base) {
+                    if !m.matches(label) {
+                        continue;
+                    }
+                } else {
+                    let text = fmt_content(local_id, local_type, raw_str, is_group);
+                    if !m.matches(&text) {
+                        continue;
+                    }
+                }
             }
         }
+        let raw = raw_str.to_owned();
         let message = make_message(
             shard,
             table,
@@ -411,9 +628,21 @@ fn read_table(
             .iter()
             .all(|warning| observe::is_informational(&warning.code));
         out.push((message, diagnostics));
-        if out.len() >= cap {
-            break;
+        if matcher.is_none() {
+            if out.len() >= cap {
+                break;
+            }
+        } else if out.len() >= cap.saturating_mul(2) {
+            out.sort_by_key(|(m, _)| std::cmp::Reverse(sort_key(m)));
+            out.truncate(cap);
+            if let (Some(floor_atom), Some((oldest, _))) = (global_min_ts, out.last()) {
+                floor_atom.fetch_max(oldest.create_time, Ordering::Relaxed);
+            }
         }
+    }
+    if matcher.is_some() && out.len() > cap {
+        out.sort_by_key(|(m, _)| std::cmp::Reverse(sort_key(m)));
+        out.truncate(cap);
     }
     Ok(out)
 }
@@ -593,6 +822,7 @@ pub async fn message_by_key(
             .ok_or_else(|| crate::Error::new("db_open_failed", "分片不可用"))?
             .0;
         let id2u = conn.cached_id2u(&rel);
+        let mut zstd_buf = Vec::new();
         read_table(
             &conn,
             &key.shard,
@@ -605,6 +835,8 @@ pub async fn message_by_key(
             None,
             1,
             Some(key.local_id),
+            None,
+            &mut zstd_buf,
         )?
     };
     let mut rows: Vec<_> = rows

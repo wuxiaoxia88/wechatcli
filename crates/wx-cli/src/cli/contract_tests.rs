@@ -16,39 +16,28 @@ fn data_commands_keep_daemon_envelope() {
         .block_on(wx_core::query::q_contacts(&names, None, 5))
         .unwrap();
     transport::TEST_RESPONSE.with(|v| *v.borrow_mut() = Some(response.clone()));
-    let commands: Vec<(&str, Box<dyn Fn() -> anyhow::Result<()>>)> = vec![
-        (
-            "contacts",
-            Box::new(|| contacts::cmd_contacts(None, 5, true)),
-        ),
-        (
-            "members",
-            Box::new(|| members::cmd_members("synthetic".into(), true)),
-        ),
-        (
-            "favorites",
-            Box::new(|| favorites::cmd_favorites(5, None, None, true)),
-        ),
+    let commands: Vec<(&str, Vec<&str>)> = vec![
+        ("contacts", vec!["wx", "contacts", "-n", "5", "--json"]),
+        ("members", vec!["wx", "members", "synthetic", "--json"]),
+        ("favorites", vec!["wx", "favorites", "-n", "5", "--json"]),
         (
             "biz-articles",
-            Box::new(|| biz_articles::cmd_biz_articles(5, None, None, None, false, true)),
+            vec!["wx", "biz-articles", "-n", "5", "--json"],
         ),
-        (
-            "sns-feed",
-            Box::new(|| sns_feed::cmd_sns_feed(5, None, None, None, true)),
-        ),
+        ("sns-feed", vec!["wx", "sns-feed", "-n", "5", "--json"]),
         (
             "sns-search",
-            Box::new(|| sns_search::cmd_sns_search("synthetic".into(), 5, None, None, None, true)),
+            vec!["wx", "sns-search", "synthetic", "-n", "5", "--json"],
         ),
         (
             "sns-notifications",
-            Box::new(|| sns_notifications::cmd_sns_notifications(5, None, None, false, true)),
+            vec!["wx", "sns-notifications", "-n", "5", "--json"],
         ),
     ];
-    for (name, command) in commands {
+    for (name, argv) in commands {
         output::TEST_OUTPUT.with(|v| *v.borrow_mut() = Some(vec![]));
-        command().unwrap();
+        let parsed = Cli::try_parse_from(argv).unwrap();
+        dispatch(parsed).unwrap();
         let rows = output::TEST_OUTPUT.with(|v| v.borrow_mut().take().unwrap());
         assert_eq!(
             rows,
@@ -180,14 +169,8 @@ fn every_schema_data_command_keeps_nonempty_envelope() {
             "doctor" | "doctor-disk" | "key-list" => {
                 output::print_value(&response, &output::resolve(true)).unwrap()
             }
-            "sync-pull" | "sync-ack" | "sync-reset" | "sync-status" | "sync-baseline" => {
-                output::print_response(&response, &opts).unwrap()
-            }
-            "watch" => watch::print_event(&response, &opts).unwrap(),
-            "new-messages" => {
-                // The command persists consumer state; exercise its output boundary.
-                output::print_response(&response, &opts).unwrap();
-            }
+            "sync-pull" | "sync-ack" | "sync-reset" | "sync-status" | "sync-baseline" | "watch"
+            | "new-messages" => output::print_response(&response, &opts).unwrap(),
             _ => {
                 let mut args = vec!["wx", name];
                 match name {

@@ -3,15 +3,15 @@ use super::{
     models,
     pipeline::{self, TextBox},
 };
-use crate::Error;
+use crate::{
+    worker::{ErrorCodes, WorkerQueue},
+    Error,
+};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, OnceLock,
-    },
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -180,26 +180,9 @@ impl Default for Settings {
     }
 }
 
-struct Job {
-    image_bytes: Vec<u8>,
-    deadline: Instant,
-    cancel: Arc<AtomicBool>,
-    reply: tokio::sync::oneshot::Sender<Result<OcrOutput>>,
-}
-
-struct Cancel(Arc<AtomicBool>);
-impl Drop for Cancel {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-    }
-}
-
 pub type Factory = Arc<dyn Fn() -> Result<Box<dyn OcrBackend>> + Send + Sync>;
 
-pub struct Queue {
-    sender: crossbeam_channel::Sender<Job>,
-    timeout: Duration,
-}
+pub struct Queue(WorkerQueue<Vec<u8>, OcrOutput>);
 
 impl Queue {
     pub fn new(models_root: PathBuf, settings: Settings) -> Result<Self> {
@@ -227,80 +210,31 @@ impl Queue {
         {
             return Err(Error::new("ocr_invalid_config", "OCR 配置超出范围").into());
         }
-        let (sender, receiver) = crossbeam_channel::bounded::<Job>(settings.queue_length);
-        for _ in 0..settings.concurrency {
-            let rx = receiver.clone();
-            let factory = factory.clone();
-            let idle = Duration::from_secs(settings.idle_seconds);
-            std::thread::spawn(move || {
-                let mut model: Option<Box<dyn OcrBackend>> = None;
-                loop {
-                    let next = match model {
-                        Some(_) => rx.recv_timeout(idle),
-                        None => rx
-                            .recv()
-                            .map_err(|_| crossbeam_channel::RecvTimeoutError::Disconnected),
-                    };
-                    match next {
-                        Ok(job) => {
-                            if job.cancel.load(Ordering::Acquire) || Instant::now() >= job.deadline
-                            {
-                                continue;
-                            }
-                            let result = (|| -> Result<OcrOutput> {
-                                if model.is_none() {
-                                    model = Some(factory()?);
-                                }
-                                model.as_mut().unwrap().recognize(&job.image_bytes)
-                            })();
-                            let _ = job.reply.send(result);
-                        }
-                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                            // Release ONNX sessions back to OS memory after idle timeout.
-                            model = None;
-                        }
-                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
-                    }
-                }
-            });
-        }
-        Ok(Self {
-            sender,
-            timeout: Duration::from_secs(settings.timeout_seconds),
-        })
+        Ok(Self(WorkerQueue::spawn(
+            settings.concurrency,
+            settings.queue_length,
+            Duration::from_secs(settings.idle_seconds),
+            Duration::from_secs(settings.timeout_seconds),
+            ErrorCodes {
+                full: ("ocr_queue_full", "图片识别队列已满，请稍后重试"),
+                disconnected: ("ocr_failed", "图片识别服务已停止"),
+                timeout: ("ocr_timeout", "图片识别超时"),
+                aborted: ("ocr_failed", "图片识别任务异常中止"),
+            },
+            move || factory(),
+            |backend, bytes: Vec<u8>| backend.recognize(&bytes),
+        )))
     }
 
     pub async fn recognize(&self, image_bytes: Vec<u8>) -> Result<OcrOutput> {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let _guard = Cancel(cancel.clone());
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.sender
-            .try_send(Job {
-                image_bytes,
-                deadline: Instant::now() + self.timeout,
-                cancel,
-                reply: tx,
-            })
-            .map_err(|e| match e {
-                crossbeam_channel::TrySendError::Full(_) => {
-                    Error::new("ocr_queue_full", "图片识别队列已满，请稍后重试")
-                }
-                crossbeam_channel::TrySendError::Disconnected(_) => {
-                    Error::new("ocr_failed", "图片识别服务已停止")
-                }
-            })?;
-        match tokio::time::timeout(self.timeout, rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(Error::new("ocr_failed", "图片识别任务异常中止").into()),
-            Err(_) => Err(Error::new("ocr_timeout", "图片识别超时").into()),
-        }
+        self.0.submit(image_bytes).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct FakeOcr {
         drops: Arc<AtomicUsize>,

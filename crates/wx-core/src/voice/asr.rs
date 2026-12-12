@@ -1,13 +1,13 @@
 use super::{decode::Audio, models};
-use crate::Error;
+use crate::{
+    worker::{ErrorCodes, WorkerQueue},
+    Error,
+};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,23 +78,8 @@ impl Default for Settings {
         }
     }
 }
-struct Job {
-    audio: Audio,
-    deadline: Instant,
-    cancel: Arc<AtomicBool>,
-    reply: tokio::sync::oneshot::Sender<Result<Transcript>>,
-}
-struct Cancel(Arc<AtomicBool>);
-impl Drop for Cancel {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-    }
-}
 pub type Factory = Arc<dyn Fn() -> Result<Box<dyn Asr>> + Send + Sync>;
-pub struct Queue {
-    sender: crossbeam_channel::Sender<Job>,
-    timeout: Duration,
-}
+pub struct Queue(WorkerQueue<Audio, Transcript>);
 impl Queue {
     pub fn new(root: PathBuf, settings: Settings) -> Result<Self> {
         Self::with_factory(
@@ -113,75 +98,23 @@ impl Queue {
         {
             return Err(Error::new("asr_invalid_config", "ASR 配置超出范围").into());
         }
-        let (sender, receiver) = crossbeam_channel::bounded::<Job>(settings.queue_length);
-        for _ in 0..settings.concurrency {
-            let rx = receiver.clone();
-            let factory = factory.clone();
-            let idle = Duration::from_secs(settings.idle_seconds);
-            std::thread::spawn(move || {
-                let mut backend: Option<Box<dyn Asr>> = None;
-                let mut last_active = Instant::now();
-                loop {
-                    if last_active.elapsed() >= idle {
-                        backend = None;
-                    }
-                    let wait = if backend.is_some() {
-                        idle.saturating_sub(last_active.elapsed())
-                    } else {
-                        idle
-                    };
-                    let job = rx.recv_timeout(wait);
-                    let job = match job {
-                        Ok(j) => j,
-                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                            backend = None;
-                            continue;
-                        }
-                        Err(_) => break,
-                    };
-                    if job.cancel.load(Ordering::Acquire) || Instant::now() >= job.deadline {
-                        continue;
-                    }
-                    let result = (|| {
-                        if backend.is_none() {
-                            backend = Some(factory()?);
-                        }
-                        if job.cancel.load(Ordering::Acquire) || Instant::now() >= job.deadline {
-                            return Err(Error::new("asr_timeout", "转写超时").into());
-                        }
-                        backend
-                            .as_ref()
-                            .unwrap()
-                            .transcribe(&job.audio.samples, job.audio.sample_rate)
-                    })();
-                    last_active = Instant::now();
-                    if !job.cancel.load(Ordering::Acquire) && Instant::now() < job.deadline {
-                        let _ = job.reply.send(result);
-                    }
-                }
-            });
-        }
-        Ok(Self {
-            sender,
-            timeout: Duration::from_secs(settings.timeout_seconds),
-        })
+        Ok(Self(WorkerQueue::spawn(
+            settings.concurrency,
+            settings.queue_length,
+            Duration::from_secs(settings.idle_seconds),
+            Duration::from_secs(settings.timeout_seconds),
+            ErrorCodes {
+                full: ("asr_busy", "转写队列已满或不可用"),
+                disconnected: ("asr_busy", "转写队列已满或不可用"),
+                timeout: ("asr_timeout", "转写超时"),
+                aborted: ("asr_timeout", "转写已取消或超时"),
+            },
+            move || factory(),
+            |backend, audio: Audio| backend.transcribe(&audio.samples, audio.sample_rate),
+        )))
     }
     pub async fn transcribe(&self, audio: Audio) -> Result<Transcript> {
-        let (reply, rx) = tokio::sync::oneshot::channel();
-        let cancel = Cancel(Arc::new(AtomicBool::new(false)));
-        let job = Job {
-            audio,
-            reply,
-            deadline: Instant::now() + self.timeout,
-            cancel: cancel.0.clone(),
-        };
-        self.sender
-            .try_send(job)
-            .map_err(|_| Error::new("asr_busy", "转写队列已满或不可用"))?;
-        tokio::time::timeout(self.timeout, rx)
-            .await
-            .map_err(|_| Error::new("asr_timeout", "转写超时"))?
-            .map_err(|_| Error::new("asr_timeout", "转写已取消或超时"))?
+        self.0.submit(audio).await
     }
 }
 #[cfg(test)]
@@ -225,7 +158,7 @@ mod tests {
             Arc::new(|| Ok(Box::new(Slow))),
         )
         .unwrap();
-        q.timeout = Duration::from_millis(20);
+        q.0.timeout = Duration::from_millis(20);
         let first = q.transcribe(audio());
         let second = async {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -240,6 +173,7 @@ mod tests {
         assert_eq!(Error::from_anyhow(&b.unwrap_err()).code, "asr_timeout");
         assert_eq!(Error::from_anyhow(&c.unwrap_err()).code, "asr_busy");
     }
+    use std::sync::atomic::Ordering;
     struct Tracked(Arc<std::sync::atomic::AtomicUsize>);
     impl Drop for Tracked {
         fn drop(&mut self) {

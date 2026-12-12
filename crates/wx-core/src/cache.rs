@@ -82,10 +82,12 @@ fn fingerprint_from_metadata(metadata: &std::fs::Metadata) -> FileFingerprint {
     }
 }
 
-type Id2uCacheSlot = Option<(
-    (FileFingerprint, FileFingerprint),
-    Arc<HashMap<i64, String>>,
-)>;
+type CacheKey = (FileFingerprint, FileFingerprint);
+type Id2uCacheSlot = Option<(CacheKey, Arc<HashMap<i64, String>>)>;
+/// Cached `(table_name, max_create_time)` list for all `Msg_<32hex>` tables in a shard,
+/// sorted descending by `max_create_time`. Empty tables have `i64::MIN`; unreadable tables
+/// have `i64::MAX` so callers still visit them and report `table_read_failed`.
+type MsgTablesCacheSlot = Option<(CacheKey, Arc<Vec<(String, i64)>>)>;
 
 #[derive(Clone)]
 pub struct Database {
@@ -93,6 +95,7 @@ pub struct Database {
     key: String,
     idle: Arc<Mutex<Option<(u64, Connection)>>>,
     id2u_cache: Arc<Mutex<Id2uCacheSlot>>,
+    msg_tables_cache: Arc<Mutex<MsgTablesCacheSlot>>,
 }
 
 pub struct Lease {
@@ -102,14 +105,19 @@ pub struct Lease {
     db_fp: FileFingerprint,
     idle: Arc<Mutex<Option<(u64, Connection)>>>,
     id2u_cache: Arc<Mutex<Id2uCacheSlot>>,
+    msg_tables_cache: Arc<Mutex<MsgTablesCacheSlot>>,
 }
 
 impl Lease {
+    fn cache_key(&self) -> CacheKey {
+        let wal_path = PathBuf::from(format!("{}-wal", self.path.display()));
+        (self.db_fp, optional_file_fingerprint(&wal_path))
+    }
+
     /// Returns the shard-level `Name2Id` map, cached in memory while neither
     /// the database file nor its `-wal` changes.
     pub fn cached_id2u(&self, rel: &str) -> Arc<HashMap<i64, String>> {
-        let wal_path = PathBuf::from(format!("{}-wal", self.path.display()));
-        let key = (self.db_fp, optional_file_fingerprint(&wal_path));
+        let key = self.cache_key();
         if let Ok(guard) = self.id2u_cache.lock() {
             if let Some((cached_key, map)) = guard.as_ref() {
                 if *cached_key == key {
@@ -122,6 +130,44 @@ impl Lease {
             *guard = Some((key, Arc::clone(&map)));
         }
         map
+    }
+
+    /// Returns all `Msg_<32hex>` tables in this shard paired with `MAX(create_time)`,
+    /// sorted descending by `max_create_time`, cached while neither the DB nor `-wal` changes.
+    pub fn cached_msg_tables(&self) -> Result<Arc<Vec<(String, i64)>>> {
+        let key = self.cache_key();
+        if let Ok(guard) = self.msg_tables_cache.lock() {
+            if let Some((cached_key, tables)) = guard.as_ref() {
+                if *cached_key == key {
+                    return Ok(Arc::clone(tables));
+                }
+            }
+        }
+        let mut stmt = self
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'")?;
+        let mut tables = Vec::new();
+        for name in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            let table = name?;
+            if !crate::query::msg_table_re().is_match(&table) {
+                continue;
+            }
+            let max_ts = match self.query_row(
+                &format!("SELECT MAX(create_time) FROM [{table}]"),
+                [],
+                |r| r.get::<_, Option<i64>>(0),
+            ) {
+                Ok(Some(ts)) => ts,
+                Ok(None) => i64::MIN,
+                Err(_) => i64::MAX,
+            };
+            tables.push((table, max_ts));
+        }
+        tables.sort_by_key(|(_, ts)| std::cmp::Reverse(*ts));
+        let arc = Arc::new(tables);
+        if let Ok(mut guard) = self.msg_tables_cache.lock() {
+            *guard = Some((key, Arc::clone(&arc)));
+        }
+        Ok(arc)
     }
 }
 
@@ -161,6 +207,7 @@ impl Database {
             db_fp,
             idle: self.idle.clone(),
             id2u_cache: self.id2u_cache.clone(),
+            msg_tables_cache: self.msg_tables_cache.clone(),
         })
     }
 }
@@ -208,6 +255,7 @@ impl DbCache {
                 key,
                 idle: Arc::new(Mutex::new(None)),
                 id2u_cache: Arc::new(Mutex::new(None)),
+                msg_tables_cache: Arc::new(Mutex::new(None)),
             })
             .clone())
     }

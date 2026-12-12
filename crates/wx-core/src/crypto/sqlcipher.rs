@@ -46,7 +46,7 @@ pub fn open_encrypted_readonly(path: &Path, key_hex: &str) -> Result<Connection>
 }
 
 fn secure_connection(conn: &Connection) -> Result<()> {
-    conn.execute_batch("PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;")?;
+    conn.execute_batch("PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-8192;")?;
     let query_only: i64 = conn.query_row("PRAGMA query_only", [], |r| r.get(0))?;
     let temp_store: i64 = conn.query_row("PRAGMA temp_store", [], |r| r.get(0))?;
     if query_only != 1 || temp_store != 2 {

@@ -1,31 +1,16 @@
-pub mod attachments;
-pub mod biz_articles;
-pub mod contacts;
 pub mod daemon_cmd;
 pub mod doctor;
 pub mod export;
-pub mod extract;
-pub mod favorites;
 pub mod history;
 pub(crate) mod init;
 pub mod key_cmd;
 pub mod media;
-pub mod members;
-pub mod new_messages;
 pub mod ocr;
 pub mod output;
-pub mod search;
-pub mod sessions;
-pub mod sns_feed;
-pub mod sns_notifications;
-pub mod sns_search;
-pub mod stats;
 pub mod sync;
 pub mod timeline;
 pub mod transport;
-pub mod unread;
 pub mod voice;
-pub mod watch;
 
 use self::output::OutputOpts;
 use anyhow::Result;
@@ -528,9 +513,39 @@ pub fn run() {
     }
 }
 
+fn send_and_print(req: crate::ipc::Request, opts: OutputOpts) -> Result<()> {
+    let resp = transport::send(req)?;
+    output::emit_warnings(&resp.data);
+    output::print_response(&resp.data, &opts)
+}
+
+fn plain_opts(json: bool) -> OutputOpts {
+    OutputOpts {
+        json,
+        with_meta: false,
+        debug_source: false,
+    }
+}
+
+fn parse_time_range(
+    since: Option<String>,
+    until: Option<String>,
+) -> Result<(Option<i64>, Option<i64>)> {
+    Ok((
+        since.as_deref().map(history::parse_time).transpose()?,
+        until.as_deref().map(history::parse_time_end).transpose()?,
+    ))
+}
+
 fn dispatch(cli: Cli) -> Result<()> {
+    use crate::ipc::Request;
     let base_with_meta = cli.with_meta;
     let base_debug_source = cli.debug_source;
+    let opts_for = |json: bool| OutputOpts {
+        json,
+        with_meta: base_with_meta,
+        debug_source: base_debug_source,
+    };
     match cli.command {
         Commands::Mcp => crate::mcp::run(),
         Commands::Init {
@@ -541,15 +556,19 @@ fn dispatch(cli: Cli) -> Result<()> {
             limit,
             json,
             include_folded,
-        } => sessions::cmd_sessions(
-            limit,
-            include_folded,
-            OutputOpts {
-                json,
-                with_meta: base_with_meta,
-                debug_source: base_debug_source,
-            },
-        ),
+        } => {
+            let opts = opts_for(json);
+            let (with_meta, debug_source) = opts.request_flags();
+            send_and_print(
+                Request::Sessions {
+                    include_folded,
+                    limit,
+                    with_meta,
+                    debug_source,
+                },
+                opts,
+            )
+        }
         Commands::History {
             chat,
             transcribe,
@@ -575,11 +594,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             after,
             before,
             msg_type,
-            OutputOpts {
-                json,
-                with_meta: base_with_meta,
-                debug_source: base_debug_source,
-            },
+            opts_for(json),
         ),
         Commands::Search {
             keyword,
@@ -590,21 +605,32 @@ fn dispatch(cli: Cli) -> Result<()> {
             until,
             msg_type,
             json,
-        } => search::cmd_search(
-            keyword,
-            cursor,
-            chats,
-            limit,
-            since,
-            until,
-            msg_type,
-            OutputOpts {
-                json,
-                with_meta: base_with_meta,
-                debug_source: base_debug_source,
-            },
-        ),
-        Commands::Contacts { query, limit, json } => contacts::cmd_contacts(query, limit, json),
+        } => {
+            let (since, until) = parse_time_range(since, until)?;
+            let msg_type = msg_type
+                .as_deref()
+                .map(history::parse_msg_type_required)
+                .transpose()?;
+            let opts = opts_for(json);
+            let (with_meta, debug_source) = opts.request_flags();
+            send_and_print(
+                Request::Search {
+                    keyword,
+                    cursor,
+                    chats: (!chats.is_empty()).then_some(chats),
+                    limit,
+                    since,
+                    until,
+                    msg_type,
+                    with_meta,
+                    debug_source,
+                },
+                opts,
+            )
+        }
+        Commands::Contacts { query, limit, json } => {
+            send_and_print(Request::Contacts { query, limit }, plain_opts(json))
+        }
         Commands::Export {
             chat,
             since,
@@ -629,74 +655,130 @@ fn dispatch(cli: Cli) -> Result<()> {
                 limit,
                 format,
                 output,
-                OutputOpts {
-                    json: export_json,
-                    with_meta: base_with_meta,
-                    debug_source: base_debug_source,
-                },
+                opts_for(export_json),
             )
         }
         Commands::Unread {
             limit,
             filter,
             json,
-        } => unread::cmd_unread(
-            limit,
-            filter,
-            OutputOpts {
-                json,
-                with_meta: base_with_meta,
-                debug_source: base_debug_source,
-            },
-        ),
-        Commands::Members { chat, json } => members::cmd_members(chat, json),
+        } => {
+            let opts = opts_for(json);
+            let (with_meta, debug_source) = opts.request_flags();
+            let filter = if filter.is_empty() || filter.iter().any(|s| s == "all") {
+                None
+            } else {
+                Some(filter)
+            };
+            send_and_print(
+                Request::Unread {
+                    limit,
+                    filter,
+                    with_meta,
+                    debug_source,
+                },
+                opts,
+            )
+        }
+        Commands::Members { chat, json } => {
+            send_and_print(Request::Members { chat }, plain_opts(json))
+        }
         Commands::Sync { command } => sync::run(command),
         Commands::Asr { command } => voice::asr(command),
         Commands::Voice { command } => voice::voice(command),
         Commands::Ocr { command } => ocr::run(command),
-        Commands::NewMessages { limit, json } => new_messages::cmd_new_messages(
-            limit,
-            OutputOpts {
-                json,
-                with_meta: base_with_meta,
-                debug_source: base_debug_source,
-            },
-        ),
+        Commands::NewMessages { limit, json } => {
+            let opts = opts_for(json);
+            let (with_meta, debug_source) = opts.request_flags();
+            send_and_print(
+                Request::NewMessages {
+                    state: None,
+                    limit,
+                    with_meta,
+                    debug_source,
+                },
+                opts,
+            )
+        }
         Commands::Stats {
             chat,
             since,
             until,
             json,
-        } => stats::cmd_stats(
-            chat,
-            since,
-            until,
-            OutputOpts {
-                json,
-                with_meta: base_with_meta,
-                debug_source: base_debug_source,
-            },
-        ),
+        } => {
+            let (since, until) = parse_time_range(since, until)?;
+            let opts = opts_for(json);
+            let (with_meta, debug_source) = opts.request_flags();
+            send_and_print(
+                Request::Stats {
+                    chat,
+                    since,
+                    until,
+                    with_meta,
+                    debug_source,
+                },
+                opts,
+            )
+        }
         Commands::Favorites {
             limit,
             fav_type,
             query,
             json,
-        } => favorites::cmd_favorites(limit, fav_type, query, json),
+        } => {
+            let fav_type = fav_type.as_deref().and_then(|s| match s {
+                "text" => Some(1),
+                "image" => Some(2),
+                "article" => Some(5),
+                "card" => Some(19),
+                "video" => Some(20),
+                _ => None,
+            });
+            send_and_print(
+                Request::Favorites {
+                    limit,
+                    fav_type,
+                    query,
+                },
+                plain_opts(json),
+            )
+        }
         Commands::SnsNotifications {
             limit,
             since,
             until,
             include_read,
             json,
-        } => sns_notifications::cmd_sns_notifications(limit, since, until, include_read, json),
+        } => {
+            let (since, until) = parse_time_range(since, until)?;
+            send_and_print(
+                Request::SnsNotifications {
+                    limit,
+                    since,
+                    until,
+                    include_read,
+                },
+                plain_opts(json),
+            )
+        }
         Commands::SnsFeed {
             limit,
             since,
             until,
             user,
             json,
-        } => sns_feed::cmd_sns_feed(limit, since, until, user, json),
+        } => {
+            let (since, until) = parse_time_range(since, until)?;
+            send_and_print(
+                Request::SnsFeed {
+                    limit,
+                    since,
+                    until,
+                    user,
+                },
+                plain_opts(json),
+            )
+        }
         Commands::SnsSearch {
             keyword,
             limit,
@@ -704,7 +786,19 @@ fn dispatch(cli: Cli) -> Result<()> {
             until,
             user,
             json,
-        } => sns_search::cmd_sns_search(keyword, limit, since, until, user, json),
+        } => {
+            let (since, until) = parse_time_range(since, until)?;
+            send_and_print(
+                Request::SnsSearch {
+                    keyword,
+                    limit,
+                    since,
+                    until,
+                    user,
+                },
+                plain_opts(json),
+            )
+        }
         Commands::BizArticles {
             limit,
             account,
@@ -712,7 +806,19 @@ fn dispatch(cli: Cli) -> Result<()> {
             until,
             unread,
             json,
-        } => biz_articles::cmd_biz_articles(limit, account, since, until, unread, json),
+        } => {
+            let (since, until) = parse_time_range(since, until)?;
+            send_and_print(
+                Request::BizArticles {
+                    limit,
+                    account,
+                    since,
+                    until,
+                    unread,
+                },
+                plain_opts(json),
+            )
+        }
         Commands::Attachments {
             chat,
             kinds,
@@ -722,26 +828,38 @@ fn dispatch(cli: Cli) -> Result<()> {
             since,
             until,
             json,
-        } => attachments::cmd_attachments(
-            chat,
-            kinds,
-            limit,
-            offset,
-            cursor,
-            since,
-            until,
-            OutputOpts {
-                json,
-                with_meta: base_with_meta,
-                debug_source: base_debug_source,
-            },
-        ),
+        } => {
+            let (since, until) = parse_time_range(since, until)?;
+            let opts = opts_for(json);
+            let (with_meta, debug_source) = opts.request_flags();
+            send_and_print(
+                Request::Attachments {
+                    chat,
+                    kinds: (!kinds.is_empty()).then_some(kinds),
+                    limit,
+                    offset,
+                    cursor,
+                    since,
+                    until,
+                    with_meta,
+                    debug_source,
+                },
+                opts,
+            )
+        }
         Commands::Extract {
             attachment_id,
             output,
             overwrite,
             json,
-        } => extract::cmd_extract(attachment_id, output, overwrite, json),
+        } => send_and_print(
+            Request::Extract {
+                attachment_id,
+                output,
+                overwrite,
+            },
+            plain_opts(json),
+        ),
         Commands::Daemon { cmd } => daemon_cmd::cmd_daemon(cmd),
         Commands::Doctor { json, fix, disk } => doctor::cmd_doctor(json, fix, disk),
         Commands::Keychain {
@@ -779,15 +897,28 @@ fn dispatch(cli: Cli) -> Result<()> {
             interval,
             limit,
             json,
-        } => watch::cmd_watch(
-            interval,
-            limit,
-            OutputOpts {
+        } => {
+            let opts = OutputOpts {
                 json,
                 with_meta: false,
                 debug_source: false,
-            },
-        ),
+            };
+            loop {
+                let response = transport::send(crate::ipc::Request::WatchPull { limit })?;
+                output::emit_warnings(&response.data);
+                if !output::response_rows(&response.data)?.is_empty() {
+                    output::print_response(&response.data, &opts)?;
+                }
+                let cursor = response.data["next_cursor"]
+                    .as_str()
+                    .ok_or_else(|| wx_core::Error::new("internal", "后台响应缺少游标"))?;
+                transport::send(crate::ipc::Request::SyncAck {
+                    consumer: "__watch__".into(),
+                    cursor: cursor.into(),
+                })?;
+                std::thread::sleep(std::time::Duration::from_millis(interval.max(200)));
+            }
+        }
         Commands::Media { action } => match action {
             MediaAction::Voice {
                 svr_id,
@@ -869,5 +1000,34 @@ impl Cli {
                 }
                 | Commands::Doctor { disk: true, .. }
         ) || matches!(&self.command, Commands::Export { json: true, format: Some(f), .. } if f != "json")
+    }
+
+    pub fn is_daemon_query(&self) -> bool {
+        matches!(
+            self.command,
+            Commands::Sessions { .. }
+                | Commands::History { .. }
+                | Commands::Search { .. }
+                | Commands::Contacts { .. }
+                | Commands::Unread { .. }
+                | Commands::Members { .. }
+                | Commands::Sync { .. }
+                | Commands::Voice { .. }
+                | Commands::Ocr {
+                    command: ocr::OcrCommand::Recognize { .. }
+                }
+                | Commands::NewMessages { .. }
+                | Commands::Stats { .. }
+                | Commands::Watch { .. }
+                | Commands::Export { .. }
+                | Commands::Favorites { .. }
+                | Commands::SnsNotifications { .. }
+                | Commands::SnsFeed { .. }
+                | Commands::SnsSearch { .. }
+                | Commands::BizArticles { .. }
+                | Commands::Attachments { .. }
+                | Commands::Extract { .. }
+                | Commands::Timeline { .. }
+        )
     }
 }

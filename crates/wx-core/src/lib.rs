@@ -29,3 +29,4 @@ pub mod daemon_start;
 
 pub mod ocr;
 pub mod voice;
+pub(crate) mod worker;

@@ -172,25 +172,60 @@ pub fn message_content(local_type: i64, raw: &str, meta: &mut Meta) -> (K, Optio
     (k, sub, c)
 }
 
-pub fn decode_message(data: &[u8], ct: i64) -> Result<String, crate::Error> {
-    use std::io::Read;
-    const MAX: usize = 16 * 1024 * 1024;
-    let bytes = if ct == 4 || data.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+
+thread_local! {
+    static ZSTD_DECOMPRESSOR: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Fast zero-allocation (after buffer warmup) message decoder using a thread-local
+/// `zstd::bulk::Decompressor`. Falls back to streaming decode only when the zstd
+/// frame omits its content size header or needs incremental growth.
+pub fn decode_message_into<'a>(
+    data: &'a [u8],
+    ct: i64,
+    buf: &'a mut Vec<u8>,
+) -> Result<&'a str, crate::Error> {
+    if ct == 4 || data.starts_with(&ZSTD_MAGIC) {
         let fail = || crate::Error::new("zstd_decode_failed", "消息解压失败或超过大小限制");
-        let decoder = zstd::stream::read::Decoder::new(data).map_err(|_| fail())?;
-        let mut out = Vec::new();
-        decoder
-            .take((MAX + 1) as u64)
-            .read_to_end(&mut out)
-            .map_err(|_| fail())?;
-        if out.len() > MAX {
-            return Err(fail());
+        buf.clear();
+        let bulk_ok = ZSTD_DECOMPRESSOR.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let dec = slot.get_or_insert_with(|| {
+                zstd::bulk::Decompressor::new().expect("zstd decompressor init")
+            });
+            // Most WeChat zstd messages are < 64 KiB; grow once if needed.
+            let target = (data.len().saturating_mul(8)).clamp(4096, 262_144);
+            if buf.capacity() < target {
+                buf.reserve(target - buf.len());
+            }
+            dec.decompress_to_buffer(data, buf).is_ok()
+        });
+        if !bulk_ok {
+            use std::io::Read;
+            buf.clear();
+            let decoder = zstd::stream::read::Decoder::new(data).map_err(|_| fail())?;
+            decoder
+                .take((MAX_MESSAGE_BYTES + 1) as u64)
+                .read_to_end(buf)
+                .map_err(|_| fail())?;
+            if buf.len() > MAX_MESSAGE_BYTES {
+                return Err(fail());
+            }
         }
-        out
+        std::str::from_utf8(buf)
+            .map_err(|_| crate::Error::new("content_decode_failed", "消息编码无效"))
     } else {
-        data.to_vec()
-    };
-    String::from_utf8(bytes).map_err(|_| crate::Error::new("content_decode_failed", "消息编码无效"))
+        std::str::from_utf8(data)
+            .map_err(|_| crate::Error::new("content_decode_failed", "消息编码无效"))
+    }
+}
+
+pub fn decode_message(data: &[u8], ct: i64) -> Result<String, crate::Error> {
+    let mut buf = Vec::new();
+    decode_message_into(data, ct, &mut buf).map(str::to_owned)
 }
 
 fn number<T: std::str::FromStr>(value: &str, meta: &mut Meta) -> Option<T> {

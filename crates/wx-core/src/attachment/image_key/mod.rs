@@ -7,8 +7,6 @@
 //!   反验（`find_image_key.py` / `find_image_key.c` 已写实）
 //! - Linux：上游空白；当前不实现，遇到 V2 .dat 返回 unsupported 错误
 
-#[cfg(target_os = "linux")]
-pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 #[cfg(target_os = "windows")]
@@ -59,11 +57,7 @@ pub fn default_provider() -> Option<Box<dyn ImageKeyProvider + Send + Sync>> {
             windows::WindowsImageKeyProvider::from_current_config(),
         ));
     }
-    #[cfg(target_os = "linux")]
-    {
-        return Some(Box::new(linux::LinuxImageKeyProvider));
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         None
     }

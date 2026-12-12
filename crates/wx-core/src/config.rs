@@ -242,36 +242,22 @@ fn default_db_dir() -> PathBuf {
             .unwrap_or_default()
             .join("Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files")
     }
-    #[cfg(target_os = "linux")]
-    {
-        dirs::home_dir()
-            .unwrap_or_default()
-            .join("Documents/xwechat_files")
-    }
     #[cfg(target_os = "windows")]
     {
         PathBuf::from(std::env::var("APPDATA").unwrap_or_default()).join("Tencent/xwechat")
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         PathBuf::from(".")
     }
 }
 
 fn default_wechat_process() -> &'static str {
-    #[cfg(target_os = "macos")]
-    {
-        "WeChat"
-    }
-    #[cfg(target_os = "linux")]
-    {
-        "wechat"
-    }
     #[cfg(target_os = "windows")]
     {
         "Weixin.exe"
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    #[cfg(not(target_os = "windows"))]
     {
         "WeChat"
     }
@@ -305,38 +291,7 @@ fn detect_db_dir_impl() -> Option<PathBuf> {
     candidates.into_iter().next_back()
 }
 
-#[cfg(target_os = "linux")]
-fn detect_db_dir_impl() -> Option<PathBuf> {
-    let home = dirs::home_dir()?;
-    let sudo_home = sudo_user_home_dir();
-
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    for base_home in [Some(home.clone()), sudo_home].into_iter().flatten() {
-        let xwechat = base_home.join("Documents/xwechat_files");
-        if xwechat.exists() {
-            if let Ok(entries) = std::fs::read_dir(&xwechat) {
-                for entry in entries.flatten() {
-                    let storage = entry.path().join("db_storage");
-                    if storage.is_dir() {
-                        candidates.push(storage);
-                    }
-                }
-            }
-        }
-        let old = base_home.join(".local/share/weixin/data/db_storage");
-        if old.is_dir() {
-            candidates.push(old);
-        }
-    }
-    candidates.sort_by_key(|p| {
-        // 排序：取 db_storage 目录下所有 .db 文件的最新 mtime，而非目录自身的 mtime
-        // 这样当收到新消息时（只有 .db 文件被更新），能正确识别最新目录
-        latest_db_mtime(p).unwrap_or(std::time::SystemTime::UNIX_EPOCH)
-    });
-    candidates.into_iter().next_back()
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 /// 递归查找 db_storage 目录下所有 .db 文件的最新 mtime
 fn latest_db_mtime(dir: &Path) -> Option<std::time::SystemTime> {
     let mut latest = None;

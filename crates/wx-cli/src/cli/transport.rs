@@ -438,37 +438,73 @@ fn terminate_pid_windows(pid: u32) -> Result<()> {
     Ok(())
 }
 
-/// 向 daemon 发送请求并返回响应
+/// 向 daemon 发送请求并返回响应（直连快路径：省略冗余 Ping，仅连接失败时拉起 daemon 重试）
 pub fn send(req: Request) -> Result<Response> {
     #[cfg(test)]
     if let Some(value) = TEST_RESPONSE.with(|v| v.borrow().clone()) {
         return Ok(Response::ok(value));
     }
-    ensure_daemon().map_err(transport_error)?;
 
     #[cfg(unix)]
     {
-        send_unix(req).map_err(transport_error)
+        match try_send_unix(&req) {
+            Ok(resp) => return Ok(resp),
+            Err(SendAttempt::DaemonError(e)) => return Err(transport_error(e)),
+            Err(SendAttempt::ConnectFailed) => {}
+        }
+        ensure_daemon().map_err(transport_error)?;
+        send_unix(&req).map_err(transport_error)
     }
     #[cfg(windows)]
     {
-        send_windows(req).map_err(transport_error)
+        match try_send_windows(&req) {
+            Ok(resp) => return Ok(resp),
+            Err(SendAttempt::DaemonError(e)) => return Err(transport_error(e)),
+            Err(SendAttempt::ConnectFailed) => {}
+        }
+        ensure_daemon().map_err(transport_error)?;
+        send_windows(&req).map_err(transport_error)
     }
     #[cfg(not(any(unix, windows)))]
     {
+        let _ = req;
         bail!("不支持当前平台")
     }
 }
 
+enum SendAttempt {
+    ConnectFailed,
+    DaemonError(anyhow::Error),
+}
+
 #[cfg(unix)]
-fn send_unix(req: Request) -> Result<Response> {
+fn try_send_unix(req: &Request) -> std::result::Result<Response, SendAttempt> {
     use std::os::unix::net::UnixStream;
     let sock_path = config::sock_path();
-    let mut stream = UnixStream::connect(&sock_path).context("连接 daemon socket 失败")?;
+    let stream = match UnixStream::connect(&sock_path) {
+        Ok(s) => s,
+        Err(_) => return Err(SendAttempt::ConnectFailed),
+    };
+    send_on_unix_stream(stream, req).map_err(SendAttempt::DaemonError)
+}
+
+#[cfg(unix)]
+fn send_unix(req: &Request) -> Result<Response> {
+    use std::os::unix::net::UnixStream;
+    let sock_path = config::sock_path();
+    let stream = UnixStream::connect(&sock_path).context("连接 daemon socket 失败")?;
+    send_on_unix_stream(stream, req)
+}
+
+#[cfg(unix)]
+fn send_on_unix_stream(
+    mut stream: std::os::unix::net::UnixStream,
+    req: &Request,
+) -> Result<Response> {
     stream.set_read_timeout(Some(Duration::from_secs(120)))?;
     stream.set_write_timeout(Some(Duration::from_secs(120)))?;
 
-    let req_str = serde_json::to_string(&req)? + "\n";
+    let req_str = serde_json::to_string(req)? + "\n";
     stream.write_all(req_str.as_bytes())?;
 
     let mut line = String::new();
@@ -488,9 +524,27 @@ fn send_unix(req: Request) -> Result<Response> {
 }
 
 #[cfg(windows)]
-fn send_windows(req: Request) -> Result<Response> {
-    let mut stream = open_windows_pipe()?;
-    let req_str = serde_json::to_string(&req)? + "\n";
+fn try_send_windows(req: &Request) -> std::result::Result<Response, SendAttempt> {
+    let stream = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(WINDOWS_PIPE_NAME)
+    {
+        Ok(s) => s,
+        Err(_) => return Err(SendAttempt::ConnectFailed),
+    };
+    send_on_windows_pipe(stream, req).map_err(SendAttempt::DaemonError)
+}
+
+#[cfg(windows)]
+fn send_windows(req: &Request) -> Result<Response> {
+    let stream = open_windows_pipe()?;
+    send_on_windows_pipe(stream, req)
+}
+
+#[cfg(windows)]
+fn send_on_windows_pipe(mut stream: std::fs::File, req: &Request) -> Result<Response> {
+    let req_str = serde_json::to_string(req)? + "\n";
     stream.write_all(req_str.as_bytes())?;
     stream.flush()?;
 

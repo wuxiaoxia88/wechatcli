@@ -6,15 +6,12 @@ use crate::{
     cache::DbCache,
     model::{Message, MessageContent, Meta as ResponseMeta},
     state::State,
+    worker::{enrich_json_messages, SingleFlight},
     Error,
 };
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension};
-use std::{
-    collections::HashMap,
-    path::PathBuf,
-    sync::{Arc, Mutex},
-};
+use std::{path::PathBuf, sync::Mutex};
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Transcription {
     #[serde(flatten)]
@@ -27,20 +24,7 @@ pub struct Service {
     pub state_path: PathBuf,
     pub account: String,
     state: Mutex<Option<State>>,
-    in_flight: tokio::sync::Mutex<HashMap<i64, Arc<tokio::sync::Notify>>>,
-}
-struct InFlightGuard<'a> {
-    service: &'a Service,
-    server_id: i64,
-    notify: Arc<tokio::sync::Notify>,
-}
-impl Drop for InFlightGuard<'_> {
-    fn drop(&mut self) {
-        if let Ok(mut map) = self.service.in_flight.try_lock() {
-            map.remove(&self.server_id);
-        }
-        self.notify.notify_waiters();
-    }
+    in_flight: SingleFlight<i64>,
 }
 impl Service {
     pub fn new(queue: Queue, state_path: PathBuf, account: String) -> Self {
@@ -49,7 +33,7 @@ impl Service {
             state_path,
             account,
             state: Mutex::new(None),
-            in_flight: tokio::sync::Mutex::new(HashMap::new()),
+            in_flight: SingleFlight::default(),
         }
     }
     fn lookup_cached(&self, server_id: i64) -> Result<Option<Transcription>> {
@@ -79,45 +63,24 @@ impl Service {
             .optional()?)
     }
     pub async fn transcribe(&self, db: &DbCache, server_id: i64) -> Result<Transcription> {
-        loop {
-            if let Some(cached) = self.lookup_cached(server_id)? {
-                return Ok(cached);
-            }
-            let waiter = {
-                let mut map = self.in_flight.lock().await;
-                if let Some(cached) = self.lookup_cached(server_id)? {
-                    return Ok(cached);
-                }
-                if let Some(existing) = map.get(&server_id) {
-                    Some(Arc::clone(existing))
-                } else {
-                    let notify = Arc::new(tokio::sync::Notify::new());
-                    map.insert(server_id, Arc::clone(&notify));
-                    drop(map);
-                    let _guard = InFlightGuard {
-                        service: self,
-                        server_id,
-                        notify,
-                    };
+        self.in_flight
+            .run(
+                server_id,
+                || self.lookup_cached(server_id),
+                || async move {
                     let bytes = read_voice(db, server_id).await?;
                     let audio = decode::decode(&bytes)?;
                     let duration_ms = audio.duration_ms;
                     let transcript = self.queue.transcribe(audio).await?;
                     self.store(server_id, &transcript, duration_ms)?;
-                    let mut map = self.in_flight.lock().await;
-                    map.remove(&server_id);
-                    drop(map);
-                    return Ok(Transcription {
+                    Ok(Transcription {
                         transcript,
                         duration_ms,
                         cached: false,
-                    });
-                }
-            };
-            if let Some(notify) = waiter {
-                notify.notified().await;
-            }
-        }
+                    })
+                },
+            )
+            .await
     }
     fn store(&self, server_id: i64, transcript: &Transcript, duration_ms: i64) -> Result<()> {
         let root = self
@@ -168,24 +131,11 @@ impl Service {
     }
     /// Common history/sync adapter; business logic stays in core for M5.
     pub async fn enrich_response(&self, db: &DbCache, value: &mut serde_json::Value) -> Result<()> {
-        let mut meta: ResponseMeta = serde_json::from_value(value["meta"].clone())?;
-        if let Some(rows) = value["data"].as_array_mut() {
-            for row in rows {
-                let item = if row.get("message").is_some() {
-                    &mut row["message"]
-                } else {
-                    row
-                };
-                if item.is_null() {
-                    continue;
-                }
-                let mut message: Message = serde_json::from_value(item.clone())?;
-                self.enrich(db, &mut message, &mut meta).await;
-                *item = serde_json::to_value(message)?;
-            }
-        }
-        value["meta"] = serde_json::to_value(meta)?;
-        Ok(())
+        enrich_json_messages(value, |mut message, mut meta| async move {
+            self.enrich(db, &mut message, &mut meta).await;
+            (message, meta)
+        })
+        .await
     }
 }
 

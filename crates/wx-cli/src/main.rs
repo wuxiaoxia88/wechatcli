@@ -46,6 +46,23 @@ fn main() {
         cli::run();
         return;
     }
+    // Fast path for steady-state daemon queries: skip `/tmp` scan & Keychain migration check
+    // when daemon socket already exists and no pending migration files exist.
+    let cli_dir = config::cli_dir();
+    let legacy_has_files = cli_dir
+        .parent()
+        .map(|home| home.join(".wx-cli"))
+        .and_then(|p| std::fs::read_dir(p).ok())
+        .is_some_and(|mut it| it.next().is_some());
+    let fast_daemon_query = parsed.is_daemon_query()
+        && config::sock_path().exists()
+        && !cli_dir.join("pending_keys.json").exists()
+        && !cli_dir.join("all_keys.json").exists()
+        && !legacy_has_files;
+    if fast_daemon_query {
+        cli::run();
+        return;
+    }
     if disk::startup().is_err() {
         startup_error("permission_denied", "数据目录初始化失败（迁移或权限错误）");
         std::process::exit(1);

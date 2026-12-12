@@ -47,8 +47,19 @@ pub async fn q_sessions(
         })
         .await??;
 
-        let mut results: Vec<crate::model::Session> = Vec::new();
-        let mut group_nickname_cache: HashMap<String, HashMap<String, String>> = HashMap::new();
+        let group_rooms: Vec<String> = rows
+            .iter()
+            .filter(|((username, _, _, _, _, sender, _), _)| {
+                chat_type_of(username, names) == "group" && !sender.is_empty()
+            })
+            .map(|((username, _, _, _, _, _, _), _)| username.clone())
+            .collect();
+        let group_nickname_cache = load_group_nicknames_batch(db, group_rooms)
+            .await
+            .inspect_err(|_| observe::partial("contact/contact.db"))
+            .unwrap_or_default();
+        let empty = HashMap::new();
+        let mut results: Vec<crate::model::Session> = Vec::with_capacity(rows.len());
         for ((username, unread, summary_bytes, ts, _msg_type, sender, sender_name), warnings) in
             rows
         {
@@ -63,14 +74,6 @@ pub async fn q_sessions(
             let summary = strip_group_prefix(&summary);
 
             let sender_display = if is_group && !sender.is_empty() {
-                if !group_nickname_cache.contains_key(&username) {
-                    let nicknames = load_group_nicknames(db, &username)
-                        .await
-                        .inspect_err(|_| observe::partial("contact/contact.db"))
-                        .unwrap_or_default();
-                    group_nickname_cache.insert(username.clone(), nicknames);
-                }
-                let empty = HashMap::new();
                 let group_nicknames = group_nickname_cache.get(&username).unwrap_or(&empty);
                 sender_display(&sender, &sender_name, &names.map, group_nicknames)
             } else {

@@ -2,8 +2,6 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-#[cfg(target_os = "linux")]
-mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]
@@ -55,16 +53,11 @@ impl Default for ScanOptions<'static> {
 pub fn scan_keys_with_options(db_dir: &Path, opts: ScanOptions<'_>) -> Result<Vec<KeyEntry>> {
     #[cfg(target_os = "macos")]
     return macos::scan_keys_with_options(db_dir, opts.hook_seconds, opts.auto_hook, opts.known);
-    #[cfg(target_os = "linux")]
-    {
-        let _ = opts;
-        return linux::scan_keys(db_dir);
-    }
     #[cfg(target_os = "windows")]
     {
         return windows::scan_keys_with_options(db_dir, opts.known);
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = opts;
         anyhow::bail!("当前平台不支持自动密钥扫描")
