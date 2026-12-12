@@ -28,7 +28,7 @@
 支持 macOS（Apple Silicon；Intel 构建与原生库兼容性需本机验证）与 Windows（x86_64；Windows 真机需在 Windows 环境验证）。
 所有 crate 统一版本 0.8.0；改版本运行 cargo update --workspace。
 绝不对 macOS `/Applications/WeChat.app` 执行原地重签名，保留官方微信截图与系统权限。
-有私有 GitHub 远程 `wuxiaoxia88/wechatcli`；Codex 不提交、不 push，提交和推送由 Claude 在用户要求时执行。没有公开 release / npm 发布。refs/ 只读且不进入产物。
+有公开 GitHub 仓库 `wuxiaoxia88/wechatcli`（源码公开，因此提交内容同样不得含隐私数据）；Codex 不提交、不 push，提交和推送由 Claude 在用户要求时执行。没有公开 release / npm 发布。refs/ 只读且不进入产物。
 Codex 分步实现，每步 cargo test，最终 fmt/clippy/test/release 并写报告；
 Claude 在本机执行安装、真实 Keychain/微信查询、MCP 与卸载验收。
 手动替换 wx 时，先复制到同目录的临时文件，校验后用 mv 原子替换。禁止 sudo、系统设置修改或微信重签名；

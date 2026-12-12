@@ -178,4 +178,4 @@ D4 由合成回归测试验证，真实 24h 观测仍需本机执行。
 默认 target 路径含空格会影响 vendored OpenSSL。
 如需仓库内产物，先复制到目标目录中的临时文件，校验后用 `mv -f` 原子替换。旧的 `/tmp/wechatcli-target` 可手动删除。
 [架构](docs/ARCHITECTURE.md) · [第三方许可](THIRD_PARTY_NOTICES.md)
-项目有私有 GitHub 远程 `wuxiaoxia88/wechatcli`；Codex 不提交、不 push，提交和推送由 Claude 在用户要求时执行；没有公开 release / npm 发布；refs/ 只读，不进入构建产物。
+项目有公开 GitHub 仓库 `wuxiaoxia88/wechatcli`（源码公开，因此提交内容同样不得含隐私数据）；Codex 不提交、不 push，提交和推送由 Claude 在用户要求时执行；没有公开 release / npm 发布；refs/ 只读，不进入构建产物。
