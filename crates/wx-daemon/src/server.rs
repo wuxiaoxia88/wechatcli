@@ -32,7 +32,7 @@ pub async fn start_sync(db: Arc<DbCache>) -> Result<()> {
         ))
         .map_err(|_| anyhow::anyhow!("voice already initialized"))?;
     OCR.set(wx_core::ocr::service::Service::new(
-        wx_core::ocr::engine::Queue::new(crate::config::cli_dir().join("models"), cfg.ocr)?,
+        wx_core::ocr::engine::Queue::new(cfg.ocr)?,
         crate::config::cli_dir().join("state.db"),
         wx_core::keystore::account_hash(db.db_dir()),
     ))
@@ -94,7 +94,7 @@ async fn serve_unix(db: Arc<DbCache>, names: Arc<tokio::sync::RwLock<Arc<Names>>
         let names2 = Arc::clone(&names);
 
         tokio::spawn(async move {
-            if let Err(e) = handle_connection(stream, db2, names2).await {
+            if let Err(e) = handle_connection(stream, db2, names2, OCR.get()).await {
                 crate::event!("[server] 连接处理错误: {}", e);
             }
         });
@@ -124,7 +124,7 @@ async fn serve_windows(
         let db2 = Arc::clone(&db);
         let names2 = Arc::clone(&names);
         tokio::spawn(async move {
-            if let Err(e) = handle_connection(connected, db2, names2).await {
+            if let Err(e) = handle_connection(connected, db2, names2, OCR.get()).await {
                 crate::event!("[server] 连接处理错误: {}", e);
             }
         });
@@ -135,6 +135,7 @@ async fn handle_connection<S>(
     stream: S,
     db: Arc<DbCache>,
     names: Arc<tokio::sync::RwLock<Arc<Names>>>,
+    ocr_service: Option<&wx_core::ocr::service::Service>,
 ) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -174,17 +175,22 @@ where
     );
     let resp = if cancelable_request {
         tokio::select! {
-            response = dispatch(req, &db, &names) => response,
+            response = dispatch(req, &db, &names, ocr_service) => response,
             _ = lines.next_line() => return Ok(()),
         }
     } else {
-        dispatch(req, &db, &names).await
+        dispatch(req, &db, &names, ocr_service).await
     };
     writer.write_all(resp.to_json_line()?.as_bytes()).await?;
     Ok(())
 }
 
-async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Names>>) -> Response {
+async fn dispatch(
+    req: Request,
+    db: &DbCache,
+    names: &tokio::sync::RwLock<Arc<Names>>,
+    ocr_service: Option<&wx_core::ocr::service::Service>,
+) -> Response {
     let transcribe = matches!(
         &req,
         Request::History {
@@ -217,9 +223,7 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
     }
     if let Request::OcrRecognize { chat, id } = &req {
         let result: Result<serde_json::Value> = async {
-            let service = OCR
-                .get()
-                .ok_or_else(|| anyhow::anyhow!("ocr unavailable"))?;
+            let service = ocr_service.ok_or_else(|| anyhow::anyhow!("ocr unavailable"))?;
             let names = names.read().await.clone();
             let attachment_id = wx_core::ocr::service::resolve(db, &names, chat, id).await?;
             let result = service.recognize_attachment(db, &attachment_id).await?;
@@ -242,7 +246,7 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
         }
     }
     if ocr && response.ok {
-        let result = match OCR.get() {
+        let result = match ocr_service {
             Some(service) => service.enrich_response(db, &mut response.data).await,
             None => Err(anyhow::anyhow!("ocr unavailable")),
         };
@@ -398,6 +402,7 @@ async fn dispatch_query_inner(
                 "next_cursor": null,
             }))
         }
+        OcrStatus => wx_core::query::contract::envelope(wx_core::ocr::status()),
         Ping => Ok(serde_json::json!({ "pong": true })),
         Sessions {
             include_folded,
@@ -659,4 +664,178 @@ async fn reload_config(
         "msg_shards": msg_db_keys.len(),
         "contacts": contact_count,
     }))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod ocr_regression {
+    use super::*;
+    use std::{collections::HashMap, fs, path::PathBuf, time::Duration};
+    use wx_core::attachment::{AttachmentId, AttachmentKind};
+
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn request(
+        db: &Arc<DbCache>,
+        names: &Arc<tokio::sync::RwLock<Arc<Names>>>,
+        service: &Arc<wx_core::ocr::service::Service>,
+        request: Request,
+    ) -> serde_json::Value {
+        let (client, server) = tokio::io::duplex(4096);
+        let (db, names, service) = (db.clone(), names.clone(), service.clone());
+        let handler =
+            tokio::spawn(async move { handle_connection(server, db, names, Some(&service)).await });
+        let (reader, mut writer) = tokio::io::split(client);
+        writer
+            .write_all(format!("{}\n", serde_json::to_string(&request).unwrap()).as_bytes())
+            .await
+            .unwrap();
+        let mut lines = BufReader::new(reader).lines();
+        let response = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        handler.await.unwrap().unwrap();
+        serde_json::from_str(&response).unwrap()
+    }
+
+    #[tokio::test]
+    async fn malformed_ocr_does_not_interrupt_sessions_over_ipc() {
+        const CHAT: &str = "synthetic_ocr_peer";
+        const TS: i64 = 1_735_689_600;
+        const KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let root = Fixture(std::env::temp_dir().join(format!("wx-m11-ipc-{}", std::process::id())));
+        let db_dir = root.0.join("db_storage");
+        let resource_path = "message/message_resource.db";
+        let session_path = "session/session.db";
+        fs::create_dir_all(db_dir.join("message")).unwrap();
+        fs::create_dir_all(db_dir.join("session")).unwrap();
+
+        let session = rusqlite::Connection::open(db_dir.join(session_path)).unwrap();
+        session.execute_batch(&format!(
+            "PRAGMA key=\"x'{KEY}'\";
+             CREATE TABLE SessionTable(username TEXT, unread_count INTEGER, summary BLOB,
+               last_timestamp INTEGER, last_msg_type INTEGER, last_msg_sender TEXT, last_sender_display_name TEXT);
+             INSERT INTO SessionTable VALUES('{CHAT}', 0, x'', {TS}, 3, '', '');"
+        )).unwrap();
+        let resource = rusqlite::Connection::open(db_dir.join(resource_path)).unwrap();
+        resource
+            .execute_batch(&format!(
+                "PRAGMA key=\"x'{KEY}'\";
+             CREATE TABLE ChatName2Id(rowid INTEGER PRIMARY KEY, user_name TEXT);
+             INSERT INTO ChatName2Id VALUES(1, '{CHAT}');
+             CREATE TABLE MessageResourceInfo(chat_id INTEGER, message_local_id INTEGER,
+               message_local_type INTEGER, message_create_time INTEGER, packed_info BLOB);"
+            ))
+            .unwrap();
+        let attach_dir = root
+            .0
+            .join("msg/attach")
+            .join(format!("{:x}", md5::compute(CHAT)))
+            .join("2025-01/Img");
+        fs::create_dir_all(&attach_dir).unwrap();
+        let db = Arc::new(
+            DbCache::new(
+                db_dir,
+                HashMap::from([
+                    (session_path.into(), KEY.into()),
+                    (resource_path.into(), KEY.into()),
+                ]),
+            )
+            .await
+            .unwrap(),
+        );
+        let names = Arc::new(tokio::sync::RwLock::new(Arc::new(Names {
+            aliases: HashMap::new(),
+            map: HashMap::from([(CHAT.into(), "Synthetic OCR".into())]),
+            md5_to_uname: HashMap::new(),
+            msg_db_keys: Vec::new(),
+            biz_msg_db_keys: Vec::new(),
+            verify_flags: HashMap::new(),
+        })));
+        let service = Arc::new(wx_core::ocr::service::Service::new(
+            wx_core::ocr::engine::Queue::new(Default::default()).unwrap(),
+            root.0.join("state.db"),
+            "synthetic".into(),
+        ));
+        let status = request(&db, &names, &service, Request::OcrStatus).await;
+        assert_eq!(status["ok"], true);
+        assert_eq!(status["data"][0]["backend"], "apple-vision");
+        assert_eq!(status["data"][0]["hevc_decoder"], "videotoolbox");
+
+        // Oversized BMP metadata in a tiny buffer, checked before allocating pixels.
+        let mut huge = vec![0; 58];
+        huge[..2].copy_from_slice(b"BM");
+        huge[2..6].copy_from_slice(&58u32.to_le_bytes());
+        huge[10..14].copy_from_slice(&54u32.to_le_bytes());
+        huge[14..18].copy_from_slice(&40u32.to_le_bytes());
+        huge[18..22].copy_from_slice(&20000u32.to_le_bytes());
+        huge[22..26].copy_from_slice(&20000u32.to_le_bytes());
+        huge[26..28].copy_from_slice(&1u16.to_le_bytes());
+        huge[28..30].copy_from_slice(&24u16.to_le_bytes());
+        for (i, invalid) in [
+            &[0xff, 0xd8, 0xff, 0xe0, 0, 16][..],
+            b"wxgf\0\0\x01\x26",
+            b"",
+            &huge,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let local_id = i as i64 + 1;
+            let md5 = format!("{local_id:032x}");
+            resource
+                .execute(
+                    "INSERT INTO MessageResourceInfo VALUES (1, ?1, 3, ?2, ?3)",
+                    rusqlite::params![local_id, TS, md5.as_bytes()],
+                )
+                .unwrap();
+            fs::write(
+                attach_dir.join(format!("{md5}.dat")),
+                invalid.iter().map(|byte| byte ^ 0x55).collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let id = AttachmentId {
+                v: 1,
+                chat: CHAT.into(),
+                local_id,
+                create_time: TS,
+                kind: AttachmentKind::Image,
+                db: None,
+            }
+            .encode()
+            .unwrap();
+            let response = request(
+                &db,
+                &names,
+                &service,
+                Request::OcrRecognize {
+                    chat: CHAT.into(),
+                    id,
+                },
+            )
+            .await;
+            assert_eq!(response["ok"], false);
+            assert_eq!(response["error"]["code"], "ocr_invalid_image");
+            let sessions = request(
+                &db,
+                &names,
+                &service,
+                Request::Sessions {
+                    include_folded: true,
+                    limit: 1,
+                    with_meta: false,
+                    debug_source: false,
+                },
+            )
+            .await;
+            assert_eq!(sessions["ok"], true);
+            assert_eq!(sessions["data"][0]["chat"]["username"], CHAT);
+        }
+    }
 }

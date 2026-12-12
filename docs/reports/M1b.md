@@ -86,7 +86,7 @@ cargo clippy --offline --manifest-path /tmp/m1b-validation/Cargo.toml --all-targ
 在可联网、允许 Unix socket 且能访问登录钥匙串的普通 macOS 终端执行。此处命令尚未执行，不要将真实查询输出或 show-secrets 输出复制进报告。
 
 ```sh
-cd '/Users/fanyunfei/Projects/AI  AGENT/wechatcli'
+cd '<repo>'
 export CARGO_TARGET_DIR=/tmp/wechatcli-target
 cargo fetch
 cargo fmt --check

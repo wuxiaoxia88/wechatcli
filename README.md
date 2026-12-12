@@ -1,7 +1,7 @@
-# wechatcli 0.8.0
+# wechatcli 0.9.0
 
 面向 Agent 的 **macOS + Windows** 微信 4.x 消息读取器：单二进制 `wx`，提供 CLI 和 MCP stdio，
-支持会话、联系人、群成员、消息搜索、可确认的增量同步、离线语音转写（SenseVoice）以及离线图片文字识别（PaddleOCR）。不发送消息。
+支持会话、联系人、群成员、消息搜索、可确认的增量同步、离线语音转写（SenseVoice）以及离线图片文字识别（系统内置 OCR）。不发送消息。
 
 在上游 wx-cli / wx-cli-again 的读取解析能力上重构，ChatMe 仅作参考：
 SQLCipher 在线只读访问加密库，不解密整库落盘；密钥进入系统安全存储（macOS Keychain / Windows DPAPI）；
@@ -15,7 +15,7 @@ SQLCipher 在线只读访问加密库，不解密整库落盘；密钥进入系�
 - 部署到另一台 Mac：按 [新 Mac 部署清单](docs/deploy-new-mac.md) 逐项执行。
 - 给 AI Agent 对接：把 [Agent 对接手册](docs/AGENT_GUIDE.md) 交给 Agent 阅读。
 - Rust stable（cargo/rustc）、macOS 需 Xcode Command Line Tools、Windows 需 MSVC Build Tools、Python 3（验收脚本）。
-- 首次构建联网下载 Rust 依赖与 sherpa-onnx 原生静态包；OCR 采用 `ort` 动态加载方案（方案 A），避免与 `sherpa-onnx` 产生 ONNX Runtime 符号冲突；查询与已安装模型识别全程离线运行。
+- 首次构建联网下载 Rust 依赖与 sherpa-onnx 原生静态包；查询、已安装的语音模型和系统 OCR 均可离线运行。
 - 本项目仅本地源码安装，没有远程 release 或 npm 包。
 
 在仓库根目录运行：
@@ -72,7 +72,6 @@ SQLCipher 在线只读访问加密库，不解密整库落盘；密钥进入系�
     wx asr status --json
     wx voice transcribe '<会话>' '<msg_key 或 server_id>' --json
     wx history '<会话>' --transcribe --json -n 10
-    wx ocr install                  # 可选，独立下载并校验 PaddleOCR PP-OCRv4 模型（支持 --from 离线目录）
     wx ocr status --json
     wx ocr recognize '<会话>' '<msg_key 或 attachment_id>' --json
     wx history '<会话>' --ocr --json -n 10
@@ -83,6 +82,12 @@ SQLCipher 在线只读访问加密库，不解密整库落盘；密钥进入系�
 history 翻页传回上页 next_cursor：--cursor '<cursor>'。
 输出包含 data、meta.complete、meta.warnings，部分接口带 next_cursor。
 始终检查完整性与错误码，部分失败不能当成“成功的空结果”。
+
+### 图片 OCR
+
+macOS 使用系统 Vision 识别简体中文和英文，通过 VideoToolbox 在内存中解码 wxgf / HEVC。Windows 使用 Windows.Media.Ocr。微软将该 API 的桌面支持限定在具有包标识的应用，当前 PowerShell 安装路径的 OCR 可用性待真机验证。已具备运行条件时，需在「设置 → 时间和语言 → 语言 → 中文（简体）」安装「光学字符识别」语言功能。Windows 的 wxgf / HEVC 输入还需 PATH 中的 ffmpeg，帧数据只通过内存管道传输。[Microsoft Learn](https://learn.microsoft.com/en-us/uwp/api/windows.media.ocr?view=winrt-26100)
+
+`wx ocr status --json` 显示后端、识别语言和 HEVC 解码器。`wx ocr install` 仍可在旧脚本中调用，系统 OCR 无需下载模型，`--from` 会被忽略。`wx doctor` 会提示可手动清理旧版 `~/.wechatcli/models/ocr/`。
 
 ### MCP 与同步
 
@@ -104,7 +109,7 @@ CLI 和 MCP 通过 Unix socket 连接同一个按需启动的 daemon，不安装
 ## 隐私、磁盘与限制
 
 ~/.wechatcli/ 白名单：config.json、state.db（含 -wal/-shm）、logs/、models/、
-daemon.pid、daemon.sock、实现所需 daemon.lock、daemon.status、
+daemon.pid、daemon.sock、daemon.lock、daemon.status、Windows 的 keys.dpapi、
 root 提取后等待迁移的 pending_keys.json。
 pending_keys.json 是既有 sudo 取钥交接机制的临时敏感文件，不是长期存储；
 普通用户成功迁移到 Keychain 后删除，失败时保留以便重试。
@@ -121,11 +126,11 @@ wx doctor --disk --json 检查白名单和配额。
 
 - 公众号 biz_message 分片可能缺钥：全局查询/状态报告不完整；
   私聊/群聊跳过无关公众号分片，同步会提示公众号消息未同步。
-- SNS 无效 XML 或缺少 TimelineObject 时保留回退结果，并以 `sns_unsupported_format` 标记不完整；不会静默视为成功。
+- SNS 无效 XML 或缺少 TimelineObject 时保留回退结果，并附上 `sns_unsupported_format` 条目提示。
   `sns_counts` 示例可输出逐类失败行数，真实数据库原因需本机诊断。
 - 撤回检测限于活跃表最近默认 50 行；更早原地修改可能无法发现。
-- 仅本机 macOS 微信 4.x，不支持 Windows/Linux 或微信 3.x。
-- ad-hoc 升级后可能需重新授权；取钥可能需重新 hook 登录。
+- 支持本机 macOS（Apple Silicon）和 Windows（x86_64）的微信 4.x。Linux 和微信 3.x 不在支持范围内。
+- macOS 上升级 ad-hoc 签名的 wx 后，可能需要重新授权钥匙串访问。
 - 首次构建与模型安装联网；测试使用合成库，真实数据与 Keychain 测试默认忽略。
 
 ## 验收与 24 小时观测

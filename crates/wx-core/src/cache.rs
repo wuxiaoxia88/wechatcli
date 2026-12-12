@@ -125,9 +125,15 @@ impl Lease {
                 }
             }
         }
-        let map = Arc::new(crate::query::load_id2u(self, rel));
-        if let Ok(mut guard) = self.id2u_cache.lock() {
-            *guard = Some((key, Arc::clone(&map)));
+        let (map, warnings) =
+            crate::query::observe::row(rel, || crate::query::load_id2u(self, rel));
+        let map = Arc::new(map);
+        if warnings.is_empty() {
+            if let Ok(mut guard) = self.id2u_cache.lock() {
+                *guard = Some((key, Arc::clone(&map)));
+            }
+        } else {
+            crate::query::observe::publish(warnings);
         }
         map
     }
@@ -279,6 +285,29 @@ impl DbCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unreadable_name2id_is_reported_on_repeated_leases() {
+        let fixture = crate::testutil::Fixture::new();
+        let rel = "message_0.db";
+        let db = DbCache::new(
+            fixture.root.clone(),
+            HashMap::from([(rel.into(), crate::testutil::KEY.into())]),
+        )
+        .await
+        .unwrap();
+        for _ in 0..2 {
+            let (map, warnings) = crate::query::observe::capture(async {
+                let (lease, _) = db.open_query_conn(rel).await.unwrap().unwrap();
+                lease.cached_id2u(rel)
+            })
+            .await;
+            assert!(map.is_empty());
+            assert_eq!(warnings.len(), 1);
+            assert_eq!(warnings[0].code, "partial_read_failed");
+            assert_eq!(warnings[0].source.as_deref(), Some(rel));
+        }
+    }
 
     #[tokio::test]
     async fn single_lease_reuses_connection_and_caches_name2id() {

@@ -57,6 +57,8 @@ SPDX 表达式中的 OR 表示可选许可，AND 表示同时适用；未知项�
 | block-buffer | 0.12.1 | Apache-2.0 OR MIT |
 | block-padding | 0.3.3 | Apache-2.0 OR MIT |
 | bumpalo | 3.20.3 | Apache-2.0 OR MIT |
+| bytemuck | 1.25.2 | Apache-2.0 OR MIT OR Zlib |
+| byteorder-lite | 0.1.0 | MIT OR Unlicense |
 | bytes | 1.11.1 | MIT |
 | bzip2 | 0.4.4 | Apache-2.0 OR MIT |
 | bzip2 | 0.6.1 | Apache-2.0 OR MIT |
@@ -75,6 +77,7 @@ SPDX 表达式中的 OR 表示可选许可，AND 表示同时适用；未知项�
 | clap_derive | 4.6.1 | Apache-2.0 OR MIT |
 | clap_lex | 1.1.0 | Apache-2.0 OR MIT |
 | cmov | 0.5.4 | Apache-2.0 OR MIT |
+| color_quant | 1.1.0 | MIT |
 | colorchoice | 1.0.5 | Apache-2.0 OR MIT |
 | const-oid | 0.10.3 | Apache-2.0 OR MIT |
 | constant_time_eq | 0.4.2 | Apache-2.0 OR CC0-1.0 OR MIT-0 |
@@ -86,6 +89,7 @@ SPDX 表达式中的 OR 表示可选许可，AND 表示同时适用；未知项�
 | crc32fast | 1.5.5 | Apache-2.0 OR MIT |
 | crossbeam-channel | 0.5.17 | Apache-2.0 OR MIT |
 | crossbeam-utils | 0.8.23 | Apache-2.0 OR MIT |
+| crunchy | 0.2.4 | MIT |
 | crypto-common | 0.1.7 | Apache-2.0 OR MIT |
 | crypto-common | 0.2.2 | Apache-2.0 OR MIT |
 | ctutils | 0.4.8 | Apache-2.0 OR MIT |
@@ -105,6 +109,8 @@ SPDX 表达式中的 OR 表示可选许可，AND 表示同时适用；未知项�
 | errno | 0.3.14 | Apache-2.0 OR MIT |
 | fallible-iterator | 0.3.0 | Apache-2.0 OR MIT |
 | fallible-streaming-iterator | 0.1.9 | Apache-2.0 OR MIT |
+| fax | 0.2.7 | MIT |
+| fdeflate | 0.3.7 | Apache-2.0 OR MIT |
 | filetime | 0.2.29 | Apache-2.0 OR MIT |
 | find-msvc-tools | 0.1.9 | Apache-2.0 OR MIT |
 | flate2 | 1.1.11 | Apache-2.0 OR MIT |
@@ -123,7 +129,9 @@ SPDX 表达式中的 OR 表示可选许可，AND 表示同时适用；未知项�
 | getrandom | 0.2.17 | Apache-2.0 OR MIT |
 | getrandom | 0.3.4 | Apache-2.0 OR MIT |
 | getrandom | 0.4.3 | Apache-2.0 OR MIT |
+| gif | 0.14.2 | Apache-2.0 OR MIT |
 | glob | 0.3.4 | Apache-2.0 OR MIT |
+| half | 2.7.1 | Apache-2.0 OR MIT |
 | hashbrown | 0.14.5 | Apache-2.0 OR MIT |
 | hashbrown | 0.17.0 | Apache-2.0 OR MIT |
 | hashlink | 0.9.1 | Apache-2.0 OR MIT |
@@ -143,6 +151,8 @@ SPDX 表达式中的 OR 表示可选许可，AND 表示同时适用；未知项�
 | ident_case | 1.0.1 | Apache-2.0 OR MIT |
 | idna | 1.1.0 | Apache-2.0 OR MIT |
 | idna_adapter | 1.2.2 | Apache-2.0 OR MIT |
+| image | 0.25.10 | Apache-2.0 OR MIT |
+| image-webp | 0.2.5 | Apache-2.0 OR MIT |
 | indexmap | 2.14.0 | Apache-2.0 OR MIT |
 | inout | 0.1.4 | Apache-2.0 OR MIT |
 | inout | 0.2.6 | Apache-2.0 OR MIT |
@@ -164,8 +174,10 @@ SPDX 表达式中的 OR 表示可选许可，AND 表示同时适用；未知项�
 | md5 | 0.7.0 | Apache-2.0 OR MIT |
 | memchr | 2.8.0 | MIT OR Unlicense |
 | minimal-lexical | 0.2.1 | Apache-2.0 OR MIT |
+| miniz_oxide | 0.8.9 | Apache-2.0 OR MIT OR Zlib |
 | miniz_oxide | 0.9.1 | Apache-2.0 OR MIT OR Zlib |
 | mio | 1.2.0 | MIT |
+| moxcms | 0.8.1 | Apache-2.0 OR BSD-3-Clause |
 | nix | 0.31.3 | MIT |
 | nom | 7.1.3 | MIT |
 | num-conv | 0.2.2 | Apache-2.0 OR MIT |
@@ -183,11 +195,14 @@ SPDX 表达式中的 OR 表示可选许可，AND 表示同时适用；未知项�
 | percent-encoding | 2.3.2 | Apache-2.0 OR MIT |
 | pin-project-lite | 0.2.17 | Apache-2.0 OR MIT |
 | pkg-config | 0.3.33 | Apache-2.0 OR MIT |
+| png | 0.18.1 | Apache-2.0 OR MIT |
 | potential_utf | 0.1.6 | Unicode-3.0 |
 | powerfmt | 0.2.1 | Apache-2.0 OR MIT |
 | ppmd-rust | 1.5.2 | CC0-1.0 OR MIT-0 |
 | prettyplease | 0.2.37 | Apache-2.0 OR MIT |
 | proc-macro2 | 1.0.106 | Apache-2.0 OR MIT |
+| pxfm | 0.1.30 | Apache-2.0 OR BSD-3-Clause |
+| quick-error | 2.0.1 | Apache-2.0 OR MIT |
 | quote | 1.0.45 | Apache-2.0 OR MIT |
 | r-efi | 5.3.0 | Apache-2.0 OR LGPL-2.1-or-later OR MIT |
 | r-efi | 6.0.0 | Apache-2.0 OR LGPL-2.1-or-later OR MIT |
@@ -247,6 +262,7 @@ SPDX 表达式中的 OR 表示可选许可，AND 表示同时适用；未知项�
 | thiserror | 2.0.21 | Apache-2.0 OR MIT |
 | thiserror-impl | 1.0.69 | Apache-2.0 OR MIT |
 | thiserror-impl | 2.0.21 | Apache-2.0 OR MIT |
+| tiff | 0.11.3 | MIT |
 | time | 0.3.55 | Apache-2.0 OR MIT |
 | time-core | 0.1.9 | Apache-2.0 OR MIT |
 | tinystr | 0.8.5 | Unicode-3.0 |
@@ -277,11 +293,18 @@ SPDX 表达式中的 OR 表示可选许可，AND 表示同时适用；未知项�
 | wasm-bindgen-shared | 0.2.118 | Apache-2.0 OR MIT |
 | webpki-roots | 0.26.11 | CDLA-Permissive-2.0 |
 | webpki-roots | 1.0.12 | CDLA-Permissive-2.0 |
+| weezl | 0.1.12 | Apache-2.0 OR MIT |
+| windows | 0.58.0 | Apache-2.0 OR MIT |
+| windows-core | 0.58.0 | Apache-2.0 OR MIT |
 | windows-core | 0.62.2 | Apache-2.0 OR MIT |
+| windows-implement | 0.58.0 | Apache-2.0 OR MIT |
 | windows-implement | 0.60.2 | Apache-2.0 OR MIT |
+| windows-interface | 0.58.0 | Apache-2.0 OR MIT |
 | windows-interface | 0.59.3 | Apache-2.0 OR MIT |
 | windows-link | 0.2.1 | Apache-2.0 OR MIT |
+| windows-result | 0.2.0 | Apache-2.0 OR MIT |
 | windows-result | 0.4.1 | Apache-2.0 OR MIT |
+| windows-strings | 0.1.0 | Apache-2.0 OR MIT |
 | windows-strings | 0.5.1 | Apache-2.0 OR MIT |
 | windows-sys | 0.48.0 | Apache-2.0 OR MIT |
 | windows-sys | 0.52.0 | Apache-2.0 OR MIT |
@@ -305,9 +328,9 @@ SPDX 表达式中的 OR 表示可选许可，AND 表示同时适用；未知项�
 | windows_x86_64_msvc | 0.52.6 | Apache-2.0 OR MIT |
 | wit-bindgen | 0.51.0 | Apache-2.0 OR Apache-2.0 WITH LLVM-exception OR MIT |
 | writeable | 0.6.4 | Unicode-3.0 |
-| wx-cli | 0.7.0 | Apache-2.0 |
-| wx-core | 0.7.0 | Apache-2.0 |
-| wx-daemon | 0.7.0 | Apache-2.0 |
+| wx-cli | 0.9.0 | Apache-2.0 |
+| wx-core | 0.9.0 | Apache-2.0 |
+| wx-daemon | 0.9.0 | Apache-2.0 |
 | xattr | 1.7.0 | Apache-2.0 OR MIT |
 | yoke | 0.8.4 | Unicode-3.0 |
 | yoke-derive | 0.8.4 | Unicode-3.0 |
@@ -325,6 +348,8 @@ SPDX 表达式中的 OR 表示可选许可，AND 表示同时适用；未知项�
 | zstd | 0.13.3 | MIT |
 | zstd-safe | 7.2.4 | Apache-2.0 OR MIT |
 | zstd-sys | 2.0.16+zstd.1.5.7 | Apache-2.0 OR MIT |
+| zune-core | 0.5.4 | Apache-2.0 OR MIT OR Zlib |
+| zune-jpeg | 0.5.15 | Apache-2.0 OR MIT OR Zlib |
 
 ## Native license notices from locked sources
 

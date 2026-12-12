@@ -374,7 +374,7 @@
   },
   {
     "name": "ocr_image",
-    "description": "离线识别单条图片文字（PaddleOCR），message 为完整 msg_key 或 attachment_id；chat 接受名称或 username；无分页，需安装 OCR 模型。",
+    "description": "离线识别单条图片文字（系统内置 OCR），message 为完整 msg_key 或 attachment_id；chat 接受名称或 username；无分页。",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,

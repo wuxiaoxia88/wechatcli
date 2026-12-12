@@ -76,7 +76,7 @@ fn tools() -> Vec<Tool> {
     tool::<Ack>("sync_ack", "确认 consumer 已处理的 next_cursor；仅改变本程序消费位置，幂等；无分页。"),
     tool::<Empty>("sync_status", "读取同步状态、消费者位置和完整性；无分页。"),
     tool::<Voice>("transcribe_voice", "离线转写单条语音，message 为完整 msg_key 或 server_id；chat 接受名称或 username；无分页，需安装模型。"),
-    tool::<ImageOcr>("ocr_image", "离线识别单条图片文字（PaddleOCR），message 为完整 msg_key 或 attachment_id；chat 接受名称或 username；无分页，需安装 OCR 模型。"),
+    tool::<ImageOcr>("ocr_image", "离线识别单条图片文字（系统内置 OCR），message 为完整 msg_key 或 attachment_id；chat 接受名称或 username；无分页。"),
 ]
 }
 fn parse<T: serde::de::DeserializeOwned>(v: Value) -> anyhow::Result<T> {
@@ -232,7 +232,8 @@ impl Server {
                 match &mut req {
                     Request::History { chat, .. }
                     | Request::Members { chat }
-                    | Request::TranscribeVoice { chat, .. } => *chat = username.into(),
+                    | Request::TranscribeVoice { chat, .. }
+                    | Request::OcrRecognize { chat, .. } => *chat = username.into(),
                     Request::Search { chats, .. } => *chats = Some(vec![username.into()]),
                     _ => {}
                 }
@@ -244,7 +245,12 @@ impl Server {
             let mut value = (self.send)(req.clone())?;
             if !matches!(
                 name,
-                "wx_status" | "sync_status" | "sync_ack" | "get_chat_members" | "transcribe_voice"
+                "wx_status"
+                    | "sync_status"
+                    | "sync_ack"
+                    | "get_chat_members"
+                    | "transcribe_voice"
+                    | "ocr_image"
             ) {
                 self.check_rows(&value)?;
             }
@@ -413,6 +419,36 @@ mod tests {
         server.policy.deny_chats = vec!["synthetic".into()];
         assert!(!server.allowed("synthetic"));
     }
+    #[test]
+    fn ocr_accepts_resolved_allowed_chat_and_denies_others_before_recognition() {
+        let mut server = mock();
+        server.policy.allow_chats = vec!["synthetic_allowed".into()];
+        server.send = Arc::new(|req| match req {
+            Request::ResolveChat { chat } => Ok(json!({
+                "data": [{"username": if chat == "Alias" { "synthetic_allowed" } else { "synthetic_denied" }}]
+            })),
+            Request::OcrRecognize { chat, .. } => {
+                assert_eq!(chat, "synthetic_allowed");
+                Ok(json!({"data": [{"text": "synthetic"}], "meta": {"complete": true}}))
+            }
+            _ => panic!("unexpected request"),
+        });
+        let allowed = server
+            .call(
+                "ocr_image",
+                json!({"chat":"Alias","message":"synthetic_att"}),
+            )
+            .unwrap();
+        assert_eq!(allowed["data"][0]["text"], "synthetic");
+        let denied = server
+            .call(
+                "ocr_image",
+                json!({"chat":"Other","message":"synthetic_att"}),
+            )
+            .unwrap_err();
+        assert_eq!(Error::from_anyhow(&denied).code, "chat_not_allowed");
+    }
+
     #[test]
     fn truncation_requeries_cursor_without_dropping_rows() {
         let mut server = mock();

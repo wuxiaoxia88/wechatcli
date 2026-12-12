@@ -7,6 +7,7 @@ use std::collections::HashMap;
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
     Ping,
+    OcrStatus,
     TranscribeVoice {
         chat: String,
         id: String,

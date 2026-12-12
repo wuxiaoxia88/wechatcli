@@ -15,6 +15,7 @@ use anyhow::{anyhow, Result};
 
 use super::{detect_image_format, DecodedImage};
 
+const WXGF: &[u8] = b"wxgf";
 const PNG: &[u8] = &[0x89, 0x50, 0x4E, 0x47];
 const GIF: &[u8] = &[0x47, 0x49, 0x46, 0x38];
 const TIF: &[u8] = &[0x49, 0x49, 0x2A, 0x00];
@@ -44,7 +45,7 @@ pub fn detect_key(file_bytes: &[u8]) -> Option<u8> {
     let header = &file_bytes[..file_bytes.len().min(16)];
 
     // 先试 3+ 字节 magic
-    for magic in [PNG, GIF, TIF, WEBP_RIFF, JPG] {
+    for magic in [PNG, WXGF, GIF, TIF, WEBP_RIFF, JPG] {
         if let Some(k) = try_magic(header, magic) {
             return Some(k);
         }

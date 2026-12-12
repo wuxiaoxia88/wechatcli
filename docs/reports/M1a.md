@@ -106,7 +106,7 @@ export CARGO_TARGET_DIR=/tmp/wechatcli-target
 在允许本地 Unix socket 的 macOS 本机终端复验；若容器无权限，先在“系统设置 → 隐私与安全性 → 完全磁盘访问权限”授权该终端并重启。Claude 应用终端面板通常没有该权限，sudo 子进程继承发起应用的权限。此处不要求执行重签名或重新取钥；doctor 只有在对应检查失败时才提供相应命令。
 
 ```sh
-cd '/Users/fanyunfei/Projects/AI  AGENT/wechatcli'
+cd '<repo>'
 export CARGO_TARGET_DIR=/tmp/wechatcli-target
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings

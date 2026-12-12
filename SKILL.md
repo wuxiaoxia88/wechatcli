@@ -1,6 +1,6 @@
 ---
 name: wechatcli
-description: 在 macOS 上通过 wx CLI 只读查询本机微信 4.x 的会话、联系人、群成员和消息。
+description: 在 macOS 或 Windows 上通过 wx CLI 只读查询本机微信 4.x 的会话、联系人、群成员和消息。
 ---
 
 # wechatcli：Agent 使用约定
@@ -25,7 +25,7 @@ wx timeline --json -n 50
 wx timeline --json -n 50 --cursor '<next_cursor>'
 wx attachments '<chat>' --json
 wx attachments '<chat>' --json --cursor '<next_cursor>'
-wx ocr status --json
+wx ocr status --json  # 系统内置 OCR，Windows 需简体中文 OCR 语言包
 wx ocr recognize '<chat>' '<msg_key|attachment_id>' --json
 wx history '<chat>' --ocr --json -n 20
 wx export '<chat>' --json

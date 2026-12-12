@@ -1,5 +1,5 @@
 //! Shared bounded idle-releasing worker pool, per-key singleflight deduplication,
-//! and JSON message enrichment helpers used by both ASR (SenseVoice) and OCR (PaddleOCR).
+//! and JSON message enrichment helpers used by both ASR (SenseVoice) and system OCR.
 use crate::{
     model::{Message, Meta as ResponseMeta},
     Error,
@@ -10,7 +10,7 @@ use std::{
     future::Future,
     hash::Hash,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU8, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -24,30 +24,151 @@ pub struct ErrorCodes {
     pub aborted: (&'static str, &'static str),
 }
 
+const QUEUED: u8 = 0;
+const RUNNING: u8 = 1;
+const FINISHED: u8 = 2;
+const RETIRED: u8 = 3;
+
 struct Job<I, O> {
     input: I,
     deadline: Instant,
-    cancel: Arc<AtomicBool>,
+    state: Arc<AtomicU8>,
     reply: tokio::sync::oneshot::Sender<Result<O>>,
 }
 
-struct CancelGuard(Arc<AtomicBool>);
-impl Drop for CancelGuard {
+type RunJob<I, O, B> = dyn Fn(&mut B, I, Instant) -> Result<O> + Send + Sync;
+
+struct Workers<I, O, B> {
+    jobs: crossbeam_channel::Receiver<Job<I, O>>,
+    factory: Box<dyn Fn() -> Result<B> + Send + Sync>,
+    run: Box<RunJob<I, O, B>>,
+    idle: Duration,
+    codes: ErrorCodes,
+}
+
+struct Cancel<I: Send + 'static, O: Send + 'static, B: 'static> {
+    runtime: tokio::runtime::Handle,
+    state: Arc<AtomicU8>,
+    workers: Arc<Workers<I, O, B>>,
+    deadline: Instant,
+}
+
+impl<I: Send + 'static, O: Send + 'static, B: 'static> Drop for Cancel<I, O, B> {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+        if self
+            .state
+            .compare_exchange(QUEUED, FINISHED, Ordering::AcqRel, Ordering::Acquire)
+            != Err(RUNNING)
+        {
+            return;
+        }
+        if Instant::now() >= self.deadline {
+            self.workers.replace_if_running(&self.state);
+        } else {
+            // A disconnected client still leaves a native call running until its deadline.
+            let workers = self.workers.clone();
+            let state = self.state.clone();
+            let deadline = self.deadline;
+            self.runtime.spawn(async move {
+                tokio::time::sleep_until(deadline.into()).await;
+                workers.replace_if_running(&state);
+            });
+        }
+    }
+}
+
+impl<I: Send + 'static, O: Send + 'static, B: 'static> Workers<I, O, B> {
+    fn replace_if_running(self: &Arc<Self>, state: &AtomicU8) {
+        if state
+            .compare_exchange(RUNNING, RETIRED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            // The retired worker must never take another job, even if its native call returns.
+            self.spawn();
+        }
+    }
+
+    fn spawn(self: &Arc<Self>) {
+        let workers = Arc::clone(self);
+        std::thread::spawn(move || {
+            let mut backend = None;
+            loop {
+                let next = match backend {
+                    Some(_) => workers.jobs.recv_timeout(workers.idle),
+                    None => workers
+                        .jobs
+                        .recv()
+                        .map_err(|_| crossbeam_channel::RecvTimeoutError::Disconnected),
+                };
+                match next {
+                    Ok(job) => {
+                        if job
+                            .state
+                            .compare_exchange(QUEUED, RUNNING, Ordering::AcqRel, Ordering::Acquire)
+                            .is_err()
+                        {
+                            continue;
+                        }
+                        let result = if Instant::now() >= job.deadline {
+                            Err(Error::new(workers.codes.timeout.0, workers.codes.timeout.1).into())
+                        } else {
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                if backend.is_none() {
+                                    backend = Some((workers.factory)()?);
+                                }
+                                if Instant::now() >= job.deadline {
+                                    return Err(Error::new(
+                                        workers.codes.timeout.0,
+                                        workers.codes.timeout.1,
+                                    )
+                                    .into());
+                                }
+                                (workers.run)(backend.as_mut().unwrap(), job.input, job.deadline)
+                            }))
+                            .unwrap_or_else(|_| {
+                                backend = None;
+                                Err(Error::new(workers.codes.aborted.0, workers.codes.aborted.1)
+                                    .into())
+                            })
+                        };
+                        if job
+                            .state
+                            .compare_exchange(
+                                RUNNING,
+                                FINISHED,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_err()
+                        {
+                            break;
+                        }
+                        let result = if Instant::now() < job.deadline {
+                            result
+                        } else {
+                            Err(Error::new(workers.codes.timeout.0, workers.codes.timeout.1).into())
+                        };
+                        let _ = job.reply.send(result);
+                    }
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => backend = None,
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        });
     }
 }
 
 /// Bounded multi-worker queue with lazy backend initialization, idle memory release,
 /// per-request timeout, and client-drop cancellation.
-pub struct WorkerQueue<I, O> {
+pub struct WorkerQueue<I, O, B> {
+    workers: Arc<Workers<I, O, B>>,
     sender: crossbeam_channel::Sender<Job<I, O>>,
     pub(crate) timeout: Duration,
     codes: ErrorCodes,
 }
 
-impl<I: Send + 'static, O: Send + 'static> WorkerQueue<I, O> {
-    pub fn spawn<B, F, R>(
+impl<I: Send + 'static, O: Send + 'static, B: 'static> WorkerQueue<I, O, B> {
+    pub fn spawn<F, R>(
         concurrency: usize,
         queue_length: usize,
         idle: Duration,
@@ -57,57 +178,22 @@ impl<I: Send + 'static, O: Send + 'static> WorkerQueue<I, O> {
         run: R,
     ) -> Self
     where
-        B: 'static,
         F: Fn() -> Result<B> + Send + Sync + 'static,
-        R: Fn(&mut B, I) -> Result<O> + Send + Sync + 'static,
+        R: Fn(&mut B, I, Instant) -> Result<O> + Send + Sync + 'static,
     {
         let (sender, receiver) = crossbeam_channel::bounded::<Job<I, O>>(queue_length);
-        let factory = Arc::new(factory);
-        let run = Arc::new(run);
+        let workers = Arc::new(Workers {
+            jobs: receiver,
+            factory: Box::new(factory),
+            run: Box::new(run),
+            idle,
+            codes,
+        });
         for _ in 0..concurrency {
-            let rx = receiver.clone();
-            let factory = Arc::clone(&factory);
-            let run = Arc::clone(&run);
-            std::thread::spawn(move || {
-                let mut backend: Option<B> = None;
-                loop {
-                    let next = match backend {
-                        Some(_) => rx.recv_timeout(idle),
-                        None => rx
-                            .recv()
-                            .map_err(|_| crossbeam_channel::RecvTimeoutError::Disconnected),
-                    };
-                    match next {
-                        Ok(job) => {
-                            if job.cancel.load(Ordering::Acquire) || Instant::now() >= job.deadline
-                            {
-                                continue;
-                            }
-                            let result = (|| -> Result<O> {
-                                if backend.is_none() {
-                                    backend = Some(factory()?);
-                                }
-                                if job.cancel.load(Ordering::Acquire)
-                                    || Instant::now() >= job.deadline
-                                {
-                                    return Err(Error::new(codes.timeout.0, codes.timeout.1).into());
-                                }
-                                run(backend.as_mut().unwrap(), job.input)
-                            })();
-                            if !job.cancel.load(Ordering::Acquire) && Instant::now() < job.deadline
-                            {
-                                let _ = job.reply.send(result);
-                            }
-                        }
-                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                            backend = None;
-                        }
-                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
-                    }
-                }
-            });
+            workers.spawn();
         }
         Self {
+            workers,
             sender,
             timeout,
             codes,
@@ -115,14 +201,14 @@ impl<I: Send + 'static, O: Send + 'static> WorkerQueue<I, O> {
     }
 
     pub async fn submit(&self, input: I) -> Result<O> {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let _guard = CancelGuard(Arc::clone(&cancel));
+        let state = Arc::new(AtomicU8::new(QUEUED));
+        let deadline = Instant::now() + self.timeout;
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.sender
             .try_send(Job {
                 input,
-                deadline: Instant::now() + self.timeout,
-                cancel,
+                deadline,
+                state: state.clone(),
                 reply,
             })
             .map_err(|e| match e {
@@ -133,7 +219,13 @@ impl<I: Send + 'static, O: Send + 'static> WorkerQueue<I, O> {
                     Error::new(self.codes.disconnected.0, self.codes.disconnected.1)
                 }
             })?;
-        match tokio::time::timeout(self.timeout, rx).await {
+        let _guard = Cancel {
+            runtime: tokio::runtime::Handle::current(),
+            state,
+            workers: self.workers.clone(),
+            deadline,
+        };
+        match tokio::time::timeout_at(deadline.into(), rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(Error::new(self.codes.aborted.0, self.codes.aborted.1).into()),
             Err(_) => Err(Error::new(self.codes.timeout.0, self.codes.timeout.1).into()),

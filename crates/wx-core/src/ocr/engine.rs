@@ -1,8 +1,4 @@
-//! PaddleOCR ONNX inference engine (Strategy A: `ort` load-dynamic) and bounded worker queue.
-use super::{
-    models,
-    pipeline::{self, TextBox},
-};
+//! System OCR contract and shared worker queue.
 use crate::{
     worker::{ErrorCodes, WorkerQueue},
     Error,
@@ -10,10 +6,20 @@ use crate::{
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::{
-    path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::Arc,
     time::{Duration, Instant},
 };
+
+/// Pixel coordinates in the original image, with the origin at the top left.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TextBox {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub text: String,
+    pub confidence: f32,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OcrOutput {
@@ -26,140 +32,14 @@ pub struct OcrOutput {
 
 pub trait OcrBackend: Send {
     fn recognize(&mut self, image_bytes: &[u8]) -> Result<OcrOutput>;
-}
 
-static ORT_ENV: OnceLock<std::result::Result<ort::environment::Environment, String>> =
-    OnceLock::new();
-
-fn ensure_ort_env(dylib: &Path) -> Result<&'static ort::environment::Environment> {
-    let res = ORT_ENV.get_or_init(|| {
-        let env = ort::init_from(dylib)
-            .map_err(|e| format!("ONNX Runtime 动态库加载失败: {e}"))?
-            .build()
-            .map_err(|e| format!("ONNX Runtime 环境初始化失败: {e}"))?;
-        Ok(env)
-    });
-    match res {
-        Ok(env) => Ok(env),
-        Err(msg) => Err(Error::new("ocr_load_failed", msg).into()),
-    }
-}
-
-pub struct PaddleOcr {
-    det: ort::session::Session,
-    rec: ort::session::Session,
-    dict: Vec<String>,
-    max_side_len: u32,
-}
-
-impl PaddleOcr {
-    pub fn load(dir: &Path, max_side_len: u32) -> Result<Self> {
-        models::verify(dir)?;
-        let dylib = models::resolve_ort_dylib(dir).ok_or_else(models::missing)?;
-        let env = ensure_ort_env(&dylib)?;
-
-        let det = ort::session::Session::builder(env)
-            .map_err(|_| Error::new("ocr_load_failed", "创建 OCR 检测会话失败"))?
-            .with_intra_threads(2)
-            .map_err(|_| Error::new("ocr_load_failed", "配置 OCR 线程失败"))?
-            .commit_from_file(dir.join("det.onnx"))
-            .map_err(|_| Error::new("ocr_load_failed", "加载 det.onnx 失败"))?;
-
-        let rec = ort::session::Session::builder(env)
-            .map_err(|_| Error::new("ocr_load_failed", "创建 OCR 识别会话失败"))?
-            .with_intra_threads(2)
-            .map_err(|_| Error::new("ocr_load_failed", "配置 OCR 线程失败"))?
-            .commit_from_file(dir.join("rec.onnx"))
-            .map_err(|_| Error::new("ocr_load_failed", "加载 rec.onnx 失败"))?;
-
-        let keys_raw = std::fs::read_to_string(dir.join("keys.txt"))
-            .map_err(|_| Error::new("ocr_load_failed", "读取 PaddleOCR 字典失败"))?;
-        let dict = pipeline::load_dictionary(&keys_raw);
-
-        Ok(Self {
-            det,
-            rec,
-            dict,
-            max_side_len,
-        })
-    }
-}
-
-impl OcrBackend for PaddleOcr {
-    fn recognize(&mut self, image_bytes: &[u8]) -> Result<OcrOutput> {
-        let start = Instant::now();
-        let img = pipeline::decode_image_memory(image_bytes)?;
-        let (orig_w, orig_h) = img.dimensions();
-
-        // 1. DBNet text detection
-        let (det_data, det_h, det_w) = pipeline::prepare_det_input(&img, self.max_side_len);
-        let det_tensor = ort::value::Tensor::from_array(([1usize, 3, det_h, det_w], det_data))
-            .map_err(|_| Error::new("ocr_failed", "构造检测输入张量失败"))?;
-        let det_outputs = self
-            .det
-            .run(ort::inputs![det_tensor])
-            .map_err(|_| Error::new("ocr_failed", "OCR 文本检测推理失败"))?;
-        let (det_shape, det_slice) = det_outputs[0]
-            .try_extract_tensor::<f32>()
-            .map_err(|_| Error::new("ocr_failed", "提取检测输出张量失败"))?;
-        let out_h = det_shape.get(2).copied().unwrap_or(det_h as i64).max(1) as usize;
-        let out_w = det_shape.get(3).copied().unwrap_or(det_w as i64).max(1) as usize;
-        let rects =
-            pipeline::extract_text_boxes(det_slice, out_w, out_h, orig_w, orig_h, 0.3, 0.5, 1.6);
-        drop(det_outputs);
-
-        // 2. SVTR text recognition per detected line
-        let mut boxes = Vec::with_capacity(rects.len());
-        let mut lines = Vec::with_capacity(rects.len());
-        let mut conf_sum = 0.0f32;
-
-        for rect in rects {
-            let (rec_data, rec_h, rec_w) = pipeline::prepare_rec_crop(&img, rect);
-            let rec_tensor = ort::value::Tensor::from_array(([1usize, 3, rec_h, rec_w], rec_data))
-                .map_err(|_| Error::new("ocr_failed", "构造识别输入张量失败"))?;
-            let rec_outputs = self
-                .rec
-                .run(ort::inputs![rec_tensor])
-                .map_err(|_| Error::new("ocr_failed", "OCR 文本识别推理失败"))?;
-            let (rec_shape, rec_slice) = rec_outputs[0]
-                .try_extract_tensor::<f32>()
-                .map_err(|_| Error::new("ocr_failed", "提取识别输出张量失败"))?;
-            let seq_len = rec_shape.get(1).copied().unwrap_or(0).max(0) as usize;
-            let vocab = rec_shape.get(2).copied().unwrap_or(0).max(0) as usize;
-            let (line_text, conf) = pipeline::ctc_decode(rec_slice, seq_len, vocab, &self.dict);
-            let trimmed = line_text.trim();
-            if !trimmed.is_empty() && conf >= 0.4 {
-                conf_sum += conf;
-                lines.push(trimmed.to_owned());
-                boxes.push(TextBox {
-                    x: rect.x,
-                    y: rect.y,
-                    width: rect.width,
-                    height: rect.height,
-                    text: trimmed.to_owned(),
-                    confidence: conf,
-                });
-            }
-        }
-
-        let avg_confidence = if boxes.is_empty() {
-            0.0
-        } else {
-            conf_sum / (boxes.len() as f32)
-        };
-
-        Ok(OcrOutput {
-            text: lines.join("\n"),
-            boxes,
-            avg_confidence,
-            model_id: models::MODEL_ID.into(),
-            elapsed_ms: start.elapsed().as_millis() as u64,
-        })
+    fn recognize_until(&mut self, image_bytes: &[u8], _deadline: Instant) -> Result<OcrOutput> {
+        self.recognize(image_bytes)
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Settings {
     pub idle_seconds: u64,
     pub concurrency: usize,
@@ -175,27 +55,19 @@ impl Default for Settings {
             concurrency: 1,
             queue_length: 32,
             timeout_seconds: 60,
-            max_side_len: 960,
+            max_side_len: 1400,
         }
     }
 }
 
 pub type Factory = Arc<dyn Fn() -> Result<Box<dyn OcrBackend>> + Send + Sync>;
 
-pub struct Queue(WorkerQueue<Vec<u8>, OcrOutput>);
+pub struct Queue(WorkerQueue<Vec<u8>, OcrOutput, Box<dyn OcrBackend>>);
 
 impl Queue {
-    pub fn new(models_root: PathBuf, settings: Settings) -> Result<Self> {
+    pub fn new(settings: Settings) -> Result<Self> {
         let max_side = settings.max_side_len;
-        Self::with_factory(
-            settings,
-            Arc::new(move || {
-                Ok(Box::new(PaddleOcr::load(
-                    &models::model_dir(&models_root),
-                    max_side,
-                )?))
-            }),
-        )
+        Self::with_factory(settings, Arc::new(move || super::system_backend(max_side)))
     }
 
     pub fn with_factory(settings: Settings, factory: Factory) -> Result<Self> {
@@ -222,7 +94,7 @@ impl Queue {
                 aborted: ("ocr_failed", "图片识别任务异常中止"),
             },
             move || factory(),
-            |backend, bytes: Vec<u8>| backend.recognize(&bytes),
+            |backend, bytes: Vec<u8>, deadline| backend.recognize_until(&bytes, deadline),
         )))
     }
 
@@ -246,14 +118,59 @@ mod tests {
     }
     impl OcrBackend for FakeOcr {
         fn recognize(&mut self, bytes: &[u8]) -> Result<OcrOutput> {
+            if bytes == b"slow" {
+                std::thread::sleep(Duration::from_secs(3));
+            }
             Ok(OcrOutput {
                 text: format!("bytes:{}", bytes.len()),
                 boxes: vec![],
                 avg_confidence: 0.99,
-                model_id: models::MODEL_ID.into(),
+                model_id: super::super::MODEL_ID.into(),
                 elapsed_ms: 1,
             })
         }
+    }
+
+    #[test]
+    fn accepts_legacy_ocr_config() {
+        let settings: Settings = serde_json::from_str(
+            r#"{"max_side_len":960,"old_ort_path":"synthetic","idle_seconds":45}"#,
+        )
+        .unwrap();
+        assert_eq!(settings.max_side_len, 960);
+        assert_eq!(settings.idle_seconds, 45);
+        assert_eq!(
+            settings.timeout_seconds,
+            Settings::default().timeout_seconds
+        );
+    }
+
+    #[tokio::test]
+    async fn timed_out_worker_is_replaced() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let d = drops.clone();
+        let queue = Queue::with_factory(
+            Settings {
+                timeout_seconds: 1,
+                ..Settings::default()
+            },
+            Arc::new(move || Ok(Box::new(FakeOcr { drops: d.clone() }))),
+        )
+        .unwrap();
+        let error = queue.recognize(b"slow".to_vec()).await.unwrap_err();
+        assert_eq!(Error::from_anyhow(&error).code, "ocr_timeout");
+        assert_eq!(
+            queue.recognize(b"next".to_vec()).await.unwrap().text,
+            "bytes:4"
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while drops.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -268,7 +185,7 @@ mod tests {
                 concurrency: 1,
                 queue_length: 4,
                 timeout_seconds: 5,
-                max_side_len: 960,
+                max_side_len: 1400,
             },
             Arc::new(move || {
                 l.fetch_add(1, Ordering::SeqCst);

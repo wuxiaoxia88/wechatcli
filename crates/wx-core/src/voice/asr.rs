@@ -79,7 +79,7 @@ impl Default for Settings {
     }
 }
 pub type Factory = Arc<dyn Fn() -> Result<Box<dyn Asr>> + Send + Sync>;
-pub struct Queue(WorkerQueue<Audio, Transcript>);
+pub struct Queue(WorkerQueue<Audio, Transcript, Box<dyn Asr>>);
 impl Queue {
     pub fn new(root: PathBuf, settings: Settings) -> Result<Self> {
         Self::with_factory(
@@ -110,7 +110,9 @@ impl Queue {
                 aborted: ("asr_timeout", "转写已取消或超时"),
             },
             move || factory(),
-            |backend, audio: Audio| backend.transcribe(&audio.samples, audio.sample_rate),
+            |backend, audio: Audio, _deadline| {
+                backend.transcribe(&audio.samples, audio.sample_rate)
+            },
         )))
     }
     pub async fn transcribe(&self, audio: Audio) -> Result<Transcript> {

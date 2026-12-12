@@ -61,12 +61,12 @@ fi
 if [ "$MODE" = "dry-run" ]; then
     echo "以下仅列出隔离临时副本取钥步骤，不执行任何操作（绝不触碰 /Applications/WeChat.app）："
     echo "1. 确认官方 WeChat 已退出（pgrep -x WeChat）"
-    echo "2. mktemp -d /tmp/wechatcli-extract-XXXXXX && chmod 700 <TMP_DIR>"
+    echo "2. mktemp -d /tmp/wechatcli-extract-XXXXXX，解析为 /private/tmp 下的真实路径，再 chmod 700 <TMP_DIR>"
     echo "3. ditto /Applications/WeChat.app <TMP_DIR>/WeChat.app"
     echo "4. xattr -dr com.apple.quarantine <TMP_DIR>/WeChat.app"
-    echo "5. codesign --force --deep --sign - <TMP_DIR>/WeChat.app   # 仅签临时副本，绝不签官方包"
-    echo "6. 启动 <TMP_DIR>/WeChat.app/Contents/MacOS/WeChat（继承终端权限，不改 TCC）"
-    echo "7. sudo \"$WX\" key extract --hook-seconds $HOOK_SECONDS    # 登录临时副本捕获密钥"
+    echo "5. codesign -d --entitlements - --xml $APP > <TMP_DIR>/ent.plist && codesign --force --deep --sign - --entitlements <TMP_DIR>/ent.plist <TMP_DIR>/WeChat.app   # 仅签临时副本并保留官方 entitlements（沙盒等），绝不签官方包"
+    echo "6. open -n <TMP_DIR>/WeChat.app   # 必须经 LaunchServices 启动，直接执行二进制会崩溃"
+    echo "7. sudo \"$WX\" key extract --hook-seconds $HOOK_SECONDS     # 登录临时副本并浏览图片，回终端按回车后再扫描"
     echo "8. trap 自动退出临时副本进程并 rm -rf <TMP_DIR>"
     echo "9. \"$WX\" keychain authorize && \"$WX\" doctor --json"
     echo "10. 正常重新打开官方 /Applications/WeChat.app（截图等功能完全不受影响）"
@@ -97,6 +97,8 @@ case "$ans" in
 esac
 
 TMP_DIR=$(mktemp -d /tmp/wechatcli-extract-XXXXXX)
+# /tmp 是 /private/tmp 的符号链接；进程命令行里是真实路径，清理时按真实路径匹配。
+TMP_DIR=$(cd "$TMP_DIR" && pwd -P)
 chmod 700 "$TMP_DIR"
 TEMP_PID=""
 
@@ -106,6 +108,10 @@ cleanup() {
         sleep 1
         kill -9 "$TEMP_PID" >/dev/null 2>&1 || true
     fi
+    # 微信会派生多个 helper 进程，按临时目录路径全部终止后再删除目录。
+    pkill -f "$TMP_DIR/" >/dev/null 2>&1 || true
+    sleep 1
+    pkill -9 -f "$TMP_DIR/" >/dev/null 2>&1 || true
     rm -rf "$TMP_DIR"
     echo "[temp-extract] 已清理临时目录，官方 /Applications/WeChat.app 未作任何修改。"
 }
@@ -115,12 +121,28 @@ echo "[temp-extract] 正在只读复制官方微信到临时目录..."
 ditto "$APP" "$TMP_DIR/WeChat.app"
 xattr -dr com.apple.quarantine "$TMP_DIR/WeChat.app" >/dev/null 2>&1 || true
 
-echo "[temp-extract] 仅对临时副本执行 ad-hoc 签名（官方包保持原样）..."
-codesign --force --deep --sign - "$TMP_DIR/WeChat.app"
+echo "[temp-extract] 仅对临时副本执行 ad-hoc 签名并保留官方 entitlements（官方包保持原样）..."
+# 剥离 entitlements（含 app-sandbox）会让微信 4.2+ 副本启动即崩溃或立即退出，因此必须原样保留。
+if ! codesign -d --entitlements - --xml "$APP" > "$TMP_DIR/ent.plist" 2>/dev/null || [ ! -s "$TMP_DIR/ent.plist" ]; then
+    echo "错误: 无法读取官方微信的 entitlements，已中止（不会回退到剥离 entitlements 的签名）。" >&2
+    exit 1
+fi
+codesign --force --deep --sign - --entitlements "$TMP_DIR/ent.plist" "$TMP_DIR/WeChat.app"
 
 echo "[temp-extract] 启动临时副本（停留在登录界面，先不要点击登录）..."
-"$TMP_DIR/WeChat.app/Contents/MacOS/WeChat" >/dev/null 2>&1 &
-TEMP_PID=$!
+# 必须经 LaunchServices（open）启动；直接执行二进制会在图形初始化时 SIGSEGV。
+open -n "$TMP_DIR/WeChat.app"
+TEMP_PID=""
+i=0
+while [ $i -lt 15 ] && [ -z "$TEMP_PID" ]; do
+    sleep 1
+    TEMP_PID=$(pgrep -f "^$TMP_DIR/WeChat.app/Contents/MacOS/WeChat" | head -n 1)
+    i=$((i + 1))
+done
+if [ -z "$TEMP_PID" ]; then
+    echo "错误: 临时微信副本未能启动，已中止。" >&2
+    exit 1
+fi
 sleep 3
 
 # 先让微信把库加载进内存，再扫描：冷启动时内存里没有密钥，过早扫描会一无所获。
