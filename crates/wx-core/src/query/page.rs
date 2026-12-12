@@ -446,11 +446,11 @@ fn scan_shard_tables(
             Ok(rows) => {
                 if !rows.is_empty() {
                     shard_msgs.extend(rows);
-                    if shard_msgs.len() > cap {
+                    if shard_msgs.len() >= cap {
+                        // At exactly cap the last appended row need not be the oldest:
+                        // batches from different tables can interleave in time.
                         shard_msgs.sort_by_key(|(m, _)| std::cmp::Reverse(sort_key(m)));
                         shard_msgs.truncate(cap);
-                    }
-                    if shard_msgs.len() >= cap {
                         if let Some((oldest_kept, _)) = shard_msgs.last() {
                             global_min_ts.fetch_max(oldest_kept.create_time, Ordering::Relaxed);
                         }
@@ -926,6 +926,89 @@ mod tests {
         .unwrap();
         (f, writers, db, n)
     }
+    #[tokio::test]
+    async fn interleaved_tables_keep_the_true_time_floor_at_exact_capacity() {
+        let (_f, writers, db, mut names) = setup().await;
+        let mut expected = Vec::new();
+        for (index, writer) in writers.iter().enumerate() {
+            // First shard: A and B fill the 4 candidates of a 3-row page.
+            // The last appended time (90) would prune C (80), even though A has older rows.
+            let groups: &[(&str, &[i64])] = if index == 0 {
+                &[
+                    ("synthetic_peer", &[20, 100, 10]),
+                    ("synthetic_b", &[90]),
+                    ("synthetic_c", &[80]),
+                ]
+            } else {
+                &[("synthetic_peer", &[80, 30, 80, 95, 5])]
+            };
+            for &(chat, times) in groups {
+                let hash = format!("{:x}", md5::compute(chat));
+                names.md5_to_uname.insert(hash.clone(), chat.into());
+                let table = format!("Msg_{hash}");
+                if chat != "synthetic_peer" {
+                    writer
+                        .execute_batch(&format!(
+                            "CREATE TABLE {table} AS SELECT * FROM Msg_{:x} WHERE 0",
+                            md5::compute("synthetic_peer")
+                        ))
+                        .unwrap();
+                }
+                for (i, &time) in times.iter().enumerate() {
+                    let id = i as i64 + 1;
+                    writer
+                        .execute(
+                            &format!("INSERT INTO {table} VALUES(?1,?1,1,?2,1,0,'synthetic',0)"),
+                            rusqlite::params![id, time],
+                        )
+                        .unwrap();
+                    expected.push(SortKey(
+                        time,
+                        1,
+                        format!("message_{index}"),
+                        id,
+                        table.clone(),
+                    ));
+                }
+            }
+            expected.sort_by(|a, b| b.cmp(a));
+            for keyword in [None, Some("SYNTHETIC")] {
+                for limit in [3, 1, 2, 4, 5] {
+                    let mut cursor = None;
+                    let mut received = Vec::new();
+                    loop {
+                        let page = messages_page(
+                            &db,
+                            &names,
+                            None,
+                            keyword,
+                            PageOptions {
+                                limit,
+                                global_scope: keyword.is_none(),
+                                cursor: cursor.as_deref(),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .unwrap();
+                        assert!(page.meta.complete);
+                        assert!(!page.data.is_empty());
+                        received.extend(page.data.iter().map(sort_key));
+                        assert!(received.len() <= expected.len());
+                        cursor = page.next_cursor;
+                        if cursor.is_none() {
+                            break;
+                        }
+                    }
+                    assert_eq!(
+                        received, expected,
+                        "shard={index}, keyword={keyword:?}, limit={limit}"
+                    );
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn page_diagnostics_only_describe_returned_messages() {
         let (f, writers, db, n) = setup().await;
