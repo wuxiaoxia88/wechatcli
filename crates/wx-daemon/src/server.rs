@@ -290,7 +290,11 @@ async fn dispatch_query_inner(
             .ok_or_else(|| anyhow::anyhow!("sync unavailable"))?
             .lock()
             .await;
-        sync.poll(db).await?;
+        // A rebuild reads every shard itself. A regular poll here could advance
+        // or trim the old journal before a failed rebuild can preserve it.
+        if !matches!(req, SyncBaseline { .. }) {
+            sync.poll(db).await?;
+        }
         return match req {
             SyncPull {
                 consumer,

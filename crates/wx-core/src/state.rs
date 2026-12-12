@@ -106,6 +106,13 @@ impl State {
     }
     pub fn reset_all(&mut self) -> Result<()> {
         let tx = self.conn.transaction()?;
+        let epoch = Self::reset_in_tx(&tx, &self.account)?;
+        tx.commit()?;
+        self.epoch = epoch;
+        Ok(())
+    }
+    /// The caller publishes the new epoch only after its entire transaction commits.
+    pub(crate) fn reset_in_tx(tx: &rusqlite::Transaction<'_>, account: &str) -> Result<String> {
         for table in [
             "journal",
             "table_hw",
@@ -116,18 +123,16 @@ impl State {
         ] {
             tx.execute(
                 &if matches!(table, "journal" | "table_hw" | "tail") { format!("DELETE FROM {table} WHERE src_table_id IN (SELECT s.id FROM src_table s JOIN account a ON a.id=s.account_id WHERE a.hash=?1)") } else { format!("DELETE FROM {table} WHERE account_id=?1") },
-                [&self.account],
+                [account],
             )?;
         }
-        tx.execute("UPDATE accounts SET epoch=lower(hex(randomblob(16))), baseline=0,head=0,floor=0 WHERE account_id=?1", [&self.account])?;
-        tx.execute("UPDATE meta SET value=(SELECT epoch FROM accounts WHERE account_id=?1) WHERE key='epoch'",[&self.account])?;
-        tx.commit()?;
-        self.epoch = self.conn.query_row(
+        tx.execute("UPDATE accounts SET epoch=lower(hex(randomblob(16))), baseline=0,head=0,floor=0 WHERE account_id=?1", [account])?;
+        tx.execute("UPDATE meta SET value=(SELECT epoch FROM accounts WHERE account_id=?1) WHERE key='epoch'",[account])?;
+        Ok(tx.query_row(
             "SELECT epoch FROM accounts WHERE account_id=?1",
-            [&self.account],
+            [account],
             |r| r.get(0),
-        )?;
-        Ok(())
+        )?)
     }
     pub fn checkpoint(&self) -> Result<()> {
         checkpoint(&self.conn)

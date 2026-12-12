@@ -41,6 +41,24 @@ struct Table {
     reset: bool,
     dirty: bool,
 }
+#[derive(Clone, Copy)]
+enum IngestMode {
+    Poll,
+    Rebuild { cutoff: Option<i64> },
+}
+
+fn discover_shards(db: &DbCache) -> Result<Vec<String>> {
+    let mut shards = Vec::new();
+    for entry in std::fs::read_dir(db.db_dir().join("message"))? {
+        let rel = format!("message/{}", entry?.file_name().to_string_lossy());
+        if crate::scanner::is_chat_message_shard(&rel) {
+            shards.push(rel);
+        }
+    }
+    shards.sort();
+    Ok(shards)
+}
+
 pub struct Sync {
     pub state: State,
     stamps: HashMap<String, Stamp>,
@@ -73,36 +91,17 @@ impl Sync {
         }
     }
     pub async fn poll(&mut self, db: &DbCache) -> Result<()> {
-        self.ingest(db, None).await
+        self.ingest(db, IngestMode::Poll).await
     }
     pub async fn baseline(&mut self, db: &DbCache, days: Option<u32>) -> Result<()> {
-        // Pre-validate source directory & shards before mutating state so a failed
-        // baseline rebuild never wipes existing consumer positions and cursors.
-        let mut discovered = vec![];
-        for e in std::fs::read_dir(db.db_dir().join("message"))? {
-            let e = e?;
-            let rel = format!("message/{}", e.file_name().to_string_lossy());
-            if crate::scanner::is_chat_message_shard(&rel) {
-                discovered.push(rel);
-            }
-        }
-        discovered.sort();
-        for shard in &discovered {
-            let _ = db
-                .open_query_conn(shard)
-                .await?
-                .ok_or_else(|| crate::Error::new("db_open_failed", "分片不可读"))?;
-        }
-        self.state.reset_all()?;
-        self.stamps.clear();
-        self.baseline_ready = Some(false);
-        self.known_shards = Some(vec![]);
-        self.ingest(db, days).await?;
-        self.state.checkpoint()
+        let cutoff = days.map(|days| chrono::Utc::now().timestamp() - i64::from(days) * 86400);
+        self.ingest(db, IngestMode::Rebuild { cutoff }).await
     }
-    async fn ingest(&mut self, db: &DbCache, backfill: Option<u32>) -> Result<()> {
-        let baseline = match self.baseline_ready {
-            Some(true) => true,
+    async fn ingest(&mut self, db: &DbCache, mode: IngestMode) -> Result<()> {
+        let rebuilding = matches!(mode, IngestMode::Rebuild { .. });
+        let baseline = match (mode, self.baseline_ready) {
+            (IngestMode::Rebuild { .. }, _) => false,
+            (_, Some(true)) => true,
             _ => {
                 let b: bool = self.state.conn.query_row(
                     "SELECT baseline FROM accounts WHERE account_id=?1",
@@ -113,16 +112,12 @@ impl Sync {
                 b
             }
         };
-        let mut shards = vec![];
-        for e in std::fs::read_dir(db.db_dir().join("message"))? {
-            let e = e?;
-            let rel = format!("message/{}", e.file_name().to_string_lossy());
-            if crate::scanner::is_chat_message_shard(&rel) {
-                shards.push(rel);
-            }
+        let shards = discover_shards(db)?;
+        if rebuilding && shards.is_empty() {
+            return Err(crate::Error::new("source_missing", "没有可用于重建基线的消息分片").into());
         }
-        shards.sort();
-        self.statuses.retain(|s, _| shards.contains(s));
+        let mut statuses = self.statuses.clone();
+        statuses.retain(|s, _| shards.contains(s));
         // Cache persisted shard list in memory so idle polls do zero SQLite reads.
         let known = if let Some(cached) = self.known_shards.as_ref() {
             cached.clone()
@@ -141,19 +136,27 @@ impl Sync {
             .chain(self.stamps.keys())
             .filter(|s| !shards.contains(s))
         {
-            self.statuses.insert(shard.clone(), "source_missing".into());
+            if rebuilding {
+                return Err(crate::Error::new(
+                    "source_missing",
+                    "已有消息分片缺失，保留原同步进度",
+                )
+                .into());
+            }
+            statuses.insert(shard.clone(), "source_missing".into());
         }
         let mut tables = vec![];
         let mut stamps = vec![];
-        for shard in shards {
+        for shard in shards.iter().cloned() {
             let current = match stamp(&db.source_path(&shard)) {
                 Ok(s) => s,
+                Err(e) if rebuilding => return Err(e),
                 Err(_) => {
-                    self.statuses.insert(shard, "stat_failed".into());
+                    statuses.insert(shard, "stat_failed".into());
                     continue;
                 }
             };
-            if self.stamps.get(&shard) == Some(&current) {
+            if !rebuilding && self.stamps.get(&shard) == Some(&current) {
                 continue;
             }
             let conn = db.open_query_conn(&shard).await;
@@ -173,7 +176,11 @@ impl Sync {
                         if !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
                             return Err(crate::Error::new("invalid_table", "消息表名无效").into());
                         }
-                        let hw = self.state.high_water(&shard, &name)?.unwrap_or(0);
+                        let hw = if rebuilding {
+                            0
+                        } else {
+                            self.state.high_water(&shard, &name)?.unwrap_or(0)
+                        };
                         let reset = seq < hw;
                         let read = |suffix: &str| -> Result<Vec<Row>> {
                             let sql=format!("SELECT local_id,coalesce(server_id,0),coalesce(create_time,0),coalesce(sort_seq,0),coalesce(local_type,0) FROM \"{name}\" {suffix}");
@@ -194,12 +201,14 @@ impl Sync {
                         let rows = if reset {
                             vec![]
                         } else if !baseline {
-                            let legacy:Option<i64>=self.state.conn.query_row("SELECT min(ts) FROM legacy_snapshot WHERE account_id=?1 AND tbl=?2",params![self.state.account,name],|r|r.get(0))?;
-                            let cutoff = backfill
-                                .map(|days| {
-                                    chrono::Utc::now().timestamp() - i64::from(days) * 86400
-                                })
-                                .or(legacy);
+                            let cutoff = match mode {
+                                IngestMode::Rebuild { cutoff } => cutoff,
+                                IngestMode::Poll => self.state.conn.query_row(
+                                    "SELECT min(ts) FROM legacy_snapshot WHERE account_id=?1 AND tbl=?2",
+                                    params![self.state.account, name],
+                                    |r| r.get(0),
+                                )?,
+                            };
                             if let Some(cutoff) = cutoff {
                                 read(&format!("WHERE create_time >= {cutoff}"))?
                             } else {
@@ -231,11 +240,11 @@ impl Sync {
                 Ok(mut t) => {
                     tables.append(&mut t);
                     stamps.push((shard.clone(), current));
-                    self.statuses.insert(shard, "ok".into());
+                    statuses.insert(shard, "ok".into());
                 }
+                Err(e) if rebuilding => return Err(e),
                 Err(e) => {
-                    self.statuses
-                        .insert(shard, crate::Error::from_anyhow(&e).code);
+                    statuses.insert(shard, crate::Error::from_anyhow(&e).code);
                 }
             }
         }
@@ -245,6 +254,11 @@ impl Sync {
             .collect();
         let mut changed = !baseline;
         for t in &mut tables {
+            if rebuilding {
+                // A new epoch has no earlier tail or revocations to compare against.
+                t.dirty = true;
+                continue;
+            }
             let old:Vec<(i64,i64)>=self.state.conn.prepare("SELECT local_id,local_type FROM tail_read WHERE account_id=?1 AND shard=?2 AND tbl=?3 ORDER BY local_id DESC")?.query_map(params![self.state.account,t.shard,t.name],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
             let new: Vec<_> = t.tail.iter().map(|r| (r.id, r.typ)).collect();
             t.dirty = old != new || self.state.high_water(&t.shard, &t.name)? != Some(t.seq);
@@ -269,8 +283,18 @@ impl Sync {
                 .state
                 .conn
                 .query_row("SELECT total_changes()", [], |r| r.get::<_, i64>(0))?;
+            // Collect all source data before touching the old epoch. Recheck the
+            // shard set after the reads in case a source disappeared mid-scan.
+            if rebuilding && discover_shards(db)? != shards {
+                return Err(crate::Error::new("source_missing", "消息分片发生变化，请重试").into());
+            }
             let tx = self.state.conn.transaction()?;
             let account = &self.state.account;
+            let next_epoch = if rebuilding {
+                Some(State::reset_in_tx(&tx, account)?)
+            } else {
+                None
+            };
             let now = chrono::Utc::now().timestamp();
             for (event, r) in events {
                 let source = crate::state::source_id(&tx, account, &r.shard, &r.table)?;
@@ -318,6 +342,11 @@ impl Sync {
                 )?;
             }
             tx.commit()?;
+            if let Some(epoch) = next_epoch {
+                self.state.epoch = epoch;
+                self.stamps.clear();
+                self.known_shards = Some(Vec::new());
+            }
             self.baseline_ready = Some(true);
             if let Some(known) = self.known_shards.as_mut() {
                 for t in tables.iter().filter(|t| t.dirty) {
@@ -349,10 +378,18 @@ impl Sync {
                 || wal_large
                 || self.writes.is_multiple_of(1000)
             {
-                self.state.checkpoint()?;
+                // A busy WAL checkpoint cannot roll back a committed epoch.
+                // Expose the maintenance failure in the baseline response.
+                if let Err(e) = self.state.checkpoint() {
+                    if !rebuilding {
+                        return Err(e);
+                    }
+                    statuses.insert("state.db".into(), "checkpoint_failed".into());
+                }
             }
         }
-        self.statuses.remove("ingest");
+        statuses.remove("ingest");
+        self.statuses = statuses;
         self.stamps.extend(stamps);
         Ok(())
     }
@@ -371,7 +408,13 @@ impl Sync {
     fn meta(&self) -> Meta {
         let mut meta = Meta::default();
         for (s, status) in &self.statuses {
-            if status != "ok" {
+            if status == "checkpoint_failed" {
+                meta.warn(
+                    status,
+                    Some(s.clone()),
+                    "新基线已提交，状态库 WAL 暂未完成检查点",
+                );
+            } else if status != "ok" {
                 meta.warn(status, Some(s.clone()), "分片未完成同步；修复后重试");
             }
         }
@@ -1358,6 +1401,124 @@ mod tests {
             .unwrap();
         assert_eq!(a.data.len(), 2);
     }
+    #[tokio::test]
+    async fn rebuild_rejects_empty_and_incomplete_shard_sets_after_restart() {
+        let (f, db, mut s) = setup().await;
+        let w = writer(&f);
+        insert(&w, 1);
+        s.poll(&db).await.unwrap();
+        s.reset(Some("stable"), false, false).unwrap();
+        let cursor = s.cursor(1).unwrap();
+        drop(w);
+        drop(db);
+        drop(s);
+
+        let mut s = Sync::new(State::open(&f.root.join("state.db"), "synthetic").unwrap());
+        let dir = f.root.join("message");
+        std::fs::rename(dir.join("message_0.db"), f.root.join("parked.db")).unwrap();
+        let db = DbCache::new(
+            f.root.clone(),
+            HashMap::from([("message/message_1.db".into(), crate::testutil::KEY.into())]),
+        )
+        .await
+        .unwrap();
+        for other_shard in [false, true] {
+            if other_shard {
+                std::fs::copy(f.root.join("message_0.db"), dir.join("message_1.db")).unwrap();
+            }
+            assert!(s.baseline(&db, None).await.is_err());
+            assert_eq!(s.decode(&cursor).unwrap(), 1);
+            assert_eq!(count(&s), 1);
+            assert_eq!(s.consumer_seq("stable").unwrap(), Some(1));
+        }
+    }
+
+    #[tokio::test]
+    async fn rebuild_rejects_a_readable_shard_with_a_broken_table() {
+        let (f, db, mut s) = setup().await;
+        let w = writer(&f);
+        insert(&w, 1);
+        s.poll(&db).await.unwrap();
+        let old = s.cursor(1).unwrap();
+        w.execute_batch(
+            "CREATE TABLE Msg_incomplete(local_id INTEGER PRIMARY KEY AUTOINCREMENT);
+                         INSERT INTO Msg_incomplete DEFAULT VALUES;",
+        )
+        .unwrap();
+        assert!(s.baseline(&db, Some(100000)).await.is_err());
+        assert_eq!(s.decode(&old).unwrap(), 1);
+        assert_eq!(count(&s), 1);
+        w.execute_batch("DROP TABLE Msg_incomplete").unwrap();
+        insert(&w, 1);
+        s.poll(&db).await.unwrap();
+        assert_eq!(count(&s), 2);
+    }
+
+    #[tokio::test]
+    async fn rebuild_rolls_back_epoch_consumers_and_high_water_on_failure() {
+        let (f, db, mut s) = setup().await;
+        let w = writer(&f);
+        insert(&w, 1);
+        s.poll(&db).await.unwrap();
+        s.reset(Some("stable"), false, false).unwrap();
+        let cursor = s.cursor(1).unwrap();
+        let stamps = s.stamps.clone();
+        insert(&w, 1);
+        s.fail_before_hw = true;
+        assert!(s.baseline(&db, Some(100000)).await.is_err());
+        assert_eq!(s.stamps, stamps);
+        assert_eq!(s.decode(&cursor).unwrap(), 1);
+        drop(s);
+
+        let mut s = Sync::new(State::open(&f.root.join("state.db"), "synthetic").unwrap());
+        assert_eq!(s.decode(&cursor).unwrap(), 1);
+        assert_eq!(count(&s), 1);
+        assert_eq!(s.consumer_seq("stable").unwrap(), Some(1));
+        assert_eq!(
+            s.state
+                .high_water("message/message_0.db", "Msg_synthetic")
+                .unwrap(),
+            Some(1)
+        );
+        s.poll(&db).await.unwrap();
+        assert_eq!(count(&s), 2);
+        s.baseline(&db, Some(100000)).await.unwrap();
+        assert!(s.decode(&cursor).is_err());
+        assert_eq!(s.consumer_seq("stable").unwrap(), None);
+        assert_eq!(count(&s), 2);
+        insert(&w, 1);
+        s.poll(&db).await.unwrap();
+        assert_eq!(count(&s), 3);
+    }
+
+    #[tokio::test]
+    async fn rebuild_reports_checkpoint_contention_after_commit() {
+        let (f, db, mut s) = setup().await;
+        let w = writer(&f);
+        insert(&w, 1);
+        s.poll(&db).await.unwrap();
+        let cursor = s.cursor(1).unwrap();
+        let reader = rusqlite::Connection::open(f.root.join("state.db")).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT count(*) FROM journal;")
+            .unwrap();
+        s.state
+            .conn
+            .busy_timeout(std::time::Duration::ZERO)
+            .unwrap();
+        s.baseline(&db, None).await.unwrap();
+        assert!(s.decode(&cursor).is_err());
+        assert_eq!(count(&s), 0);
+        let meta = s.meta();
+        assert!(!meta.complete);
+        assert!(meta.warnings.iter().any(|w| w.code == "checkpoint_failed"));
+        reader.execute_batch("ROLLBACK").unwrap();
+        s.state.checkpoint().unwrap();
+        s.poll(&db).await.unwrap();
+        assert!(s.meta().complete);
+        assert_eq!(count(&s), 0);
+    }
+
     #[tokio::test]
     async fn baseline_preserves_existing_state_when_source_unreadable() {
         let (f, db, mut s) = setup().await;
