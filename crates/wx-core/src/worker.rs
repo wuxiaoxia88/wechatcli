@@ -141,31 +141,36 @@ impl<I: Send + 'static, O: Send + 'static> WorkerQueue<I, O> {
     }
 }
 
+// Only map operations hold the mutex. A synchronous lock lets Drop remove a
+// cancelled flight reliably even when another request is registering.
+type Flights<K> = std::sync::Mutex<HashMap<K, tokio::sync::watch::Sender<Option<Error>>>>;
+
 /// Async singleflight map that coalesces concurrent computations for the same key.
 pub struct SingleFlight<K> {
-    in_flight: tokio::sync::Mutex<HashMap<K, Arc<tokio::sync::Notify>>>,
+    in_flight: Flights<K>,
 }
 
 impl<K: Eq + Hash + Clone> Default for SingleFlight<K> {
     fn default() -> Self {
         Self {
-            in_flight: tokio::sync::Mutex::new(HashMap::new()),
+            in_flight: Flights::default(),
         }
     }
 }
 
 struct InFlightGuard<'a, K: Eq + Hash> {
-    map: &'a tokio::sync::Mutex<HashMap<K, Arc<tokio::sync::Notify>>>,
+    map: &'a Flights<K>,
     key: K,
-    notify: Arc<tokio::sync::Notify>,
+    failure: Option<Error>,
 }
 
 impl<K: Eq + Hash> Drop for InFlightGuard<'_, K> {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.map.try_lock() {
-            guard.remove(&self.key);
+        let sender = self.map.lock().unwrap().remove(&self.key);
+        if let (Some(sender), Some(error)) = (sender, self.failure.take()) {
+            // Only callers that joined this attempt should see its failure.
+            let _ = sender.send(Some(error));
         }
-        self.notify.notify_waiters();
     }
 }
 
@@ -176,37 +181,42 @@ impl<K: Eq + Hash + Clone> SingleFlight<K> {
         C: FnOnce() -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        let mut compute = Some(compute);
         loop {
             if let Some(cached) = lookup()? {
                 return Ok(cached);
             }
             let waiter = {
-                let mut map = self.in_flight.lock().await;
-                if let Some(cached) = lookup()? {
-                    return Ok(cached);
-                }
+                let mut map = self.in_flight.lock().unwrap();
                 if let Some(existing) = map.get(&key) {
-                    Some(Arc::clone(existing))
+                    // Subscribe before releasing the map lock to avoid a missed wakeup.
+                    Some(existing.subscribe())
                 } else {
-                    let notify = Arc::new(tokio::sync::Notify::new());
-                    map.insert(key.clone(), Arc::clone(&notify));
-                    drop(map);
-                    let _guard = InFlightGuard {
-                        map: &self.in_flight,
-                        key: key.clone(),
-                        notify,
-                    };
-                    let result = compute.take().expect("singleflight compute once")().await?;
-                    let mut map = self.in_flight.lock().await;
-                    map.remove(&key);
-                    drop(map);
-                    return Ok(result);
+                    map.insert(key.clone(), tokio::sync::watch::channel(None).0);
+                    None
                 }
             };
-            if let Some(notify) = waiter {
-                notify.notified().await;
+            if let Some(mut receiver) = waiter {
+                let _ = receiver.changed().await;
+                if let Some(error) = receiver.borrow().clone() {
+                    return Err(error.into());
+                }
+                // Successful leaders populate the cache. If cancelled, compete
+                // to run a fresh attempt without persisting a failure.
+                continue;
             }
+            let mut guard = InFlightGuard {
+                map: &self.in_flight,
+                key,
+                failure: None,
+            };
+            // A previous leader may have completed during the first lookup.
+            let result = match lookup() {
+                Ok(Some(cached)) => Ok(cached),
+                Ok(None) => compute().await,
+                Err(e) => Err(e),
+            };
+            guard.failure = result.as_ref().err().map(Error::from_anyhow);
+            return result;
         }
     }
 }
@@ -239,4 +249,72 @@ where
     }
     value["meta"] = serde_json::to_value(meta)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[tokio::test]
+    async fn shared_failure_runs_once_and_later_requests_can_retry() {
+        let calls = AtomicUsize::new(0);
+        let flights = SingleFlight::default();
+        let request = || {
+            flights.run(
+                7,
+                || Ok(None),
+                || async {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    // Let all the other requests join before returning the failure.
+                    tokio::task::yield_now().await;
+                    Err::<(), _>(Error::new("ocr_invalid_image", "合成输入不可读").into())
+                },
+            )
+        };
+        let (a, b, c, d) = tokio::join!(request(), request(), request(), request());
+        for result in [a, b, c, d] {
+            assert_eq!(
+                Error::from_anyhow(&result.unwrap_err()).code,
+                "ocr_invalid_image"
+            );
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let retry = flights
+            .run(7, || Ok(None), || async { Ok(42) })
+            .await
+            .unwrap();
+        assert_eq!(retry, 42);
+    }
+
+    #[tokio::test]
+    async fn cancelled_leader_releases_waiters_without_blocking_other_keys() {
+        let flights = SingleFlight::default();
+        let mut first =
+            Box::pin(flights.run(7, || Ok(None), std::future::pending::<Result<usize>>));
+        let mut waiting = Box::pin(flights.run(7, || Ok(None), || async { Ok(42) }));
+        // Register both requests deterministically, without depending on thread timing.
+        tokio::select! {
+            biased;
+            _ = &mut first => panic!("leader must still be running"),
+            _ = &mut waiting => panic!("follower must wait for the leader"),
+            _ = std::future::ready(()) => {}
+        }
+        let other = flights.run(8, || Ok(None), || async { Ok(21) });
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), other)
+                .await
+                .unwrap()
+                .unwrap(),
+            21
+        );
+        drop(first);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), waiting)
+                .await
+                .unwrap()
+                .unwrap(),
+            42
+        );
+    }
 }
