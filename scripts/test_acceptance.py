@@ -45,6 +45,8 @@ def envelope():
     return dict(data=[], meta=dict(complete=True, warnings=[]), next_cursor="synthetic")
 if sys.argv[1] != "mcp":
     value = envelope()
+    if sys.argv[1:] == ["attachments", "synthetic", "--kind", "image", "-n", "5", "--json"] and "ocr-" in sys.argv[0]:
+        value["data"] = [dict(attachment_id="PRIVATE_MARKER"), dict(attachment_id="second")]
     if sys.argv[1:3] == ["asr", "status"]:
         value["data"] = [dict(installed=False)]
     if sys.argv[1] == "contacts" and "partial" in sys.argv[0]:
@@ -73,6 +75,17 @@ else:
             failed = request["params"]["name"] == "transcribe_voice"
             if failed:
                 value = dict(error=dict(code="message_not_found", message="PRIVATE_MARKER", details=None), meta=None)
+            if request["params"]["name"] == "ocr_image":
+                assert request["params"]["arguments"] == dict(chat="synthetic", message="PRIVATE_MARKER")
+                if "ocr-rpc" in sys.argv[0]:
+                    print(json.dumps(dict(jsonrpc="2.0", id=request["id"],
+                        error=dict(code=-32603, message="PRIVATE_MARKER"))), flush=True)
+                    continue
+                failed = "ocr-error" in sys.argv[0]
+                if failed:
+                    value = dict(error=dict(code="missing_key", message="PRIVATE_MARKER"))
+                else:
+                    value["data"] = [dict(text="PRIVATE_MARKER")]
             result = dict(content=[dict(type="text", text=json.dumps(value))],
                           structuredContent=value, isError=failed)
         print(json.dumps(dict(jsonrpc="2.0", id=request["id"], result=result)), flush=True)
@@ -81,8 +94,8 @@ else:
     (root/".wechatcli").mkdir()
     (root/"source").mkdir()
     (root/".wechatcli"/"config.json").write_text(json.dumps(dict(db_dir=str(root/"source"))))
-    for name in ("wx", "partial-wx", "gap-wx", "doctorgap-wx", "stopped-wx", "badsocket-wx"):
-        partial = name in ("partial-wx", "badsocket-wx")
+    for name in ("wx", "partial-wx", "gap-wx", "doctorgap-wx", "stopped-wx", "badsocket-wx", "ocr-ok", "ocr-error", "ocr-rpc"):
+        partial = name in ("partial-wx", "badsocket-wx", "ocr-error", "ocr-rpc")
         active = root/name
         if name != "wx":
             active.write_bytes(binary.read_bytes())
@@ -94,9 +107,18 @@ else:
             code = acceptance.main()
         assert code == int(partial), output.getvalue()
         assert "PRIVATE_MARKER" not in output.getvalue()
+        records = [json.loads(line) for line in output.getvalue().splitlines()]
+        ocr, = [row for row in records if row.get("tool") == "ocr_image"]
+        if name == "ocr-ok":
+            assert ocr["count"] == 1 and ocr["characters"] == len("PRIVATE_MARKER")
+        elif name in ("ocr-error", "ocr-rpc"):
+            assert ocr["error_code"] == ("missing_key" if name == "ocr-error" else "protocol_error")
+            assert records[-1]["failure_count"] == 1
+        else:
+            assert ocr["status"] == "skipped"
     (root/".wechatcli"/"unknown").symlink_to(root)
     assert snapshot(root/".wechatcli")["unexpected_file_count"] == 1
-print("synthetic checks: 7 passed")
+print("synthetic checks: 10 passed")
 
 # Disk sampler: read a synthetic journal, reject data-directory output, preserve data.
 import sqlite3

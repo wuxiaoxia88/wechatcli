@@ -434,6 +434,13 @@ enum KeyAction {
     Extract {
         #[arg(long)]
         hook_seconds: Option<u64>,
+        /// 仅 root，通过管道交给普通用户导入
+        #[arg(long)]
+        emit_keys_stdout: bool,
+    },
+    Import {
+        #[arg(long, required = true)]
+        stdin: bool,
     },
     /// 列出 Keychain 中的密钥
     List {
@@ -866,7 +873,12 @@ fn dispatch(cli: Cli) -> Result<()> {
             action: KeychainAction::Authorize,
         } => wx_core::keystore::authorize(),
         Commands::Key { action } => match action {
-            KeyAction::Extract { hook_seconds } => key_cmd::cmd_key_extract(hook_seconds),
+            KeyAction::Extract {
+                hook_seconds,
+                emit_keys_stdout: true,
+            } => init::extract(true, hook_seconds, true),
+            KeyAction::Extract { hook_seconds, .. } => key_cmd::cmd_key_extract(hook_seconds),
+            KeyAction::Import { .. } => init::import_stdin(),
             KeyAction::List { json, show_secrets } => key_cmd::cmd_key_list(json, show_secrets),
             KeyAction::Set { db, enc_key } => key_cmd::cmd_key_set(&db, &enc_key),
         },
@@ -999,6 +1011,12 @@ impl Cli {
                     cmd: DaemonCommands::Stop | DaemonCommands::Status { .. }
                 }
                 | Commands::Doctor { disk: true, .. }
+                | Commands::Key {
+                    action: KeyAction::Extract {
+                        emit_keys_stdout: true,
+                        ..
+                    } | KeyAction::Import { .. }
+                }
         ) || matches!(&self.command, Commands::Export { json: true, format: Some(f), .. } if f != "json")
     }
 

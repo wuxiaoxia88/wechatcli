@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""CLI and MCP acceptance; report counts/completeness/error codes only, never content."""
+"""CLI and MCP acceptance; report counts/completeness/error codes only, never content.
+
+MCP ocr_image uses the first image attachment, reports only aggregate metrics,
+and skips chats without images. All OCR tool errors count as failures.
+"""
 import argparse
 import json
 import subprocess
@@ -67,7 +71,9 @@ def main():
         error = (value.get("error", {}) or {}).get("code") if isinstance(value, dict) else None
         outcome, sources = classify(value, code)
         failures += int(outcome == "failure")
-        if outcome == "known_gap":
+        if command == "ocr_image" and outcome == "known_gap" and (error or code):
+            failures += 1
+        elif outcome == "known_gap":
             known_key_gaps.append(dict(command=command, sources=sources))
         return valid, complete, error
 
@@ -154,6 +160,8 @@ def main():
                 raise RuntimeError("invalid_protocol")
             if value.get("id") == sequence:
                 if "error" in value:
+                    if method == "tools/call" and params.get("name") == "ocr_image":
+                        return None
                     raise RuntimeError("protocol_error")
                 return value["result"]
         raise RuntimeError("mcp_timeout")
@@ -161,12 +169,24 @@ def main():
     def call(name, arguments):
         started = time.monotonic()
         value = rpc("tools/call", dict(name=name, arguments=arguments))
+        if value is None and name == "ocr_image":
+            structured = dict(error=dict(code="protocol_error"))
+            check(structured, 1, name)
+            print(json.dumps(dict(tool=name, count=0, characters=0, complete=False,
+                                  error_code="protocol_error")))
+            return structured
         structured = value.get("structuredContent")
         if structured is None:
             structured = json.loads(value["content"][0]["text"])
         if json.loads(value["content"][0]["text"]) != structured:
             raise RuntimeError("envelope_mismatch")
-        check(structured, int(bool(value.get("isError"))), name)
+        valid, complete, error = check(structured, int(bool(value.get("isError"))), name)
+        if name == "ocr_image":
+            rows = structured["data"] if valid else []
+            print(json.dumps(dict(tool=name, count=len(rows),
+                                  characters=sum(len(row["text"]) for row in rows),
+                                  complete=complete, error_code=error)))
+            return structured
         print(json.dumps(dict(seconds=round(time.monotonic()-started, 3), tool=name, count=len(structured.get("data", [])),
                               complete=(structured.get("meta", {}) or {}).get("complete"),
                               error_code=(structured.get("error", {}) or {}).get("code"))))
@@ -192,6 +212,11 @@ def main():
             raise RuntimeError("tool_list_mismatch")
         for name, parameters in calls:
             call(name, parameters)
+        images = cli("image-attachments", ["attachments", args.chat, "--kind", "image", "-n", "5"])
+        if images.get("data"):
+            call("ocr_image", dict(chat=args.chat, message=images["data"][0]["attachment_id"]))
+        elif images.get("data") == [] and not images.get("error"):
+            print(json.dumps(dict(tool="ocr_image", status="skipped")))
         if installed:
             call("transcribe_voice", {"chat": args.chat,
                      "message": args.voice_message or "0"})

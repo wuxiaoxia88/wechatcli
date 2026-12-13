@@ -62,6 +62,9 @@ mod coverage_tests {
         let root = std::env::temp_dir().join(format!("wx-doctor-probe-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         let fixture = Fixture(root);
+        assert!(pending_check(&fixture.0).ok);
+        std::fs::write(fixture.0.join("pending_keys.json"), []).unwrap();
+        assert!(!pending_check(&fixture.0).ok);
         let database = |rel: &str, configured_key: &str| {
             let path = fixture.0.join(rel);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -125,9 +128,21 @@ pub fn cmd_doctor(json: bool, fix: bool, disk: bool) -> Result<()> {
         if !ok {
             anyhow::bail!("磁盘审计失败；移走白名单外文件，清理旧日志后重试 wx doctor --disk");
         }
+        let mut meta = wx_core::model::Meta::default();
+        if audit.items.contains_key("pending_keys.json") {
+            let message = "pending_keys.json 临时、应尽快迁移";
+            if !json {
+                eprintln!("{message}");
+            }
+            meta.warnings.push(wx_core::model::Warning {
+                code: "pending_keys".into(),
+                source: Some("pending_keys.json".into()),
+                message: message.into(),
+            });
+        }
         let response = wx_core::model::ListResponse {
             data: vec![audit],
-            meta: Default::default(),
+            meta,
             next_cursor: None,
         };
         super::output::print_value(
@@ -198,8 +213,20 @@ pub fn cmd_doctor(json: bool, fix: bool, disk: bool) -> Result<()> {
     Ok(())
 }
 
+fn pending_check(root: &Path) -> Check {
+    let ok = matches!(std::fs::symlink_metadata(root.join("pending_keys.json")),Err(e) if e.kind()==std::io::ErrorKind::NotFound);
+    let hint="运行一次 wx keychain authorize 完成迁移；若账号已变更，确认后删除 ~/.wechatcli/pending_keys.json";
+    Check {
+        name: "临时密钥文件".into(),
+        ok,
+        detail: if ok { "无残留".into() } else { hint.into() },
+        fix: (!ok).then(|| hint.into()),
+        missing_sources: vec![],
+    }
+}
+
 fn run_checks() -> Vec<Check> {
-    let mut out = Vec::new();
+    let mut out = vec![pending_check(&config::cli_dir())];
     let _ = wx_core::keystore::configure_interaction(false);
 
     let access = config::check_container();

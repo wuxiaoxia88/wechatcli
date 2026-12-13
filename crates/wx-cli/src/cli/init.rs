@@ -7,6 +7,35 @@ use crate::config;
 use crate::scanner::{self, KeyEntry, ScanOptions};
 
 pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
+    extract(force, hook_seconds, false)
+}
+
+pub fn import_stdin() -> Result<()> {
+    anyhow::ensure!(!wx_core::keystore::is_root(), "请以普通用户身份导入");
+    let path = find_or_create_config_path();
+    let db_dir = if path.try_exists()? {
+        config::load_config()?.db_dir
+    } else {
+        resolve_db_dir(&path)?
+    };
+    wx_core::keystore::import_stdin(&db_dir, std::io::stdin().lock())?;
+    if !path.try_exists()? {
+        let paths = wx_core::keystore::load_keys(&db_dir)?.into_keys().collect();
+        write_config(&path, &db_dir, &paths, &config::wechat_version())?;
+    }
+    Ok(())
+}
+
+pub fn extract(force: bool, hook_seconds: Option<u64>, emit: bool) -> Result<()> {
+    if emit {
+        anyhow::ensure!(wx_core::keystore::is_root(), "仅 root 可通过管道交接");
+        #[cfg(unix)]
+        {
+            use std::os::{fd::AsFd, unix::fs::FileTypeExt};
+            let stdout = std::fs::File::from(std::io::stdout().as_fd().try_clone_to_owned()?);
+            anyhow::ensure!(stdout.metadata()?.file_type().is_fifo(), "请使用管道交接");
+        }
+    }
     // 查找 config.json
     let config_path = find_or_create_config_path();
 
@@ -20,7 +49,9 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
     let extracted_as_root = wx_core::keystore::is_root();
     // Step 1: 解析 db_dir —— 已有有效配置时优先沿用，避免多账号下 auto-detect 切错库。
     let db_dir = resolve_db_dir(&config_path)?;
-    println!("数据目录: {}", db_dir.display());
+    if !emit {
+        println!("数据目录: {}", db_dir.display());
+    }
 
     // 读取已有密钥（验证仍有效的保留，避免 force 扫描不全时丢 key）
     let keys_file_path = config_path
@@ -29,7 +60,7 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
         .join("pending_keys.json");
     let existing_entries = load_existing_entries(&keys_file_path, &db_dir)?;
     if !existing_entries.is_empty() {
-        println!(
+        eprintln!(
             "已有 {} 个仍可解密的密钥，将与新扫描结果合并",
             existing_entries.len()
         );
@@ -44,7 +75,7 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
     }
 
     // Step 2: 扫描密钥
-    println!("扫描加密密钥…");
+    eprintln!("扫描加密密钥…");
     let mut opts = ScanOptions {
         known: &existing_entries,
         ..ScanOptions::default()
@@ -57,6 +88,13 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
     // scan 内部已合并 known；再 merge 一次保证兜底
     let entries = scanner::merge_key_entries(&scanned, &existing_entries);
 
+    if emit {
+        let keys = entries
+            .into_iter()
+            .map(|e| (e.db_name, e.enc_key))
+            .collect();
+        return wx_core::keystore::emit_pending(&db_dir, &keys, std::io::stdout().lock());
+    }
     if entries.is_empty() && known_paths.is_empty() {
         bail!(
             "没有任何候选 key 能解密所选数据目录中的数据库，已保留现有配置和 key 文件。\n\
@@ -227,7 +265,7 @@ fn resolve_db_dir(config_path: &Path) -> Result<PathBuf> {
             }
         }
     }
-    println!("检测微信数据目录...");
+    eprintln!("检测微信数据目录...");
     config::detect_db_dir_checked()
 }
 

@@ -66,7 +66,7 @@ if [ "$MODE" = "dry-run" ]; then
     echo "4. xattr -dr com.apple.quarantine <TMP_DIR>/WeChat.app"
     echo "5. codesign -d --entitlements - --xml $APP > <TMP_DIR>/ent.plist && codesign --force --deep --sign - --entitlements <TMP_DIR>/ent.plist <TMP_DIR>/WeChat.app   # 仅签临时副本并保留官方 entitlements（沙盒等），绝不签官方包"
     echo "6. open -n <TMP_DIR>/WeChat.app   # 必须经 LaunchServices 启动，直接执行二进制会崩溃"
-    echo "7. sudo \"$WX\" key extract --hook-seconds $HOOK_SECONDS     # 临时副本停在登录界面时启动；hook 就绪后再登录并浏览图片"
+    echo "7. sudo \"$WX\" key extract --hook-seconds $HOOK_SECONDS --emit-keys-stdout | \"$WX\" key import --stdin     # 临时副本停在登录界面时启动；hook 就绪后再登录并浏览图片"
     echo "8. trap 自动退出临时副本进程并 rm -rf <TMP_DIR>"
     echo "9. \"$WX\" keychain authorize && \"$WX\" daemon stop && \"$WX\" doctor --json   # 停掉缓存旧密钥的 daemon"
     echo "10. 正常重新打开官方 /Applications/WeChat.app（截图等功能完全不受影响）"
@@ -158,7 +158,12 @@ if [ -r /dev/tty ]; then
 fi
 
 echo "[temp-extract] 启动密钥提取（内存扫描 + LLDB 冷分片兜底）..."
-sudo "$WX" key extract --hook-seconds "$HOOK_SECONDS"
+if ! /bin/bash -o pipefail -c '
+    sudo "$1" key extract --hook-seconds "$2" --emit-keys-stdout | "$1" key import --stdin
+' wx-pipe "$WX" "$HOOK_SECONDS"; then
+    echo "[temp-extract] 密钥提取或导入失败。" >&2
+    exit 1
+fi
 
 echo "[temp-extract] 停止临时副本并迁入登录钥匙串..."
 if [ -n "$TEMP_PID" ]; then
