@@ -50,3 +50,11 @@ python3 scripts/acceptance.py "$WX" --chat "$CHAT" --group "$GROUP" --voice-mess
 确认未新增 pending_keys.json，分别用含图片和无图片的会话检查字数与 skipped。若发现旧文件，确认账号一致后执行 `"$WX" keychain authorize`，再复查 doctor。
 
 建议提交信息为 `Harden macOS key handoff and exercise image OCR in MCP acceptance`。
+
+## Claude 本机验收（2026-12-13）
+
+- 合并 A、B/C 后：fmt、clippy 通过；`cargo test` 288 通过、0 失败；三个脚本测试通过；已签名安装。
+- 修正：交接相关错误原为无类型 anyhow 错误，被 CLI 统一显示为 `internal: 查询失败`，看不出原因。改为 `invalid_argument` 类型错误并给出原因（账号不符、格式错误、需 sudo、标准输出必须是管道），文案不含密钥。
+- 真实钥匙串：`wx key import --stdin` 导入现有 22 个密钥，导入前后指纹一致；错误账号、非 JSON、非 root 输出均被拒绝；`~/.wechatcli/` 无 `pending_keys.json`。`sudo … --emit-keys-stdout` 端未在真实取钥中运行（需 sudo），待下次取钥时验证。
+- 真实数据验收 `scripts/acceptance.py`：CLI 25 行、MCP 12 次全部成功，`ocr_image` 首次真实调用成功，`failure_count=0`，`known_key_gaps=[]`，源文件零改动。
+- 新发现（未处理）：某会话最新一条 12 秒语音 `voice_decode_failed`，同会话较早语音与其他会话 10 条语音均正常。与 M14 无关，可能是 4.2.1 新语音格式，待单独排查。

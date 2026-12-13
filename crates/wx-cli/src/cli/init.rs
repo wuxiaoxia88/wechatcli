@@ -11,7 +11,9 @@ pub fn cmd_init(force: bool, hook_seconds: Option<u64>) -> Result<()> {
 }
 
 pub fn import_stdin() -> Result<()> {
-    anyhow::ensure!(!wx_core::keystore::is_root(), "请以普通用户身份导入");
+    if wx_core::keystore::is_root() {
+        return Err(wx_core::Error::new("invalid_argument", "请以普通用户身份导入").into());
+    }
     let path = find_or_create_config_path();
     let db_dir = if path.try_exists()? {
         config::load_config()?.db_dir
@@ -28,12 +30,24 @@ pub fn import_stdin() -> Result<()> {
 
 pub fn extract(force: bool, hook_seconds: Option<u64>, emit: bool) -> Result<()> {
     if emit {
-        anyhow::ensure!(wx_core::keystore::is_root(), "仅 root 可通过管道交接");
+        if !wx_core::keystore::is_root() {
+            return Err(wx_core::Error::new(
+                "invalid_argument",
+                "仅 root 可通过管道交接（请用 sudo 运行）",
+            )
+            .into());
+        }
         #[cfg(unix)]
         {
             use std::os::{fd::AsFd, unix::fs::FileTypeExt};
             let stdout = std::fs::File::from(std::io::stdout().as_fd().try_clone_to_owned()?);
-            anyhow::ensure!(stdout.metadata()?.file_type().is_fifo(), "请使用管道交接");
+            if !stdout.metadata()?.file_type().is_fifo() {
+                return Err(wx_core::Error::new(
+                    "invalid_argument",
+                    "标准输出必须是管道：sudo wx key extract --emit-keys-stdout | wx key import --stdin",
+                )
+                .into());
+            }
         }
     }
     // 查找 config.json

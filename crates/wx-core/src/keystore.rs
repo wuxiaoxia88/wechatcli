@@ -337,15 +337,24 @@ fn pending_value(db_dir: &Path, keys: &BTreeMap<String, String>) -> Result<serde
 
 const MAX_HANDOFF: u64 = 1024 * 1024;
 
+/// Typed so the CLI shows the reason; messages never contain key material.
+fn handoff_error(message: &str) -> anyhow::Error {
+    crate::Error::new("invalid_argument", message).into()
+}
+
 pub fn emit_pending(
     db_dir: &Path,
     keys: &BTreeMap<String, String>,
     mut out: impl std::io::Write,
 ) -> Result<()> {
-    anyhow::ensure!(!keys.is_empty(), "未获得可交接的密钥");
+    if !(!keys.is_empty()) {
+        return Err(handoff_error("未获得可交接的密钥"));
+    }
     let mut line = serde_json::to_vec(&pending_value(db_dir, keys)?)?;
     line.push(b'\n');
-    anyhow::ensure!(line.len() as u64 <= MAX_HANDOFF, "交接数据超过 1 MiB");
+    if !(line.len() as u64 <= MAX_HANDOFF) {
+        return Err(handoff_error("交接数据超过 1 MiB"));
+    }
     out.write_all(&line)?;
     out.flush()?;
     Ok(())
@@ -362,17 +371,22 @@ fn read_handoff(
     root: bool,
 ) -> Result<BTreeMap<String, String>> {
     use std::io::Read;
-    anyhow::ensure!(!root, "请以普通用户身份导入");
+    if !(!root) {
+        return Err(handoff_error("请以普通用户身份导入"));
+    }
     let mut bytes = Vec::new();
     input.take(MAX_HANDOFF + 1).read_to_end(&mut bytes)?;
-    anyhow::ensure!(bytes.len() as u64 <= MAX_HANDOFF, "交接数据超过 1 MiB");
+    if !(bytes.len() as u64 <= MAX_HANDOFF) {
+        return Err(handoff_error("交接数据超过 1 MiB"));
+    }
     let mut keys: BTreeMap<String, String> =
-        serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("交接数据格式错误"))?;
-    anyhow::ensure!(
-        keys.remove("_account") == Some(account_hash(db_dir)),
-        "交接账号与配置不符"
-    );
-    anyhow::ensure!(!keys.is_empty(), "交接数据缺少密钥");
+        serde_json::from_slice(&bytes).map_err(|_| handoff_error("交接数据格式错误"))?;
+    if !(keys.remove("_account") == Some(account_hash(db_dir))) {
+        return Err(handoff_error("交接账号与配置不符"));
+    }
+    if !(!keys.is_empty()) {
+        return Err(handoff_error("交接数据缺少密钥"));
+    }
     crate::config::validate_key_paths(&keys.keys().cloned().collect::<Vec<_>>())?;
     for (rel, key) in &keys {
         account(db_dir, rel)?;
