@@ -937,6 +937,83 @@ fn emit_diag(sink: &DiagSink, msg: &str) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetProcessState {
+    Running,
+    Stopped,
+    Exited,
+}
+
+fn is_ps_state_stopped(state: &str) -> bool {
+    state.trim().starts_with('T')
+}
+
+fn query_target_process_state_via_ps(pid: libc::pid_t) -> TargetProcessState {
+    let Ok(output) = Command::new("ps")
+        .args(["-o", "state=", "-p", &pid.to_string()])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return TargetProcessState::Exited;
+    };
+    if !output.status.success() {
+        return TargetProcessState::Exited;
+    }
+    let state = String::from_utf8_lossy(&output.stdout);
+    let state = state.trim();
+    if state.is_empty() || state.starts_with('Z') {
+        TargetProcessState::Exited
+    } else if is_ps_state_stopped(state) {
+        TargetProcessState::Stopped
+    } else {
+        TargetProcessState::Running
+    }
+}
+
+fn query_target_process_state(pid: libc::pid_t) -> TargetProcessState {
+    if pid <= 0 {
+        return TargetProcessState::Exited;
+    }
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let expected = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: proc_pidinfo writes at most `expected` bytes into `info` for PROC_PIDTBSDINFO.
+    let ret = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast::<libc::c_void>(),
+            expected,
+        )
+    };
+    if ret == expected {
+        if info.pbi_status == libc::SSTOP {
+            return TargetProcessState::Stopped;
+        }
+        if info.pbi_status == libc::SZOMB {
+            return TargetProcessState::Exited;
+        }
+        return TargetProcessState::Running;
+    }
+    if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+        return TargetProcessState::Exited;
+    }
+    query_target_process_state_via_ps(pid)
+}
+
+/// 看门狗强杀或 lldb 异常退出后的兜底：若目标进程仍停在暂停（T）状态，发送 SIGCONT 恢复。
+/// 目标进程已退出或非暂停状态时直接忽略。
+fn resume_stopped_target_if_needed(pid: libc::pid_t) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    if query_target_process_state(pid) != TargetProcessState::Stopped {
+        return false;
+    }
+    // SAFETY: sending SIGCONT to a verified stopped target pid (> 1) so it is not left in T state.
+    unsafe { libc::kill(pid, libc::SIGCONT) == 0 }
+}
+
 fn terminate_lldb_gracefully(
     child: &mut std::process::Child,
     term_grace: Duration,
@@ -985,9 +1062,7 @@ fn run_lldb_hook_with(
             "-o",
             &format!("script exec({script})"),
             "-o",
-            "process continue",
-            "-o",
-            "script _wx_finish()",
+            "script _wx_run()",
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1116,6 +1191,12 @@ fn run_lldb_hook_with(
     let (final_stage, attached, ready, detach_done, attach_cat) = snapshot;
 
     if let Some((stage, _)) = killed_stage {
+        let resumed_target = resume_stopped_target_if_needed(pid);
+        let resume_note = if resumed_target {
+            "，已恢复被暂停的进程"
+        } else {
+            ""
+        };
         if !attached && stage == HookStage::Attaching {
             let cat = attach_cat.unwrap_or("附加或初始化超时");
             emit_diag(&diag, &format!("[hook] 附加失败（原因类别：{cat}）"));
@@ -1123,16 +1204,20 @@ fn run_lldb_hook_with(
         emit_diag(
             &diag,
             &format!(
-                "[hook] 退出原因：看门狗超时强杀（卡在阶段：{}，{status}）",
+                "[hook] 退出原因：看门狗超时强杀（卡在阶段：{}，{status}{resume_note}）",
                 stage.label()
             ),
         );
         if keys.is_empty() {
             match stage {
-                HookStage::Attaching => bail!("lldb 附加/就绪超时（未收到就绪信号）"),
-                HookStage::Running => bail!("lldb 运行阶段超时被强杀（卡在运行中）"),
+                HookStage::Attaching => {
+                    bail!("lldb 附加/就绪超时（未收到就绪信号{resume_note}）")
+                }
+                HookStage::Running => {
+                    bail!("lldb 运行阶段超时被强杀（卡在运行中{resume_note}）")
+                }
                 HookStage::Detaching | HookStage::Detached => {
-                    bail!("lldb detach 超时被强杀（卡在 detach 中）")
+                    bail!("lldb detach 超时被强杀（卡在 detach 中{resume_note}）")
                 }
             }
         }
@@ -1156,18 +1241,32 @@ fn run_lldb_hook_with(
         } else if !ready {
             emit_diag(&diag, &format!("[hook] 退出原因：未就绪即退出（{status}）"));
         } else {
+            let resumed_target = resume_stopped_target_if_needed(pid);
+            let resume_note = if resumed_target {
+                "，已恢复被暂停的进程"
+            } else {
+                ""
+            };
             emit_diag(
                 &diag,
-                &format!("[hook] 退出原因：进程提前结束（未收到 detach 完成，{status}）"),
+                &format!(
+                    "[hook] 退出原因：进程提前结束（未收到 detach 完成，{status}{resume_note}）"
+                ),
             );
         }
         return Ok(keys);
     }
 
+    let resumed_target = resume_stopped_target_if_needed(pid);
+    let resume_note = if resumed_target {
+        "，已恢复被暂停的进程"
+    } else {
+        ""
+    };
     emit_diag(
         &diag,
         &format!(
-            "[hook] 退出原因：lldb 异常退出（{status}，最后阶段：{}）",
+            "[hook] 退出原因：lldb 异常退出（{status}，最后阶段：{}{resume_note}）",
             final_stage.label()
         ),
     );
@@ -1382,6 +1481,8 @@ import time
 
 SECONDS = {seconds}
 HEARTBEAT_INTERVAL = 10
+STOP_WAIT_TIMEOUT = 5.0
+STOP_RETRY_INTERVAL = 0.25
 CC_KEY_SYMBOLS = [{cc_list}]
 COUNT_ONLY_SYMBOLS = [{probe_list}]
 
@@ -1391,15 +1492,12 @@ probe_counts = dict()
 resolved_symbols = set()
 _bp_names = dict()
 _lock = threading.Lock()
-_detach_lock = threading.Lock()
-_stop_monitor = threading.Event()
-_main_finish_started = threading.Event()
 
 _debugger = None
 _target = None
 _process = None
 _attached = False
-_want_detach = False
+_expired = False
 _summary_emitted = False
 _detach_started = False
 _detached = False
@@ -1431,6 +1529,8 @@ def _record_cc(sym, is_len32):
             pair[1] += 1
 
 def on_cc(frame, bp_loc, _dict):
+    if _expired:
+        return False
     try:
         sym = _bp_names.get(bp_loc.GetBreakpoint().GetID(), "unknown")
         process = frame.GetThread().GetProcess()
@@ -1457,6 +1557,8 @@ def on_cc(frame, bp_loc, _dict):
     return False
 
 def on_count(frame, bp_loc, _dict):
+    if _expired:
+        return False
     try:
         sym = _bp_names.get(bp_loc.GetBreakpoint().GetID(), "unknown")
         with _lock:
@@ -1478,12 +1580,28 @@ def _format_hits(include_resolved_zeros):
                 parts.append(name + ":" + str(cnt))
     return ",".join(parts) if parts else "none"
 
+def _emit_heartbeat(now, deadline):
+    elapsed = int(max(0.0, now - _start_ts))
+    remaining = int(max(0.0, deadline - now))
+    with _lock:
+        nkeys = len(captured)
+    print(
+        "[wx-cli hook] heartbeat elapsed="
+        + str(elapsed)
+        + " remaining="
+        + str(remaining)
+        + " keys="
+        + str(nkeys)
+        + " hits="
+        + _format_hits(False),
+        flush=True,
+    )
+
 def _emit_summary():
     global _summary_emitted
-    with _detach_lock:
-        if _summary_emitted:
-            return
-        _summary_emitted = True
+    if _summary_emitted:
+        return
+    _summary_emitted = True
     elapsed = int(max(0.0, time.monotonic() - _start_ts)) if _start_ts > 0.0 else 0
     with _lock:
         nkeys = len(captured)
@@ -1499,30 +1617,109 @@ def _emit_summary():
 
 def _emit_detach_start():
     global _detach_started
-    with _detach_lock:
-        if _detach_started:
-            return
-        _detach_started = True
+    if _detach_started:
+        return
+    _detach_started = True
     print("[wx-cli hook] detach start", flush=True)
 
-def _do_detach():
-    global _detached
-    with _detach_lock:
-        if _detached:
-            return
-        _detached = True
+def _is_breakpoint_stop(process):
     try:
-        if _target is not None and _target.IsValid():
-            _target.DeleteAllBreakpoints()
+        n = process.GetNumThreads()
+        for i in range(n):
+            th = process.GetThreadAtIndex(i)
+            if th is not None and th.IsValid() and th.GetStopReason() == lldb.eStopReasonBreakpoint:
+                return True
+    except Exception:
+        pass
+    return False
+
+def _handle_process_event(event):
+    if hasattr(lldb.SBProcess, "EventIsProcessEvent") and not lldb.SBProcess.EventIsProcessEvent(event):
+        return False
+    state = lldb.SBProcess.GetStateFromEvent(event)
+    if state in (lldb.eStateExited, lldb.eStateCrashed):
+        print("[wx-cli hook] err target process ended early state=" + str(state), flush=True)
+        return True
+    if state == lldb.eStateDetached:
+        return True
+    if state == lldb.eStateStopped:
+        restarted = False
+        if hasattr(lldb.SBProcess, "GetRestartedFromEvent"):
+            restarted = bool(lldb.SBProcess.GetRestartedFromEvent(event))
+        if restarted:
+            return False
+        if _process.GetState() == lldb.eStateStopped:
+            if _is_breakpoint_stop(_process):
+                _process.Continue()
+                return False
+            print("[wx-cli hook] err process stopped early before timer expired", flush=True)
+            return True
+    return False
+
+def _wait_stopped(listener, timeout_s):
+    if _process is None or not _process.IsValid():
+        return True
+    state = _process.GetState()
+    if state in (lldb.eStateStopped, lldb.eStateDetached, lldb.eStateExited, lldb.eStateInvalid):
+        return True
+    stop_deadline = time.monotonic() + timeout_s
+    next_retry = 0.0
+    ev = lldb.SBEvent()
+    while True:
+        now = time.monotonic()
+        if now >= next_retry:
+            try:
+                _process.Stop()
+            except Exception as e:
+                print("[wx-cli hook] detach err stop failed: " + str(e), flush=True)
+            next_retry = time.monotonic() + STOP_RETRY_INTERVAL
+        if listener is not None:
+            while listener.WaitForEvent(0, ev):
+                if hasattr(lldb.SBProcess, "EventIsProcessEvent") and not lldb.SBProcess.EventIsProcessEvent(ev):
+                    continue
+                ev_state = lldb.SBProcess.GetStateFromEvent(ev)
+                if ev_state in (lldb.eStateDetached, lldb.eStateExited, lldb.eStateInvalid):
+                    return True
+                if ev_state == lldb.eStateStopped:
+                    restarted = False
+                    if hasattr(lldb.SBProcess, "GetRestartedFromEvent"):
+                        restarted = bool(lldb.SBProcess.GetRestartedFromEvent(ev))
+                    if not restarted and _process.GetState() == lldb.eStateStopped:
+                        return True
+        state = _process.GetState()
+        if state in (lldb.eStateStopped, lldb.eStateDetached, lldb.eStateExited, lldb.eStateInvalid):
+            return True
+        now = time.monotonic()
+        if now >= stop_deadline:
+            return False
+        time.sleep(min(0.05, stop_deadline - now))
+
+def _do_detach(listener):
+    global _detached
+    if _detached:
+        return
+    _detached = True
+    try:
         if _process is None or not _process.IsValid():
+            if _target is not None and _target.IsValid():
+                _target.DeleteAllBreakpoints()
             print("[wx-cli hook] detach done", flush=True)
             return
         state = _process.GetState()
         if state in (lldb.eStateDetached, lldb.eStateExited, lldb.eStateInvalid):
+            if _target is not None and _target.IsValid():
+                _target.DeleteAllBreakpoints()
             print("[wx-cli hook] detach done", flush=True)
             return
-        if state == lldb.eStateRunning:
-            _process.Stop()
+        stopped = _wait_stopped(listener, STOP_WAIT_TIMEOUT)
+        if not stopped:
+            print("[wx-cli hook] detach err process did not stop within timeout", flush=True)
+        if _target is not None and _target.IsValid():
+            _target.DeleteAllBreakpoints()
+        state = _process.GetState()
+        if state in (lldb.eStateDetached, lldb.eStateExited, lldb.eStateInvalid):
+            print("[wx-cli hook] detach done", flush=True)
+            return
         err = _process.Detach(False)
         if err.Success():
             print("[wx-cli hook] detach done", flush=True)
@@ -1539,70 +1736,68 @@ def _do_detach():
         except Exception:
             pass
 
-def _monitor():
-    global _want_detach
-    if SECONDS == 0 and _process is not None and _process.IsValid():
-        wait_run_end = time.monotonic() + 0.5
-        while not _stop_monitor.is_set() and time.monotonic() < wait_run_end:
-            if _process.GetState() == lldb.eStateRunning:
-                break
-            _stop_monitor.wait(0.05)
-    deadline = _start_ts + SECONDS
-    next_hb = _start_ts + HEARTBEAT_INTERVAL
-    while not _stop_monitor.is_set():
-        now = time.monotonic()
-        if now >= deadline:
-            break
-        wait_s = min(0.5, deadline - now)
-        if _stop_monitor.wait(wait_s):
-            return
-        now = time.monotonic()
-        if now >= next_hb and now < deadline:
-            elapsed = int(max(0.0, now - _start_ts))
-            remaining = int(max(0.0, deadline - now))
-            with _lock:
-                nkeys = len(captured)
-            print(
-                "[wx-cli hook] heartbeat elapsed="
-                + str(elapsed)
-                + " remaining="
-                + str(remaining)
-                + " keys="
-                + str(nkeys)
-                + " hits="
-                + _format_hits(False),
-                flush=True,
-            )
-            next_hb += HEARTBEAT_INTERVAL
-    if _stop_monitor.is_set():
+def _wx_run():
+    global _expired, _start_ts
+    if not _attached or _process is None or not _process.IsValid() or _debugger is None:
         return
-    _want_detach = True
-    _emit_summary()
-    _emit_detach_start()
+    listener = None
+    broadcaster = None
     try:
-        if _process is not None and _process.IsValid():
-            # Interrupt the synchronous process continue so the main thread enters _wx_finish.
-            _process.SendAsyncInterrupt()
+        _debugger.SetAsync(True)
+        listener = lldb.SBListener("wx_hook")
+        broadcaster = _process.GetBroadcaster()
+        broadcaster.AddListener(listener, lldb.SBProcess.eBroadcastBitStateChanged)
+        _start_ts = time.monotonic()
+        continue_ok = True
+        if SECONDS > 0 and _process.GetState() == lldb.eStateStopped:
+            err = _process.Continue()
+            if err is not None and hasattr(err, "Fail") and err.Fail():
+                msg = err.GetCString() if hasattr(err, "GetCString") else str(err)
+                print("[wx-cli hook] err continue failed: " + str(msg or "unknown"), flush=True)
+                continue_ok = False
+        deadline = _start_ts + SECONDS
+        next_hb = _start_ts + HEARTBEAT_INTERVAL
+        event = lldb.SBEvent()
+        while continue_ok:
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            if now >= next_hb:
+                _emit_heartbeat(now, deadline)
+                while next_hb <= now:
+                    next_hb += HEARTBEAT_INTERVAL
+            remaining = deadline - now
+            if remaining >= 1.0:
+                got = listener.WaitForEvent(1, event)
+            else:
+                got = listener.WaitForEvent(0, event)
+                if not got:
+                    time.sleep(min(0.05, remaining))
+            if not got:
+                state = _process.GetState()
+                if state in (lldb.eStateExited, lldb.eStateCrashed, lldb.eStateDetached):
+                    if state in (lldb.eStateExited, lldb.eStateCrashed):
+                        print("[wx-cli hook] err target process ended early state=" + str(state), flush=True)
+                    break
+                continue
+            if _handle_process_event(event):
+                break
     except Exception as e:
-        print("[wx-cli hook] detach err " + str(e), flush=True)
-    # Fallback: if the main thread did not enter _wx_finish within 3s, detach directly via SBProcess.
-    if not _main_finish_started.wait(3.0):
-        _do_detach()
-
-def _wx_finish():
-    _main_finish_started.set()
-    _stop_monitor.set()
-    if not _attached:
-        return
-    if not _want_detach and _process is not None and _process.IsValid():
-        state = _process.GetState()
-        if state == lldb.eStateStopped:
-            print("[wx-cli hook] err process stopped early before timer expired", flush=True)
-        elif state in (lldb.eStateExited, lldb.eStateCrashed):
-            print("[wx-cli hook] err target process ended early state=" + str(state), flush=True)
-    _emit_summary()
-    _emit_detach_start()
-    _do_detach()
+        print("[wx-cli hook] err " + str(e), flush=True)
+    finally:
+        _expired = True
+        _emit_summary()
+        _emit_detach_start()
+        _do_detach(listener)
+        if broadcaster is not None and listener is not None:
+            try:
+                broadcaster.RemoveListener(listener, lldb.SBProcess.eBroadcastBitStateChanged)
+            except Exception:
+                pass
+        try:
+            _debugger.SetAsync(False)
+        except Exception:
+            pass
 
 def _bind_callback(bp, fn_name, sym):
     try:
@@ -1653,8 +1848,6 @@ def __lldb_init_module(debugger, _internal_dict):
         print("[wx-cli hook] " + name + " locs=" + str(n), flush=True)
     _start_ts = time.monotonic()
     print("[wx-cli hook] ready", flush=True)
-    t = threading.Thread(target=_monitor, daemon=True)
-    t.start()
 
 __lldb_init_module(lldb.debugger, dict())
 "#
@@ -2147,9 +2340,17 @@ exit 1
         assert!(!script.contains('`'));
         assert!(script.contains("_bind_callback(bp, \"on_cc\", name)"));
         assert!(script.contains("_bind_callback(bp, \"on_count\", name)"));
-        // Replaced unsafe background HandleCommand("process detach")
+        // Replaced unsafe background HandleCommand and cross-thread SendAsyncInterrupt + _monitor
         assert!(!script.contains("HandleCommand(\"process detach\")"));
-        assert!(script.contains("SendAsyncInterrupt()"));
+        assert!(!script.contains("SendAsyncInterrupt"));
+        assert!(!script.contains("threading.Thread"));
+        assert!(!script.contains("_wx_finish"));
+        // Single-threaded async event loop invariants
+        assert!(script.contains("SetAsync(True)"));
+        assert!(script.contains("SBListener("));
+        assert!(script.contains("def _wx_run():"));
+        assert!(script.contains("_process.Stop()"));
+        assert!(script.contains("DeleteAllBreakpoints()"));
         assert!(script.contains("Detach(False)"));
         // All 4 original symbols + 8 count-only symbols present
         for sym in CC_KEY_SYMBOLS.iter().chain(COUNT_ONLY_SYMBOLS.iter()) {
@@ -2157,12 +2358,204 @@ exit 1
         }
         // Exactly one ReadMemory site (the original _try_read for key_len == 32)
         assert_eq!(script.matches("ReadMemory").count(), 1);
-        // Count-only callback must not access registers or memory
+        // Expiry gate at the top of on_cc (before register/memory reads)
+        let on_cc_start = script.find("def on_cc(").unwrap();
+        let on_cc_end = script[on_cc_start..].find("\ndef ").unwrap() + on_cc_start;
+        let on_cc_body = &script[on_cc_start..on_cc_end];
+        let expired_idx = on_cc_body
+            .find("if _expired:\n        return False")
+            .unwrap();
+        let reg_idx = on_cc_body.find("FindRegister").unwrap();
+        assert!(
+            expired_idx < reg_idx,
+            "on_cc must short-circuit on _expired before touching registers"
+        );
+        // Count-only callback must short-circuit on _expired and must not access registers or memory
         let on_count_start = script.find("def on_count(").unwrap();
         let on_count_end = script[on_count_start..].find("\ndef ").unwrap() + on_count_start;
         let on_count_body = &script[on_count_start..on_count_end];
+        assert!(on_count_body.contains("if _expired:\n        return False"));
         assert!(!on_count_body.contains("ReadMemory"));
         assert!(!on_count_body.contains("FindRegister"));
+    }
+
+    #[test]
+    fn hook_lldb_args_use_single_thread_wx_run() {
+        let (root, program) = make_fake_lldb(
+            "args-check",
+            r#"#!/bin/sh
+found_exec=0
+found_run=0
+for arg in "$@"; do
+  case "$arg" in
+    "process continue"|*"_wx_finish"*)
+      printf 'error: unexpected legacy arg %s\n' "$arg" >&2
+      exit 7
+      ;;
+    "script exec("*)
+      found_exec=1
+      ;;
+    "script _wx_run()")
+      found_run=1
+      ;;
+  esac
+done
+if [ "$found_exec" -ne 1 ] || [ "$found_run" -ne 1 ]; then
+  printf 'error: missing expected script args\n' >&2
+  exit 8
+fi
+printf '[wx-cli hook] attached\n'
+printf '[wx-cli hook] CCCryptorCreate locs=1\n'
+printf '[wx-cli hook] ready\n'
+printf '[wx-cli hook] summary elapsed=1 keys=0 hits=CCCryptorCreate:0/0\n'
+printf '[wx-cli hook] detach start\n'
+printf '[wx-cli hook] detach done\n'
+"#,
+        );
+        let (diag, buf) = make_test_diag();
+        let keys = run_lldb_hook_with(&program, 1, 1, HookTimeouts::default(), diag).unwrap();
+        assert!(keys.is_empty());
+        let out = take_diag_string(&buf);
+        assert!(out.contains("退出原因：正常结束（detach 完成"), "{out}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hook_ps_state_stopped_parsing_and_guards() {
+        assert!(is_ps_state_stopped("T"));
+        assert!(is_ps_state_stopped("T+"));
+        assert!(is_ps_state_stopped("Ts"));
+        assert!(is_ps_state_stopped(" TX "));
+        assert!(!is_ps_state_stopped("S"));
+        assert!(!is_ps_state_stopped("Ss"));
+        assert!(!is_ps_state_stopped("R"));
+        assert!(!is_ps_state_stopped("R+"));
+        assert!(!is_ps_state_stopped("Z"));
+        assert!(!is_ps_state_stopped(""));
+        assert!(!resume_stopped_target_if_needed(0));
+        assert!(!resume_stopped_target_if_needed(1));
+        assert!(!resume_stopped_target_if_needed(-1));
+    }
+
+    #[test]
+    fn hook_watchdog_resumes_stopped_target_and_ignores_exited() {
+        struct ChildGuard(Option<std::process::Child>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut c) = self.0.take() {
+                    let pid = c.id() as libc::pid_t;
+                    unsafe {
+                        libc::kill(pid, libc::SIGCONT);
+                    }
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+
+        // 1. Stopped target process (T state) must receive SIGCONT after watchdog kills lldb.
+        let child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let target_pid = child.id() as libc::pid_t;
+        let mut guard = ChildGuard(Some(child));
+
+        unsafe {
+            assert_eq!(libc::kill(target_pid, libc::SIGSTOP), 0);
+        }
+        let stop_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < stop_deadline {
+            if query_target_process_state(target_pid) == TargetProcessState::Stopped {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            query_target_process_state(target_pid),
+            TargetProcessState::Stopped,
+            "test target should enter T state after SIGSTOP"
+        );
+
+        let (root, program) = make_fake_lldb(
+            "watchdog-resume",
+            r#"#!/bin/sh
+trap '' TERM
+printf '[wx-cli hook] attached\n'
+printf '[wx-cli hook] CCCryptorCreate locs=1\n'
+printf '[wx-cli hook] ready\n'
+printf '[wx-cli hook] summary elapsed=1 keys=0 hits=CCCryptorCreate:0/0\n'
+printf '[wx-cli hook] detach start\n'
+i=0
+while [ $i -lt 30 ]; do
+  /bin/sleep 0.1
+  i=$((i + 1))
+done
+"#,
+        );
+        let (diag, buf) = make_test_diag();
+        let timeouts = HookTimeouts {
+            attach_ready: Duration::from_secs(2),
+            run_grace: Duration::from_secs(2),
+            detach: Duration::from_millis(150),
+            term_grace: Duration::from_millis(50),
+        };
+        let err = run_lldb_hook_with(&program, target_pid, 1, timeouts, diag)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("detach 超时"), "got err: {err}");
+        assert!(err.contains("已恢复被暂停的进程"), "got err: {err}");
+
+        let out = take_diag_string(&buf);
+        assert!(out.contains("看门狗超时强杀"), "{out}");
+        assert!(out.contains("已恢复被暂停的进程"), "{out}");
+
+        let resume_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < resume_deadline {
+            if query_target_process_state(target_pid) == TargetProcessState::Running {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            query_target_process_state(target_pid),
+            TargetProcessState::Running,
+            "target must not remain in T state"
+        );
+        assert!(
+            guard.0.as_mut().unwrap().try_wait().unwrap().is_none(),
+            "target should still be alive"
+        );
+        drop(guard);
+        std::fs::remove_dir_all(root).unwrap();
+
+        // 2. Exited target process must be ignored without claiming recovery.
+        let mut short_child = Command::new("/usr/bin/true").spawn().unwrap();
+        let dead_pid = short_child.id() as libc::pid_t;
+        let _ = short_child.wait();
+        let (root2, program2) = make_fake_lldb(
+            "watchdog-dead-target",
+            r#"#!/bin/sh
+exec /bin/sleep 5
+"#,
+        );
+        let (diag2, buf2) = make_test_diag();
+        let timeouts2 = HookTimeouts {
+            attach_ready: Duration::from_millis(150),
+            run_grace: Duration::from_millis(150),
+            detach: Duration::from_millis(150),
+            term_grace: Duration::from_millis(50),
+        };
+        let err2 = run_lldb_hook_with(&program2, dead_pid, 1, timeouts2, diag2)
+            .unwrap_err()
+            .to_string();
+        assert!(!err2.contains("已恢复被暂停的进程"), "got err: {err2}");
+        let out2 = take_diag_string(&buf2);
+        assert!(!out2.contains("已恢复被暂停的进程"), "{out2}");
+        std::fs::remove_dir_all(root2).unwrap();
     }
 
     #[test]
@@ -2182,6 +2575,12 @@ class SBError:
 
 class SBStructuredData:
     pass
+
+class SBEvent:
+    def __init__(self):
+        self.state = None
+        self.restarted = False
+        self.is_process = True
 
 class FakeReg:
     def __init__(self, val): self._v = val
@@ -2214,49 +2613,112 @@ class FakeFrame:
         return types.SimpleNamespace(GetProcess=lambda: p)
     def FindRegister(self, name):
         if self._forbid:
-            raise AssertionError("count-only callback must not read registers")
+            raise AssertionError("callback must not read registers here")
         return FakeReg(self._regs.get(name, 0))
 
+class FakeBroadcaster:
+    def __init__(self):
+        self.listeners = []
+    def AddListener(self, listener, mask):
+        self.listeners.append(listener)
+        return mask
+    def RemoveListener(self, listener, mask):
+        if listener in self.listeners:
+            self.listeners.remove(listener)
+        return True
+    def push(self, state, restarted=False):
+        for l in self.listeners:
+            l.queue.append((state, restarted))
+
+class FakeClock:
+    def __init__(self):
+        self.t = 100.0
+    def monotonic(self):
+        return self.t
+    def sleep(self, dt):
+        self.t += max(0.0, dt)
+
+class FakeListener:
+    def __init__(self, name, clock, step_on_wait=10.5):
+        self.name = name
+        self.clock = clock
+        self.step_on_wait = step_on_wait
+        self.queue = []
+    def WaitForEvent(self, timeout_s, ev):
+        assert isinstance(timeout_s, int), "WaitForEvent timeout must be int uint32_t"
+        if self.queue:
+            st, restarted = self.queue.pop(0)
+            ev.state = st
+            ev.restarted = restarted
+            ev.is_process = True
+            return True
+        if timeout_s > 0:
+            self.clock.t += self.step_on_wait
+        return False
+
 class FakeProcess:
-    def __init__(self, target, detach_ok=True):
+    eBroadcastBitStateChanged = 1
+    def __init__(self, target, detach_ok=True, stop_succeed_on=1):
         self._t = target
         self._state = 5  # eStateStopped
         self.detach_ok = detach_ok
+        self.stop_succeed_on = stop_succeed_on
+        self.stop_calls = 0
         self.continued = 0
         self.detached = 0
         self.reads = 0
+        self.broadcaster = FakeBroadcaster()
+        self.actions = target.actions
         self._syn_key = bytes([0x12] * 32)
     def IsValid(self): return True
     def GetProcessID(self): return 42
     def GetTarget(self): return self._t
     def GetState(self): return self._state
+    def GetBroadcaster(self): return self.broadcaster
+    def GetNumThreads(self): return 0
     def ReadMemory(self, ptr, size, err):
         self.reads += 1
         assert size == 32
         return self._syn_key
     def Stop(self):
-        self._state = 5
-        return SBError(True)
+        self.stop_calls += 1
+        self.actions.append("stop")
+        if self.stop_calls >= self.stop_succeed_on:
+            self._state = 5
+            self.broadcaster.push(5, False)
+            return SBError(True)
+        return SBError(False, "transient busy")
     def Continue(self):
         self.continued += 1
+        self.actions.append("continue")
         self._state = 6
+        self.broadcaster.push(6, False)
         return SBError(True)
-    def SendAsyncInterrupt(self):
-        self._state = 5
     def Detach(self, keep_stopped=False):
         assert keep_stopped is False
         self.detached += 1
+        self.actions.append("detach")
         if self.detach_ok:
             self._state = 9
             return SBError(True)
         return SBError(False, "synthetic detach error")
+    @staticmethod
+    def EventIsProcessEvent(ev):
+        return getattr(ev, "is_process", True)
+    @staticmethod
+    def GetStateFromEvent(ev):
+        return ev.state
+    @staticmethod
+    def GetRestartedFromEvent(ev):
+        return getattr(ev, "restarted", False)
 
 class FakeTarget:
-    def __init__(self, detach_ok=True):
+    def __init__(self, detach_ok=True, stop_succeed_on=1):
         self._next_id = 1
         self.bps = dict()
         self.deleted = 0
-        self._p = FakeProcess(self, detach_ok=detach_ok)
+        self.actions = []
+        self._p = FakeProcess(self, detach_ok=detach_ok, stop_succeed_on=stop_succeed_on)
     def IsValid(self): return True
     def GetProcess(self): return self._p
     def GetTriple(self): return "arm64-apple-macosx"
@@ -2268,13 +2730,18 @@ class FakeTarget:
         return bp
     def DeleteAllBreakpoints(self):
         self.deleted += 1
+        self.actions.append("delete_bps")
         return True
 
-def run_case(detach_ok):
-    target = FakeTarget(detach_ok=detach_ok)
+def run_case(detach_ok=True, stop_succeed_on=1, early_exit=False):
+    clock = FakeClock()
+    target = FakeTarget(detach_ok=detach_ok, stop_succeed_on=stop_succeed_on)
     mod = types.ModuleType("lldb")
     mod.SBError = SBError
     mod.SBStructuredData = SBStructuredData
+    mod.SBEvent = SBEvent
+    mod.SBProcess = FakeProcess
+    mod.SBListener = lambda name: FakeListener(name, clock)
     mod.LLDB_INVALID_PROCESS_ID = 0
     mod.eStateInvalid = 0
     mod.eStateStopped = 5
@@ -2282,7 +2749,13 @@ def run_case(detach_ok):
     mod.eStateCrashed = 8
     mod.eStateDetached = 9
     mod.eStateExited = 10
-    mod.debugger = types.SimpleNamespace(GetSelectedTarget=lambda: target)
+    mod.eStopReasonBreakpoint = 3
+    def set_async(v):
+        target.actions.append("async:" + str(bool(v)))
+    mod.debugger = types.SimpleNamespace(
+        GetSelectedTarget=lambda: target,
+        SetAsync=set_async,
+    )
     sys.modules["lldb"] = mod
     ns = dict()
     buf = io.StringIO()
@@ -2290,45 +2763,85 @@ def run_case(detach_ok):
     sys.stdout = buf
     try:
         exec({script_json}, ns)
+        ns["time"] = types.SimpleNamespace(monotonic=clock.monotonic, sleep=clock.sleep)
         p = target.GetProcess()
-        # Hit CCCryptorCreate with keyLength=32 and keyLength=16
         bp_cc = target.bps["CCCryptorCreate"]
         assert bp_cc.cb == "on_cc"
         ns["on_cc"](FakeFrame(p, {{"x3": 0x1000, "x4": 32, "x5": 0, "x6": 0}}), FakeBpLoc(bp_cc), {{}})
         ns["on_cc"](FakeFrame(p, {{"x3": 0x1000, "x4": 16, "x5": 0, "x6": 0}}), FakeBpLoc(bp_cc), {{}})
-        # Hit CCCryptorCreateWithMode with keyLength=32 on x6
         bp_mode = target.bps["CCCryptorCreateWithMode"]
         assert bp_mode.cb == "on_cc"
         ns["on_cc"](FakeFrame(p, {{"x3": 0, "x4": 0, "x5": 0x2000, "x6": 32}}), FakeBpLoc(bp_mode), {{}})
-        # Hit count-only CCHmac twice: must NOT touch registers or memory
         reads_before = p.reads
         bp_hmac = target.bps["CCHmac"]
         assert bp_hmac.cb == "on_count"
         ns["on_count"](FakeFrame(p, {{}}, forbid_regs=True), FakeBpLoc(bp_hmac), {{}})
         ns["on_count"](FakeFrame(p, {{}}, forbid_regs=True), FakeBpLoc(bp_hmac), {{}})
         assert p.reads == reads_before
-        ns["_wx_finish"]()
+        if early_exit:
+            orig_cont = p.Continue
+            def cont_then_exit():
+                r = orig_cont()
+                p._state = 10
+                p.broadcaster.push(10, False)
+                return r
+            p.Continue = cont_then_exit
+        else:
+            orig_cont = p.Continue
+            def cont_with_restarted():
+                r = orig_cont()
+                p.broadcaster.push(5, True)
+                return r
+            p.Continue = cont_with_restarted
+        ns["_wx_run"]()
+        # Expiry gate check: after expiry, callbacks must immediately return False without reading or counting.
+        assert ns["_expired"] is True
+        reads_after = p.reads
+        cc_before = dict((k, list(v)) for k, v in ns["cc_counts"].items())
+        probe_before = dict(ns["probe_counts"])
+        assert ns["on_cc"](FakeFrame(p, {{}}, forbid_regs=True), FakeBpLoc(bp_cc), {{}}) is False
+        assert ns["on_count"](FakeFrame(p, {{}}, forbid_regs=True), FakeBpLoc(bp_hmac), {{}}) is False
+        assert p.reads == reads_after
+        assert ns["cc_counts"] == cc_before
+        assert ns["probe_counts"] == probe_before
     finally:
         sys.stdout = old_stdout
     return buf.getvalue(), target
 
-out_ok, t_ok = run_case(detach_ok=True)
+# Case 1: Normal run with heartbeats, restarted breakpoint events, stop -> delete_bps -> detach
+out_ok, t_ok = run_case(detach_ok=True, stop_succeed_on=1)
 assert "[wx-cli hook] attached" in out_ok, out_ok
 assert "[wx-cli hook] ready" in out_ok, out_ok
 assert "[wx-cli hook] key " + ("12" * 32) in out_ok, out_ok
+assert "[wx-cli hook] heartbeat elapsed=10" in out_ok, out_ok
 assert "CCCryptorCreate:1/1" in out_ok, out_ok
 assert "CCCryptorCreateWithMode:1/0" in out_ok, out_ok
 assert "CCHmac:2" in out_ok, out_ok
 assert "[wx-cli hook] detach start" in out_ok, out_ok
 assert "[wx-cli hook] detach done" in out_ok, out_ok
+assert t_ok.actions == ["async:True", "continue", "stop", "delete_bps", "detach", "async:False"], t_ok.actions
 assert t_ok.deleted == 1
 assert t_ok.GetProcess().detached == 1
-assert t_ok.GetProcess().continued == 0
+assert t_ok.GetProcess().continued == 1
 
-out_fail, t_fail = run_case(detach_ok=False)
+# Case 2: Stop requires retries before reaching eStateStopped
+out_retry, t_retry = run_case(detach_ok=True, stop_succeed_on=3)
+assert "[wx-cli hook] detach done" in out_retry, out_retry
+assert t_retry.GetProcess().stop_calls == 3, t_retry.GetProcess().stop_calls
+assert t_retry.actions.index("delete_bps") > len(t_retry.actions) - 1 - t_retry.actions[::-1].index("stop"), t_retry.actions
+assert t_retry.actions.index("detach") > t_retry.actions.index("delete_bps"), t_retry.actions
+
+# Case 3: Detach failure while stopped MUST call process.Continue() so process is never left stopped
+out_fail, t_fail = run_case(detach_ok=False, stop_succeed_on=1)
 assert "[wx-cli hook] detach err synthetic detach error" in out_fail, out_fail
-# Crucial safety check: on detach failure while stopped, process.Continue() MUST be called
-assert t_fail.GetProcess().continued == 1, "must resume stopped process when detach fails"
+assert t_fail.actions == ["async:True", "continue", "stop", "delete_bps", "detach", "continue", "async:False"], t_fail.actions
+
+# Case 4: Target exits early during monitoring
+out_early, t_early = run_case(early_exit=True)
+assert "[wx-cli hook] err target process ended early state=10" in out_early, out_early
+assert "[wx-cli hook] detach done" in out_early, out_early
+assert t_early.GetProcess().stop_calls == 0
+assert t_early.GetProcess().detached == 0
 "#
         );
         let output = Command::new("python3")
@@ -2340,6 +2853,258 @@ assert t_fail.GetProcess().continued == 1, "must resume stopped process when det
             "python mock failed:\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "本机手动压力测试：编译签名合成 C 程序并用真实 lldb 附加；运行 cargo test -p wx-core real_lldb_high_frequency_detach_stress -- --ignored --nocapture"]
+    fn real_lldb_high_frequency_detach_stress() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::{Arc, Mutex};
+        use std::time::Instant;
+
+        struct StressCleanup {
+            child: Option<std::process::Child>,
+            dir: PathBuf,
+        }
+        impl Drop for StressCleanup {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.child.take() {
+                    let pid = child.id() as libc::pid_t;
+                    unsafe {
+                        libc::kill(pid, libc::SIGCONT);
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        struct TimingState {
+            buf: Vec<u8>,
+            ready_at: Option<Instant>,
+            detach_start_at: Option<Instant>,
+        }
+        struct TimingDiag(Arc<Mutex<TimingState>>);
+        impl Write for TimingDiag {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                let text = String::from_utf8_lossy(data);
+                let _ = std::io::stderr().write_all(data);
+                let _ = std::io::stderr().flush();
+                let mut st = self.0.lock().unwrap();
+                st.buf.extend_from_slice(data);
+                if st.ready_at.is_none() && text.contains("[hook] 已就绪") {
+                    st.ready_at = Some(Instant::now());
+                }
+                if st.detach_start_at.is_none() && text.contains("[hook] 监测结束，开始 detach")
+                {
+                    st.detach_start_at = Some(Instant::now());
+                }
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                std::io::stderr().flush()
+            }
+        }
+
+        let lldb = find_lldb().expect("lldb must be installed on macOS host");
+        let dir = std::env::temp_dir().join(format!(
+            "wx-m14a-stress-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cleanup = StressCleanup {
+            child: None,
+            dir: dir.clone(),
+        };
+
+        let c_path = dir.join("stress_target.c");
+        let bin_path = dir.join("stress_target");
+        let ent_path = dir.join("ent.plist");
+
+        let c_src = r#"#include <CommonCrypto/CommonCrypto.h>
+#include <CommonCrypto/CommonHMAC.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+int main(void) {
+    uint8_t key[32];
+    uint8_t iv[16];
+    uint8_t msg[32];
+    uint8_t mac[CC_SHA256_DIGEST_LENGTH];
+    volatile uint8_t sink = 0;
+    volatile int running = 1;
+
+    memset(key, 0x11, sizeof(key));
+    memset(iv, 0x22, sizeof(iv));
+    memset(msg, 0x33, sizeof(msg));
+
+    printf("ready\n");
+    fflush(stdout);
+
+    while (running) {
+        CCCryptorRef cryptor = NULL;
+        CCCryptorStatus st = CCCryptorCreate(
+            kCCEncrypt,
+            kCCAlgorithmAES,
+            kCCOptionPKCS7Padding,
+            key,
+            sizeof(key),
+            iv,
+            &cryptor);
+        if (st == kCCSuccess && cryptor != NULL) {
+            CCCryptorRelease(cryptor);
+        }
+        CCHmac(kCCHmacAlgSHA256, key, sizeof(key), msg, sizeof(msg), mac);
+        sink ^= mac[0];
+        usleep(1000);
+    }
+    return (int)sink;
+}
+"#;
+        std::fs::write(&c_path, c_src).unwrap();
+
+        let ent_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.get-task-allow</key>
+    <true/>
+</dict>
+</plist>
+"#;
+        std::fs::write(&ent_path, ent_plist).unwrap();
+
+        let cc_out = Command::new("cc")
+            .args([
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                c_path.to_str().unwrap(),
+                "-o",
+                bin_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("failed to invoke cc");
+        assert!(
+            cc_out.status.success(),
+            "cc failed: {}",
+            String::from_utf8_lossy(&cc_out.stderr)
+        );
+
+        let sign_out = Command::new("codesign")
+            .args([
+                "-f",
+                "-s",
+                "-",
+                "--entitlements",
+                ent_path.to_str().unwrap(),
+                bin_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("failed to invoke codesign");
+        assert!(
+            sign_out.status.success(),
+            "codesign failed: {}",
+            String::from_utf8_lossy(&sign_out.stderr)
+        );
+
+        let mut child = Command::new(&bin_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("failed to spawn stress target");
+        let target_pid = child.id() as libc::pid_t;
+        let child_stdout = child.stdout.take().unwrap();
+        cleanup.child = Some(child);
+
+        let mut ready_line = String::new();
+        BufReader::new(child_stdout)
+            .read_line(&mut ready_line)
+            .expect("failed to read ready line from stress target");
+        assert_eq!(ready_line.trim(), "ready");
+
+        let state = Arc::new(Mutex::new(TimingState {
+            buf: Vec::new(),
+            ready_at: None,
+            detach_start_at: None,
+        }));
+        let diag: DiagSink = Arc::new(Mutex::new(Box::new(TimingDiag(Arc::clone(&state)))));
+
+        let keys = run_lldb_hook_with(&lldb, target_pid, 3, HookTimeouts::default(), diag)
+            .expect("run_lldb_hook_with should succeed under high-frequency CommonCrypto load");
+        let exited_at = Instant::now();
+
+        let (out, ready_at, detach_start_at) = {
+            let st = state.lock().unwrap();
+            (
+                String::from_utf8(st.buf.clone()).unwrap(),
+                st.ready_at,
+                st.detach_start_at,
+            )
+        };
+
+        let expected_key = "11".repeat(32);
+        assert!(
+            keys.iter().any(|k| k == &expected_key),
+            "expected synthetic 0x11 key to be captured, captured count={}",
+            keys.len()
+        );
+        assert!(
+            out.contains("退出原因：正常结束（detach 完成"),
+            "expected normal exit reason, got:\n{out}"
+        );
+
+        let ready_at = ready_at.expect("hook should have reached ready state");
+        let detach_start_at = detach_start_at.expect("hook should have emitted detach start");
+        let expire_to_exit = exited_at.saturating_duration_since(detach_start_at);
+        let ready_to_exit = exited_at.saturating_duration_since(ready_at);
+        eprintln!(
+            "[stress] ready->exit={:.3}s, detach_start->exit={:.3}s",
+            ready_to_exit.as_secs_f64(),
+            expire_to_exit.as_secs_f64()
+        );
+        assert!(
+            expire_to_exit < Duration::from_secs(5),
+            "expiry to lldb exit took {:.3}s (must be < 5s)",
+            expire_to_exit.as_secs_f64()
+        );
+        assert!(
+            ready_to_exit < Duration::from_secs(8),
+            "ready to lldb exit took {:.3}s (3s monitor + <5s detach)",
+            ready_to_exit.as_secs_f64()
+        );
+
+        // Verify target process is still running and NOT in stopped (T) state.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            cleanup
+                .child
+                .as_mut()
+                .unwrap()
+                .try_wait()
+                .unwrap()
+                .is_none(),
+            "target process should still be running after detach"
+        );
+        assert_eq!(
+            query_target_process_state(target_pid),
+            TargetProcessState::Running,
+            "target process must be running and not in T state after detach"
+        );
+
+        drop(cleanup);
+        assert!(
+            !dir.exists(),
+            "temporary stress directory must be cleaned up"
         );
     }
 
