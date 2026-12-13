@@ -234,9 +234,7 @@ pub fn scan_keys_with_options(
         .collect();
     if auto_hook && hook_seconds > 0 && !still_missing.is_empty() {
         eprintln!(
-            "仍有 {} 个数据库未匹配密钥，启动 LLDB hook {}s…\n\
-             已打开的数据库不会触发 hook；请在微信登录界面启动提取，再登录，\n\
-             以触发冷分片 DB 的解密（message_N.db 等）。",
+            "仍有 {} 个数据库未匹配密钥，准备启动 LLDB hook（就绪后监测 {}s）…",
             still_missing.len(),
             hook_seconds
         );
@@ -543,7 +541,144 @@ fn hook_keys_via_lldb(pid: libc::pid_t, seconds: u64, allow_user: bool) -> Resul
     run_lldb_hook(&lldb, pid, seconds)
 }
 
+const HOOK_PREFIX: &str = "[wx-cli hook] ";
 const HOOK_KEY_PREFIX: &str = "[wx-cli hook] key ";
+
+const CC_KEY_SYMBOLS: [&str; 4] = [
+    "CCCryptorCreate",
+    "CCCrypt",
+    "CCCryptorCreateWithMode",
+    "CCCryptorCreateFromData",
+];
+
+const COUNT_ONLY_SYMBOLS: [&str; 8] = [
+    "CCKeyDerivationPBKDF",
+    "CCHmacInit",
+    "CCHmac",
+    "EVP_CipherInit_ex",
+    "EVP_EncryptInit_ex",
+    "EVP_DecryptInit_ex",
+    "sqlite3_key",
+    "sqlite3_key_v2",
+];
+
+const HOOK_ATTACH_READY_TIMEOUT: Duration = Duration::from_secs(60);
+const HOOK_RUN_GRACE: Duration = Duration::from_secs(10);
+const HOOK_DETACH_TIMEOUT: Duration = Duration::from_secs(20);
+const HOOK_TERM_GRACE: Duration = Duration::from_secs(2);
+const HOOK_STDERR_MAX_CHARS: usize = 200;
+
+#[derive(Debug, Clone, Copy)]
+struct HookTimeouts {
+    attach_ready: Duration,
+    run_grace: Duration,
+    detach: Duration,
+    term_grace: Duration,
+}
+
+impl Default for HookTimeouts {
+    fn default() -> Self {
+        Self {
+            attach_ready: HOOK_ATTACH_READY_TIMEOUT,
+            run_grace: HOOK_RUN_GRACE,
+            detach: HOOK_DETACH_TIMEOUT,
+            term_grace: HOOK_TERM_GRACE,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HookStage {
+    Attaching,
+    Running,
+    Detaching,
+    Detached,
+}
+
+impl HookStage {
+    fn label(self) -> &'static str {
+        match self {
+            HookStage::Attaching => "未就绪",
+            HookStage::Running => "运行中",
+            HookStage::Detaching => "detach 中",
+            HookStage::Detached => "detach 中（等待 lldb 退出）",
+        }
+    }
+}
+
+type DiagSink = std::sync::Arc<std::sync::Mutex<Box<dyn std::io::Write + Send>>>;
+
+struct HookProgress {
+    stage: HookStage,
+    stage_started: std::time::Instant,
+    attached: bool,
+    ready: bool,
+    detach_done: bool,
+    attach_failure_category: Option<&'static str>,
+    cc_resolved: usize,
+    cc_skipped: usize,
+    probe_resolved: usize,
+    probe_skipped: usize,
+}
+
+impl HookProgress {
+    fn new(now: std::time::Instant) -> Self {
+        Self {
+            stage: HookStage::Attaching,
+            stage_started: now,
+            attached: false,
+            ready: false,
+            detach_done: false,
+            attach_failure_category: None,
+            cc_resolved: 0,
+            cc_skipped: 0,
+            probe_resolved: 0,
+            probe_skipped: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HookHitStat {
+    Cc {
+        symbol: String,
+        len32: u64,
+        other: u64,
+    },
+    Probe {
+        symbol: String,
+        count: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HookProtocolEvent {
+    Attached,
+    AttachFailed(String),
+    BreakpointResolved {
+        symbol: String,
+        locs: usize,
+    },
+    BreakpointSkipped {
+        symbol: String,
+    },
+    Ready,
+    Heartbeat {
+        elapsed: u64,
+        remaining: u64,
+        keys: u64,
+        hits: Vec<HookHitStat>,
+    },
+    Summary {
+        elapsed: u64,
+        keys: u64,
+        hits: Vec<HookHitStat>,
+    },
+    DetachStart,
+    DetachDone,
+    DetachErr(String),
+    ScriptErr(String),
+}
 
 fn parse_hook_key(line: &str) -> Option<String> {
     let key = line.strip_prefix(HOOK_KEY_PREFIX)?.trim();
@@ -551,9 +686,292 @@ fn parse_hook_key(line: &str) -> Option<String> {
         .then(|| key.to_ascii_lowercase())
 }
 
+fn contains_long_hex(s: &str) -> bool {
+    let mut run = 0usize;
+    for b in s.bytes() {
+        if b.is_ascii_hexdigit() {
+            run += 1;
+            if run >= 64 {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let keep = max_chars.saturating_sub(1);
+        let mut out: String = head.chars().take(keep).collect();
+        out.push('…');
+        out
+    } else {
+        head
+    }
+}
+
+fn filter_lldb_stderr_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with("error:") {
+        return None;
+    }
+    if contains_long_hex(trimmed) {
+        return None;
+    }
+    Some(truncate_chars(trimmed, HOOK_STDERR_MAX_CHARS))
+}
+
+fn sanitize_hook_message(msg: &str) -> String {
+    let trimmed = msg.trim();
+    if trimmed.is_empty() {
+        return "未知异常".to_string();
+    }
+    if contains_long_hex(trimmed) {
+        return "（已过滤含敏感十六进制串的输出）".to_string();
+    }
+    truncate_chars(trimmed, HOOK_STDERR_MAX_CHARS)
+}
+
+fn is_valid_symbol_name(sym: &str) -> bool {
+    !sym.is_empty()
+        && sym.len() <= 64
+        && sym
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+        && !contains_long_hex(sym)
+}
+
+fn classify_attach_error(line: &str) -> Option<&'static str> {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("not allowed to attach")
+        || lower.contains("permission denied")
+        || lower.contains("operation not permitted")
+        || lower.contains("task_for_pid")
+        || lower.contains("developer mode")
+        || lower.contains("entitlement")
+        || lower.contains("hardened")
+        || lower.contains("codesign")
+        || lower.contains("unable to attach")
+    {
+        Some("权限不足或签名受限")
+    } else if lower.contains("no such process")
+        || lower.contains("could not find a process")
+        || lower.contains("process does not exist")
+        || lower.contains("invalid pid")
+    {
+        Some("目标进程不存在")
+    } else if lower.contains("lost connection")
+        || lower.contains("debugserver")
+        || lower.contains("timed out")
+    {
+        Some("调试服务连接中断或超时")
+    } else if lower.contains("attach") {
+        Some("附加失败（其他原因）")
+    } else {
+        None
+    }
+}
+
+fn classify_script_attach_failure(reason: &str) -> &'static str {
+    match reason {
+        "no_target" | "no_process" => "未获取到有效目标进程",
+        _ => "附加失败（脚本初始化异常）",
+    }
+}
+
+fn parse_hits_field(raw: &str) -> Vec<HookHitStat> {
+    if raw.is_empty() || raw == "none" {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for item in raw.split(',') {
+        let Some((sym, counts)) = item.split_once(':') else {
+            continue;
+        };
+        if !is_valid_symbol_name(sym) {
+            continue;
+        }
+        if let Some((l32_s, other_s)) = counts.split_once('/') {
+            if let (Ok(len32), Ok(other)) = (l32_s.parse::<u64>(), other_s.parse::<u64>()) {
+                out.push(HookHitStat::Cc {
+                    symbol: sym.to_string(),
+                    len32,
+                    other,
+                });
+            }
+        } else if let Ok(count) = counts.parse::<u64>() {
+            out.push(HookHitStat::Probe {
+                symbol: sym.to_string(),
+                count,
+            });
+        }
+    }
+    out
+}
+
+fn format_hit_stats(hits: &[HookHitStat]) -> String {
+    if hits.is_empty() {
+        return "暂无命中".to_string();
+    }
+    hits.iter()
+        .map(|h| match h {
+            HookHitStat::Cc {
+                symbol,
+                len32,
+                other,
+            } => format!("{symbol}(32B:{len32}, 其他:{other})"),
+            HookHitStat::Probe { symbol, count } => format!("{symbol}({count})"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn parse_hook_event(line: &str) -> Option<HookProtocolEvent> {
+    let rest = line.strip_prefix(HOOK_PREFIX)?.trim();
+    if rest.starts_with("key ") || rest == "key" {
+        return None;
+    }
+    if rest == "attached" {
+        return Some(HookProtocolEvent::Attached);
+    }
+    if let Some(reason) = rest.strip_prefix("attach_failed") {
+        return Some(HookProtocolEvent::AttachFailed(reason.trim().to_string()));
+    }
+    if rest == "ready" || rest.starts_with("ready ") {
+        return Some(HookProtocolEvent::Ready);
+    }
+    if let Some(sym) = rest.strip_prefix("skip ") {
+        let sym = sym.trim();
+        if is_valid_symbol_name(sym) {
+            return Some(HookProtocolEvent::BreakpointSkipped {
+                symbol: sym.to_string(),
+            });
+        }
+        return None;
+    }
+    if rest == "detach start" {
+        return Some(HookProtocolEvent::DetachStart);
+    }
+    if rest == "detach done" {
+        return Some(HookProtocolEvent::DetachDone);
+    }
+    if let Some(msg) = rest.strip_prefix("detach err") {
+        return Some(HookProtocolEvent::DetachErr(sanitize_hook_message(msg)));
+    }
+    if let Some(msg) = rest.strip_prefix("err ") {
+        return Some(HookProtocolEvent::ScriptErr(sanitize_hook_message(msg)));
+    }
+    if let Some(fields) = rest.strip_prefix("heartbeat ") {
+        let mut elapsed = 0u64;
+        let mut remaining = 0u64;
+        let mut keys = 0u64;
+        let mut hits = Vec::new();
+        for tok in fields.split_whitespace() {
+            if let Some(v) = tok.strip_prefix("elapsed=") {
+                elapsed = v.parse().unwrap_or(elapsed);
+            } else if let Some(v) = tok.strip_prefix("remaining=") {
+                remaining = v.parse().unwrap_or(remaining);
+            } else if let Some(v) = tok.strip_prefix("keys=") {
+                keys = v.parse().unwrap_or(keys);
+            } else if let Some(v) = tok.strip_prefix("hits=") {
+                hits = parse_hits_field(v);
+            }
+        }
+        return Some(HookProtocolEvent::Heartbeat {
+            elapsed,
+            remaining,
+            keys,
+            hits,
+        });
+    }
+    if let Some(fields) = rest.strip_prefix("summary ") {
+        let mut elapsed = 0u64;
+        let mut keys = 0u64;
+        let mut hits = Vec::new();
+        for tok in fields.split_whitespace() {
+            if let Some(v) = tok.strip_prefix("elapsed=") {
+                elapsed = v.parse().unwrap_or(elapsed);
+            } else if let Some(v) = tok.strip_prefix("keys=") {
+                keys = v.parse().unwrap_or(keys);
+            } else if let Some(v) = tok.strip_prefix("hits=") {
+                hits = parse_hits_field(v);
+            }
+        }
+        return Some(HookProtocolEvent::Summary {
+            elapsed,
+            keys,
+            hits,
+        });
+    }
+    // `<symbol> locs=<n>`
+    let mut parts = rest.split_whitespace();
+    let sym = parts.next()?;
+    let locs_tok = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let locs_str = locs_tok.strip_prefix("locs=")?;
+    let locs = locs_str.parse::<usize>().ok()?;
+    if !is_valid_symbol_name(sym) {
+        return None;
+    }
+    Some(HookProtocolEvent::BreakpointResolved {
+        symbol: sym.to_string(),
+        locs,
+    })
+}
+
+fn emit_diag(sink: &DiagSink, msg: &str) {
+    use std::io::Write;
+    if let Ok(mut w) = sink.lock() {
+        let _ = writeln!(w, "{msg}");
+        let _ = w.flush();
+    }
+}
+
+fn terminate_lldb_gracefully(
+    child: &mut std::process::Child,
+    term_grace: Duration,
+) -> Result<std::process::ExitStatus> {
+    if let Ok(pid) = i32::try_from(child.id()) {
+        // SAFETY: sending SIGTERM to our own child process pid before escalating to SIGKILL.
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+    }
+    let deadline = std::time::Instant::now() + term_grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                return child.wait().context("回收 lldb 失败");
+            }
+        }
+    }
+}
+
 fn run_lldb_hook(lldb: &std::path::Path, pid: libc::pid_t, seconds: u64) -> Result<Vec<String>> {
+    let sink: DiagSink = std::sync::Arc::new(std::sync::Mutex::new(Box::new(std::io::stderr())));
+    run_lldb_hook_with(lldb, pid, seconds, HookTimeouts::default(), sink)
+}
+
+fn run_lldb_hook_with(
+    lldb: &std::path::Path,
+    pid: libc::pid_t,
+    seconds: u64,
+    timeouts: HookTimeouts,
+    diag: DiagSink,
+) -> Result<Vec<String>> {
     // Script contains no secrets and is passed in memory: no temporary files to
-    // leave behind on interruption. Never include debugger output in errors.
+    // leave behind on interruption. Never include raw debugger output in errors.
     let script = serde_json::to_string(&lldb_hook_script(seconds))?;
     let mut child = Command::new(lldb)
         .args([
@@ -564,15 +982,26 @@ fn run_lldb_hook(lldb: &std::path::Path, pid: libc::pid_t, seconds: u64) -> Resu
             &format!("script exec({script})"),
             "-o",
             "process continue",
+            "-o",
+            "script _wx_finish()",
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .context("启动 lldb 失败")?;
-    eprintln!("LLDB 正在附加，等待 {seconds}s（到期自动 detach）…");
+
+    let progress = std::sync::Arc::new(std::sync::Mutex::new(HookProgress::new(
+        std::time::Instant::now(),
+    )));
+    emit_diag(&diag, "[hook] lldb 已启动，正在附加 lldb…");
+
     let stdout = child.stdout.take().unwrap();
-    let reader = std::thread::spawn(move || {
+    let stderr = child.stderr.take().unwrap();
+
+    let stdout_progress = std::sync::Arc::clone(&progress);
+    let stdout_diag = std::sync::Arc::clone(&diag);
+    let stdout_reader = std::thread::spawn(move || {
         use std::io::{BufRead, BufReader};
         let mut keys = Vec::new();
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -580,30 +1009,318 @@ fn run_lldb_hook(lldb: &std::path::Path, pid: libc::pid_t, seconds: u64) -> Resu
                 if !keys.contains(&key) {
                     keys.push(key);
                 }
+                continue;
             }
+            let Some(event) = parse_hook_event(&line) else {
+                continue;
+            };
+            handle_hook_event(event, seconds, &stdout_progress, &stdout_diag);
         }
         keys
     });
-    let started = std::time::Instant::now();
+
+    let stderr_progress = std::sync::Arc::clone(&progress);
+    let stderr_diag = std::sync::Arc::clone(&diag);
+    let stderr_reader = std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader};
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            let Some(filtered) = filter_lldb_stderr_line(&line) else {
+                continue;
+            };
+            if let Some(cat) = classify_attach_error(&filtered) {
+                if let Ok(mut p) = stderr_progress.lock() {
+                    if p.attach_failure_category.is_none() {
+                        p.attach_failure_category = Some(cat);
+                    }
+                }
+            }
+            emit_diag(&stderr_diag, &format!("[hook] lldb stderr: {filtered}"));
+        }
+    });
+
+    let mut killed_stage: Option<(HookStage, u64)> = None;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() <= Duration::from_secs(seconds.saturating_add(15)) => {
+            Ok(None) => {
+                let (stage, elapsed) = {
+                    let p = progress.lock().unwrap();
+                    (p.stage, p.stage_started.elapsed())
+                };
+                let limit = match stage {
+                    HookStage::Attaching => timeouts.attach_ready,
+                    HookStage::Running => {
+                        Duration::from_secs(seconds).saturating_add(timeouts.run_grace)
+                    }
+                    HookStage::Detaching | HookStage::Detached => timeouts.detach,
+                };
+                if elapsed > limit {
+                    killed_stage = Some((stage, elapsed.as_secs()));
+                    match stage {
+                        HookStage::Attaching => emit_diag(
+                            &diag,
+                            &format!(
+                                "[hook] 附加/就绪超时（已等待 {}s，卡在阶段：{}），正在结束 lldb…",
+                                elapsed.as_secs(),
+                                stage.label()
+                            ),
+                        ),
+                        HookStage::Running => emit_diag(
+                            &diag,
+                            &format!(
+                                "[hook] 看门狗超时，正在强制结束 lldb（卡在阶段：{}，阶段已耗时 {}s）",
+                                stage.label(),
+                                elapsed.as_secs()
+                            ),
+                        ),
+                        HookStage::Detaching | HookStage::Detached => emit_diag(
+                            &diag,
+                            &format!(
+                                "[hook] detach 超时，正在强制结束 lldb（卡在阶段：{}，阶段已耗时 {}s）",
+                                stage.label(),
+                                elapsed.as_secs()
+                            ),
+                        ),
+                    }
+                    break terminate_lldb_gracefully(&mut child, timeouts.term_grace)?;
+                }
                 std::thread::sleep(Duration::from_millis(25));
             }
-            _ => {
-                let _ = child.kill();
-                break child.wait().context("回收 lldb 失败")?;
+            Err(_) => {
+                let stage = progress.lock().unwrap().stage;
+                killed_stage = Some((stage, 0));
+                break terminate_lldb_gracefully(&mut child, timeouts.term_grace)?;
             }
         }
     };
-    let keys = reader
+
+    let keys = stdout_reader
         .join()
-        .map_err(|_| anyhow::anyhow!("读取 lldb 输出失败"))?;
-    if !status.success() && keys.is_empty() {
+        .map_err(|_| anyhow::anyhow!("读取 lldb stdout 失败"))?;
+    let _ = stderr_reader.join();
+
+    let snapshot = {
+        let p = progress.lock().unwrap();
+        (
+            p.stage,
+            p.attached,
+            p.ready,
+            p.detach_done,
+            p.attach_failure_category,
+        )
+    };
+    let (final_stage, attached, ready, detach_done, attach_cat) = snapshot;
+
+    if let Some((stage, _)) = killed_stage {
+        if !attached && stage == HookStage::Attaching {
+            let cat = attach_cat.unwrap_or("附加或初始化超时");
+            emit_diag(&diag, &format!("[hook] 附加失败（原因类别：{cat}）"));
+        }
+        emit_diag(
+            &diag,
+            &format!(
+                "[hook] 退出原因：看门狗超时强杀（卡在阶段：{}，{status}）",
+                stage.label()
+            ),
+        );
+        if keys.is_empty() {
+            match stage {
+                HookStage::Attaching => bail!("lldb 附加/就绪超时（未收到就绪信号）"),
+                HookStage::Running => bail!("lldb 运行阶段超时被强杀（卡在运行中）"),
+                HookStage::Detaching | HookStage::Detached => {
+                    bail!("lldb detach 超时被强杀（卡在 detach 中）")
+                }
+            }
+        }
+        return Ok(keys);
+    }
+
+    if !attached {
+        if let Some(cat) = attach_cat {
+            emit_diag(&diag, &format!("[hook] 附加失败（原因类别：{cat}）"));
+        } else if !status.success() {
+            emit_diag(&diag, "[hook] 附加失败（原因类别：未知原因）");
+        }
+    }
+
+    if status.success() {
+        if detach_done {
+            emit_diag(
+                &diag,
+                &format!("[hook] 退出原因：正常结束（detach 完成，{status}）"),
+            );
+        } else if !ready {
+            emit_diag(&diag, &format!("[hook] 退出原因：未就绪即退出（{status}）"));
+        } else {
+            emit_diag(
+                &diag,
+                &format!("[hook] 退出原因：进程提前结束（未收到 detach 完成，{status}）"),
+            );
+        }
+        return Ok(keys);
+    }
+
+    emit_diag(
+        &diag,
+        &format!(
+            "[hook] 退出原因：lldb 异常退出（{status}，最后阶段：{}）",
+            final_stage.label()
+        ),
+    );
+    if keys.is_empty() {
+        if !attached {
+            if let Some(cat) = attach_cat {
+                bail!("lldb 附加失败（{cat}，{status}）");
+            }
+            bail!("lldb 未附加即退出（{status}）");
+        }
+        if !ready {
+            bail!("lldb 未就绪即退出（{status}）");
+        }
         bail!("lldb 退出异常: {status}");
     }
     Ok(keys)
+}
+
+fn handle_hook_event(
+    event: HookProtocolEvent,
+    seconds: u64,
+    progress: &std::sync::Arc<std::sync::Mutex<HookProgress>>,
+    diag: &DiagSink,
+) {
+    match event {
+        HookProtocolEvent::Attached => {
+            if let Ok(mut p) = progress.lock() {
+                p.attached = true;
+            }
+            emit_diag(diag, "[hook] 已附加到微信进程，正在解析断点符号…");
+        }
+        HookProtocolEvent::AttachFailed(reason) => {
+            let cat = classify_script_attach_failure(&reason);
+            if let Ok(mut p) = progress.lock() {
+                p.attach_failure_category = Some(cat);
+            }
+            emit_diag(diag, &format!("[hook] 附加失败（原因类别：{cat}）"));
+        }
+        HookProtocolEvent::BreakpointResolved { symbol, locs } => {
+            let is_core = CC_KEY_SYMBOLS.contains(&symbol.as_str());
+            if let Ok(mut p) = progress.lock() {
+                p.attached = true;
+                if locs == 0 {
+                    if is_core {
+                        p.cc_skipped += 1;
+                    } else {
+                        p.probe_skipped += 1;
+                    }
+                } else if is_core {
+                    p.cc_resolved += 1;
+                } else {
+                    p.probe_resolved += 1;
+                }
+            }
+            let role = if is_core {
+                "取钥+计数"
+            } else {
+                "仅计数"
+            };
+            emit_diag(
+                diag,
+                &format!("[hook] 断点已解析: {symbol} (位置数={locs}, {role})"),
+            );
+        }
+        HookProtocolEvent::BreakpointSkipped { symbol } => {
+            let is_core = CC_KEY_SYMBOLS.contains(&symbol.as_str());
+            if let Ok(mut p) = progress.lock() {
+                p.attached = true;
+                if is_core {
+                    p.cc_skipped += 1;
+                } else {
+                    p.probe_skipped += 1;
+                }
+            }
+            emit_diag(diag, &format!("[hook] 断点跳过: {symbol} (位置数=0)"));
+        }
+        HookProtocolEvent::Ready => {
+            let (resolved, skipped, cc_resolved) = {
+                let mut p = progress.lock().unwrap();
+                p.attached = true;
+                p.ready = true;
+                p.stage = HookStage::Running;
+                p.stage_started = std::time::Instant::now();
+                (
+                    p.cc_resolved + p.probe_resolved,
+                    p.cc_skipped + p.probe_skipped,
+                    p.cc_resolved,
+                )
+            };
+            emit_diag(
+                diag,
+                &format!(
+                    "[hook] 已就绪（已解析 {resolved} 个符号，跳过 {skipped} 个），开始计时 {seconds}s（到期自动 detach）。"
+                ),
+            );
+            if cc_resolved == 0 {
+                emit_diag(
+                    diag,
+                    "[hook] 警告：4 个核心 CommonCrypto 取钥符号均为 locs=0，本次无法通过 CommonCrypto 捕获密钥，仅统计其他命中。",
+                );
+            }
+            emit_diag(
+                diag,
+                &format!(
+                    "[hook] 请现在在微信里操作（打开未加载会话、滚动历史或查看图片/文件；已打开的库不会重触发，必要时可在登录界面启动提取后再登录），剩余 {seconds}s。"
+                ),
+            );
+        }
+        HookProtocolEvent::Heartbeat {
+            elapsed,
+            remaining,
+            keys,
+            hits,
+        } => {
+            emit_diag(
+                diag,
+                &format!(
+                    "[hook] 心跳（已运行 {elapsed}s，剩余 {remaining}s，捕获候选 {keys} 个）：{}",
+                    format_hit_stats(&hits)
+                ),
+            );
+        }
+        HookProtocolEvent::Summary {
+            elapsed,
+            keys,
+            hits,
+        } => {
+            emit_diag(
+                diag,
+                &format!(
+                    "[hook] 命中汇总（共监测 {elapsed}s，捕获候选 {keys} 个）：{}",
+                    format_hit_stats(&hits)
+                ),
+            );
+        }
+        HookProtocolEvent::DetachStart => {
+            if let Ok(mut p) = progress.lock() {
+                p.stage = HookStage::Detaching;
+                p.stage_started = std::time::Instant::now();
+            }
+            emit_diag(diag, "[hook] 监测结束，开始 detach…");
+        }
+        HookProtocolEvent::DetachDone => {
+            if let Ok(mut p) = progress.lock() {
+                p.detach_done = true;
+                p.stage = HookStage::Detached;
+                p.stage_started = std::time::Instant::now();
+            }
+            emit_diag(diag, "[hook] detach 完成。");
+        }
+        HookProtocolEvent::DetachErr(msg) => {
+            emit_diag(diag, &format!("[hook] detach 异常：{msg}"));
+        }
+        HookProtocolEvent::ScriptErr(msg) => {
+            emit_diag(diag, &format!("[hook] 脚本异常：{msg}"));
+        }
+    }
 }
 
 fn find_lldb() -> Option<PathBuf> {
@@ -640,6 +1357,19 @@ fn lldb_hook_script(seconds: u64) -> String {
     //     x3=key, x4=keyLength
     //   CCCryptorCreateWithMode(op, mode, alg, padding, iv, key, keyLength, ...)
     //     x5=key, x6=keyLength
+    //
+    // Only the 4 original CommonCrypto symbols read memory (32 bytes when keyLength == 32).
+    // All 8 additional symbols are strictly count-only (no register/memory reads).
+    let cc_list = CC_KEY_SYMBOLS
+        .iter()
+        .map(|s| format!("\"{s}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let probe_list = COUNT_ONLY_SYMBOLS
+        .iter()
+        .map(|s| format!("\"{s}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
         r#"# auto-generated by wx-cli
 import lldb
@@ -647,8 +1377,29 @@ import threading
 import time
 
 SECONDS = {seconds}
+HEARTBEAT_INTERVAL = 10
+CC_KEY_SYMBOLS = [{cc_list}]
+COUNT_ONLY_SYMBOLS = [{probe_list}]
+
 captured = set()
+cc_counts = dict()
+probe_counts = dict()
+resolved_symbols = set()
+_bp_names = dict()
+_lock = threading.Lock()
+_detach_lock = threading.Lock()
+_stop_monitor = threading.Event()
+_main_finish_started = threading.Event()
+
 _debugger = None
+_target = None
+_process = None
+_attached = False
+_want_detach = False
+_summary_emitted = False
+_detach_started = False
+_detached = False
+_start_ts = 0.0
 
 def _try_read(process, key_ptr, key_len):
     if key_len != 32 or not key_ptr:
@@ -658,13 +1409,26 @@ def _try_read(process, key_ptr, key_len):
     if not err.Success() or not data or len(data) != 32:
         return
     hx = bytes(data).hex()
-    if hx in captured:
-        return
-    captured.add(hx)
+    with _lock:
+        if hx in captured:
+            return
+        captured.add(hx)
     print("[wx-cli hook] key " + hx, flush=True)
+
+def _record_cc(sym, is_len32):
+    with _lock:
+        pair = cc_counts.get(sym)
+        if pair is None:
+            pair = [0, 0]
+            cc_counts[sym] = pair
+        if is_len32:
+            pair[0] += 1
+        else:
+            pair[1] += 1
 
 def on_cc(frame, bp_loc, _dict):
     try:
+        sym = _bp_names.get(bp_loc.GetBreakpoint().GetID(), "unknown")
         process = frame.GetThread().GetProcess()
         arch = process.GetTarget().GetTriple()
         if "arm64" in arch or "aarch64" in arch:
@@ -672,48 +1436,220 @@ def on_cc(frame, bp_loc, _dict):
             x4 = frame.FindRegister("x4").GetValueAsUnsigned()
             x5 = frame.FindRegister("x5").GetValueAsUnsigned()
             x6 = frame.FindRegister("x6").GetValueAsUnsigned()
+            is_len32 = (x6 == 32) if sym == "CCCryptorCreateWithMode" else (x4 == 32)
+            _record_cc(sym, is_len32)
             _try_read(process, x3, x4)
             _try_read(process, x5, x6)
         else:
             rcx = frame.FindRegister("rcx").GetValueAsUnsigned()
             r8 = frame.FindRegister("r8").GetValueAsUnsigned()
             r9 = frame.FindRegister("r9").GetValueAsUnsigned()
+            is_len32 = True if sym == "CCCryptorCreateWithMode" else (r8 == 32)
+            _record_cc(sym, is_len32)
             _try_read(process, rcx, r8)
             _try_read(process, r9, 32)
     except Exception as e:
         print("[wx-cli hook] err " + str(e), flush=True)
     return False
 
-def _finish():
-    time.sleep(SECONDS)
+def on_count(frame, bp_loc, _dict):
     try:
-        if _debugger is not None:
-            _debugger.HandleCommand("process detach")
-            _debugger.HandleCommand("quit")
+        sym = _bp_names.get(bp_loc.GetBreakpoint().GetID(), "unknown")
+        with _lock:
+            probe_counts[sym] = probe_counts.get(sym, 0) + 1
+    except Exception as e:
+        print("[wx-cli hook] err " + str(e), flush=True)
+    return False
+
+def _format_hits(include_resolved_zeros):
+    parts = []
+    with _lock:
+        for name in CC_KEY_SYMBOLS:
+            l32, other = cc_counts.get(name, [0, 0])
+            if include_resolved_zeros or l32 > 0 or other > 0:
+                parts.append(name + ":" + str(l32) + "/" + str(other))
+        for name in COUNT_ONLY_SYMBOLS:
+            cnt = probe_counts.get(name, 0)
+            if (include_resolved_zeros and name in resolved_symbols) or cnt > 0:
+                parts.append(name + ":" + str(cnt))
+    return ",".join(parts) if parts else "none"
+
+def _emit_summary():
+    global _summary_emitted
+    with _detach_lock:
+        if _summary_emitted:
+            return
+        _summary_emitted = True
+    elapsed = int(max(0.0, time.monotonic() - _start_ts)) if _start_ts > 0.0 else 0
+    with _lock:
+        nkeys = len(captured)
+    print(
+        "[wx-cli hook] summary elapsed="
+        + str(elapsed)
+        + " keys="
+        + str(nkeys)
+        + " hits="
+        + _format_hits(True),
+        flush=True,
+    )
+
+def _emit_detach_start():
+    global _detach_started
+    with _detach_lock:
+        if _detach_started:
+            return
+        _detach_started = True
+    print("[wx-cli hook] detach start", flush=True)
+
+def _do_detach():
+    global _detached
+    with _detach_lock:
+        if _detached:
+            return
+        _detached = True
+    try:
+        if _target is not None and _target.IsValid():
+            _target.DeleteAllBreakpoints()
+        if _process is None or not _process.IsValid():
+            print("[wx-cli hook] detach done", flush=True)
+            return
+        state = _process.GetState()
+        if state in (lldb.eStateDetached, lldb.eStateExited, lldb.eStateInvalid):
+            print("[wx-cli hook] detach done", flush=True)
+            return
+        if state == lldb.eStateRunning:
+            _process.Stop()
+        err = _process.Detach(False)
+        if err.Success():
+            print("[wx-cli hook] detach done", flush=True)
+        else:
+            msg = err.GetCString() if hasattr(err, "GetCString") else str(err)
+            print("[wx-cli hook] detach err " + str(msg or "unknown"), flush=True)
+            if _process.GetState() == lldb.eStateStopped:
+                _process.Continue()
     except Exception as e:
         print("[wx-cli hook] detach err " + str(e), flush=True)
+        try:
+            if _process is not None and _process.IsValid() and _process.GetState() == lldb.eStateStopped:
+                _process.Continue()
+        except Exception:
+            pass
+
+def _monitor():
+    global _want_detach
+    if SECONDS == 0 and _process is not None and _process.IsValid():
+        wait_run_end = time.monotonic() + 0.5
+        while not _stop_monitor.is_set() and time.monotonic() < wait_run_end:
+            if _process.GetState() == lldb.eStateRunning:
+                break
+            _stop_monitor.wait(0.05)
+    deadline = _start_ts + SECONDS
+    next_hb = _start_ts + HEARTBEAT_INTERVAL
+    while not _stop_monitor.is_set():
+        now = time.monotonic()
+        if now >= deadline:
+            break
+        wait_s = min(0.5, deadline - now)
+        if _stop_monitor.wait(wait_s):
+            return
+        now = time.monotonic()
+        if now >= next_hb and now < deadline:
+            elapsed = int(max(0.0, now - _start_ts))
+            remaining = int(max(0.0, deadline - now))
+            with _lock:
+                nkeys = len(captured)
+            print(
+                "[wx-cli hook] heartbeat elapsed="
+                + str(elapsed)
+                + " remaining="
+                + str(remaining)
+                + " keys="
+                + str(nkeys)
+                + " hits="
+                + _format_hits(False),
+                flush=True,
+            )
+            next_hb += HEARTBEAT_INTERVAL
+    if _stop_monitor.is_set():
+        return
+    _want_detach = True
+    _emit_summary()
+    _emit_detach_start()
+    try:
+        if _process is not None and _process.IsValid():
+            # Interrupt the synchronous process continue so the main thread enters _wx_finish.
+            _process.SendAsyncInterrupt()
+    except Exception as e:
+        print("[wx-cli hook] detach err " + str(e), flush=True)
+    # Fallback: if the main thread did not enter _wx_finish within 3s, detach directly via SBProcess.
+    if not _main_finish_started.wait(3.0):
+        _do_detach()
+
+def _wx_finish():
+    _main_finish_started.set()
+    _stop_monitor.set()
+    if not _attached:
+        return
+    if not _want_detach and _process is not None and _process.IsValid():
+        state = _process.GetState()
+        if state == lldb.eStateStopped:
+            print("[wx-cli hook] err process stopped early before timer expired", flush=True)
+        elif state in (lldb.eStateExited, lldb.eStateCrashed):
+            print("[wx-cli hook] err target process ended early state=" + str(state), flush=True)
+    _emit_summary()
+    _emit_detach_start()
+    _do_detach()
+
+def _bind_callback(bp, fn_name, sym):
+    try:
+        err = bp.SetScriptCallbackFunction(fn_name, lldb.SBStructuredData())
+        if err is not None and hasattr(err, "Fail") and err.Fail():
+            msg = err.GetCString() if hasattr(err, "GetCString") else str(err)
+            print("[wx-cli hook] err callback bind failed " + sym + ": " + str(msg or "unknown"), flush=True)
+            return False
+        return True
+    except TypeError:
+        bp.SetScriptCallbackFunction(fn_name)
+        return True
 
 def __lldb_init_module(debugger, _internal_dict):
-    global _debugger
+    global _debugger, _target, _process, _attached, _start_ts
     _debugger = debugger
-    target = debugger.GetSelectedTarget()
-    names = [
-        "CCCryptorCreate",
-        "CCCrypt",
-        "CCCryptorCreateWithMode",
-        "CCCryptorCreateFromData",
-    ]
-    for name in names:
-        bp = target.BreakpointCreateByName(name)
+    _target = debugger.GetSelectedTarget()
+    if not _target or not _target.IsValid():
+        print("[wx-cli hook] attach_failed no_target", flush=True)
+        return
+    _process = _target.GetProcess()
+    if not _process or not _process.IsValid() or _process.GetProcessID() == lldb.LLDB_INVALID_PROCESS_ID:
+        print("[wx-cli hook] attach_failed no_process", flush=True)
+        return
+    _attached = True
+    print("[wx-cli hook] attached", flush=True)
+    for name in CC_KEY_SYMBOLS:
+        bp = _target.BreakpointCreateByName(name)
         n = bp.GetNumLocations()
         if n == 0:
             print("[wx-cli hook] skip " + name, flush=True)
             continue
-        bp.SetScriptCallbackFunction(__name__ + ".on_cc")
+        _bp_names[bp.GetID()] = name
+        resolved_symbols.add(name)
+        _bind_callback(bp, "on_cc", name)
         bp.SetAutoContinue(True)
         print("[wx-cli hook] " + name + " locs=" + str(n), flush=True)
+    for name in COUNT_ONLY_SYMBOLS:
+        bp = _target.BreakpointCreateByName(name)
+        n = bp.GetNumLocations()
+        if n == 0:
+            print("[wx-cli hook] skip " + name, flush=True)
+            continue
+        _bp_names[bp.GetID()] = name
+        resolved_symbols.add(name)
+        _bind_callback(bp, "on_count", name)
+        bp.SetAutoContinue(True)
+        print("[wx-cli hook] " + name + " locs=" + str(n), flush=True)
+    _start_ts = time.monotonic()
     print("[wx-cli hook] ready", flush=True)
-    t = threading.Thread(target=_finish, daemon=True)
+    t = threading.Thread(target=_monitor, daemon=True)
     t.start()
 
 __lldb_init_module(lldb.debugger, dict())
@@ -793,10 +1729,614 @@ printf '%064d\n' 0 >&2
             .unwrap();
         assert!(output.status.success());
         let stderr = String::from_utf8(output.stderr).unwrap();
-        assert_eq!(stderr, "LLDB 正在附加，等待 180s（到期自动 detach）…\n");
+        assert!(stderr.contains("正在附加 lldb…"), "got stderr: {stderr}");
+        assert!(stderr.contains("未就绪即退出"), "got stderr: {stderr}");
+        assert!(
+            !stderr.contains("请现在在微信里操作"),
+            "must not prompt user before ready: {stderr}"
+        );
         assert!(!stderr.contains("987654321"));
         assert!(!stderr.contains("/usr/bin/true"));
         assert!(!stderr.contains(&std::process::id().to_string()));
+    }
+
+    struct SharedBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn make_test_diag() -> (DiagSink, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink: DiagSink = std::sync::Arc::new(std::sync::Mutex::new(Box::new(SharedBuffer(
+            std::sync::Arc::clone(&buf),
+        ))));
+        (sink, buf)
+    }
+
+    fn take_diag_string(buf: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>) -> String {
+        String::from_utf8(buf.lock().unwrap().clone()).unwrap()
+    }
+
+    fn make_fake_lldb(label: &str, body: &str) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "wx-hook-m13-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let program = root.join("fake-lldb");
+        std::fs::write(&program, body).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        (root, program)
+    }
+
+    #[test]
+    fn hook_normal_ready_heartbeat_summary_and_detach() {
+        let (root, program) = make_fake_lldb(
+            "normal",
+            r#"#!/bin/sh
+printf '(lldb) process attach --pid 1\n'
+printf '[wx-cli hook] attached\n'
+printf '[wx-cli hook] CCCryptorCreate locs=2\n'
+printf '[wx-cli hook] CCCrypt locs=1\n'
+printf '[wx-cli hook] skip CCCryptorCreateWithMode\n'
+printf '[wx-cli hook] CCCryptorCreateFromData locs=1\n'
+printf '[wx-cli hook] CCKeyDerivationPBKDF locs=1\n'
+printf '[wx-cli hook] CCHmacInit locs=1\n'
+printf '[wx-cli hook] CCHmac locs=1\n'
+printf '[wx-cli hook] skip EVP_CipherInit_ex\n'
+printf '[wx-cli hook] skip sqlite3_key\n'
+printf '[wx-cli hook] ready\n'
+printf '[wx-cli hook] key %064d\n' 7
+printf '[wx-cli hook] heartbeat elapsed=10 remaining=35 keys=1 hits=CCCryptorCreate:2/5,CCHmac:14\n'
+printf '[wx-cli hook] summary elapsed=45 keys=1 hits=CCCryptorCreate:3/7,CCCrypt:0/2,CCCryptorCreateWithMode:0/0,CCCryptorCreateFromData:0/0,CCHmac:20\n'
+printf '[wx-cli hook] detach start\n'
+printf '[wx-cli hook] detach done\n'
+"#,
+        );
+        let (diag, buf) = make_test_diag();
+        let keys = run_lldb_hook_with(&program, 1, 45, HookTimeouts::default(), diag).unwrap();
+        let expected_key = format!("{:064}", 7);
+        assert_eq!(keys, vec![expected_key.clone()]);
+
+        let out = take_diag_string(&buf);
+        assert!(out.contains("正在附加 lldb…"), "{out}");
+        assert!(out.contains("已附加到微信进程"), "{out}");
+        assert!(
+            out.contains("断点已解析: CCCryptorCreate (位置数=2, 取钥+计数)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("断点已解析: CCHmac (位置数=1, 仅计数)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("断点跳过: CCCryptorCreateWithMode (位置数=0)"),
+            "{out}"
+        );
+        let ready_idx = out.find("[hook] 已就绪").unwrap();
+        let action_idx = out.find("请现在在微信里操作").unwrap();
+        assert!(action_idx > ready_idx, "action prompt must follow ready");
+        assert!(out.contains("剩余 45s"), "{out}");
+        assert!(
+            out.contains("心跳（已运行 10s，剩余 35s，捕获候选 1 个）：CCCryptorCreate(32B:2, 其他:5), CCHmac(14)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("命中汇总（共监测 45s，捕获候选 1 个）：CCCryptorCreate(32B:3, 其他:7), CCCrypt(32B:0, 其他:2), CCCryptorCreateWithMode(32B:0, 其他:0), CCCryptorCreateFromData(32B:0, 其他:0), CCHmac(20)"),
+            "{out}"
+        );
+        assert!(out.contains("开始 detach"), "{out}");
+        assert!(out.contains("detach 完成"), "{out}");
+        assert!(out.contains("退出原因：正常结束（detach 完成"), "{out}");
+        assert!(
+            !out.contains(&expected_key),
+            "diagnostic output must never leak keys: {out}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hook_all_symbols_skipped_warns_at_ready() {
+        let (root, program) = make_fake_lldb(
+            "all-skip",
+            r#"#!/bin/sh
+printf '[wx-cli hook] attached\n'
+printf '[wx-cli hook] skip CCCryptorCreate\n'
+printf '[wx-cli hook] skip CCCrypt\n'
+printf '[wx-cli hook] skip CCCryptorCreateWithMode\n'
+printf '[wx-cli hook] skip CCCryptorCreateFromData\n'
+printf '[wx-cli hook] skip CCKeyDerivationPBKDF\n'
+printf '[wx-cli hook] skip CCHmacInit\n'
+printf '[wx-cli hook] skip CCHmac\n'
+printf '[wx-cli hook] skip EVP_CipherInit_ex\n'
+printf '[wx-cli hook] skip EVP_EncryptInit_ex\n'
+printf '[wx-cli hook] skip EVP_DecryptInit_ex\n'
+printf '[wx-cli hook] skip sqlite3_key\n'
+printf '[wx-cli hook] skip sqlite3_key_v2\n'
+printf '[wx-cli hook] ready\n'
+printf '[wx-cli hook] heartbeat elapsed=10 remaining=20 keys=0 hits=none\n'
+printf '[wx-cli hook] summary elapsed=30 keys=0 hits=CCCryptorCreate:0/0,CCCrypt:0/0,CCCryptorCreateWithMode:0/0,CCCryptorCreateFromData:0/0\n'
+printf '[wx-cli hook] detach start\n'
+printf '[wx-cli hook] detach done\n'
+"#,
+        );
+        let (diag, buf) = make_test_diag();
+        let keys = run_lldb_hook_with(&program, 1, 30, HookTimeouts::default(), diag).unwrap();
+        assert!(keys.is_empty());
+
+        let out = take_diag_string(&buf);
+        assert!(out.contains("已解析 0 个符号，跳过 12 个"), "{out}");
+        assert!(
+            out.contains("4 个核心 CommonCrypto 取钥符号均为 locs=0"),
+            "{out}"
+        );
+        assert!(out.contains("暂无命中"), "{out}");
+        assert!(out.contains("detach 完成"), "{out}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hook_never_ready_times_out_in_attaching_stage() {
+        let (root, program) = make_fake_lldb(
+            "never-ready",
+            r#"#!/bin/sh
+exec /bin/sleep 10
+"#,
+        );
+        let (diag, buf) = make_test_diag();
+        let timeouts = HookTimeouts {
+            attach_ready: Duration::from_millis(180),
+            run_grace: Duration::from_millis(200),
+            detach: Duration::from_millis(200),
+            term_grace: Duration::from_millis(50),
+        };
+        let err = run_lldb_hook_with(&program, 1, 30, timeouts, diag)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("附加/就绪超时"), "got err: {err}");
+
+        let out = take_diag_string(&buf);
+        assert!(out.contains("附加/就绪超时"), "{out}");
+        assert!(out.contains("卡在阶段：未就绪"), "{out}");
+        assert!(out.contains("退出原因：看门狗超时强杀"), "{out}");
+        assert!(
+            !out.contains("请现在在微信里操作"),
+            "must never prompt action when never ready: {out}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hook_attach_error_classified_from_stderr() {
+        let (root, program) = make_fake_lldb(
+            "attach-denied",
+            r#"#!/bin/sh
+printf 'error: attach failed: Not allowed to attach to process.\n' >&2
+exit 1
+"#,
+        );
+        let (diag, buf) = make_test_diag();
+        let err = run_lldb_hook_with(&program, 1, 30, HookTimeouts::default(), diag)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("权限不足或签名受限"), "got err: {err}");
+        assert!(
+            !err.contains("Not allowed to attach"),
+            "raw lldb stderr must not leak into anyhow error: {err}"
+        );
+
+        let out = take_diag_string(&buf);
+        assert!(
+            out.contains("lldb stderr: error: attach failed: Not allowed to attach to process."),
+            "{out}"
+        );
+        assert!(
+            out.contains("附加失败（原因类别：权限不足或签名受限）"),
+            "{out}"
+        );
+        assert!(!out.contains("请现在在微信里操作"), "{out}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hook_detach_stuck_killed_by_watchdog() {
+        let (root, program) = make_fake_lldb(
+            "detach-stuck",
+            r#"#!/bin/sh
+trap '' TERM
+printf '[wx-cli hook] attached\n'
+printf '[wx-cli hook] CCCryptorCreate locs=1\n'
+printf '[wx-cli hook] ready\n'
+printf '[wx-cli hook] summary elapsed=1 keys=0 hits=CCCryptorCreate:0/0\n'
+printf '[wx-cli hook] detach start\n'
+i=0
+while [ $i -lt 30 ]; do
+  /bin/sleep 0.1
+  i=$((i + 1))
+done
+"#,
+        );
+        let (diag, buf) = make_test_diag();
+        let timeouts = HookTimeouts {
+            attach_ready: Duration::from_secs(2),
+            run_grace: Duration::from_secs(2),
+            detach: Duration::from_millis(180),
+            term_grace: Duration::from_millis(50),
+        };
+        let err = run_lldb_hook_with(&program, 1, 1, timeouts, diag)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("detach 超时"), "got err: {err}");
+
+        let out = take_diag_string(&buf);
+        assert!(out.contains("已就绪"), "{out}");
+        assert!(out.contains("开始 detach"), "{out}");
+        assert!(out.contains("卡在阶段：detach 中"), "{out}");
+        assert!(out.contains("退出原因：看门狗超时强杀"), "{out}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hook_running_stuck_killed_by_watchdog() {
+        let (root, program) = make_fake_lldb(
+            "running-stuck",
+            r#"#!/bin/sh
+printf '[wx-cli hook] attached\n'
+printf '[wx-cli hook] CCCryptorCreate locs=1\n'
+printf '[wx-cli hook] ready\n'
+exec /bin/sleep 10
+"#,
+        );
+        let (diag, buf) = make_test_diag();
+        let timeouts = HookTimeouts {
+            attach_ready: Duration::from_secs(2),
+            run_grace: Duration::from_millis(180),
+            detach: Duration::from_millis(200),
+            term_grace: Duration::from_millis(50),
+        };
+        let err = run_lldb_hook_with(&program, 1, 0, timeouts, diag)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("运行阶段超时"), "got err: {err}");
+
+        let out = take_diag_string(&buf);
+        assert!(out.contains("卡在阶段：运行中"), "{out}");
+        assert!(out.contains("退出原因：看门狗超时强杀"), "{out}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hook_stderr_filtering_hex_and_truncation() {
+        let syn_hex = "a1".repeat(32); // 64 hex chars (32 bytes), synthetic
+        assert!(filter_lldb_stderr_line("warning: ignored").is_none());
+        assert!(filter_lldb_stderr_line("plain noise").is_none());
+        assert_eq!(
+            filter_lldb_stderr_line("error: attach failed: no such process").as_deref(),
+            Some("error: attach failed: no such process")
+        );
+        // Any >=64 hex string anywhere in the line drops the entire line, even past char 200.
+        assert!(filter_lldb_stderr_line(&format!("error: dump {syn_hex}")).is_none());
+        let long_prefix_with_tail_hex = format!("error: {} {syn_hex}", "z".repeat(220));
+        assert!(filter_lldb_stderr_line(&long_prefix_with_tail_hex).is_none());
+        // Long non-hex error line is truncated to <=200 chars safely.
+        let long_safe = format!("error: {}", "z".repeat(250));
+        let truncated = filter_lldb_stderr_line(&long_safe).unwrap();
+        assert_eq!(truncated.chars().count(), HOOK_STDERR_MAX_CHARS);
+        assert!(truncated.ends_with('…'));
+        // UTF-8 multibyte truncation must not panic.
+        let long_utf8 = format!("error: {}", "错".repeat(220));
+        let truncated_utf8 = filter_lldb_stderr_line(&long_utf8).unwrap();
+        assert_eq!(truncated_utf8.chars().count(), HOOK_STDERR_MAX_CHARS);
+
+        // End-to-end through fake-lldb stderr pipe
+        let (root, program) = make_fake_lldb(
+            "stderr-filter",
+            r#"#!/bin/sh
+hex=$(printf '%064d' 9)
+printf 'warning: should not appear\n' >&2
+printf 'error: secret %s\n' "$hex" >&2
+printf 'error: %s %s\n' "$(printf 'z%.0s' $(seq 1 210))" "$hex" >&2
+printf 'error: attach failed: no such process\n' >&2
+exit 1
+"#,
+        );
+        let (diag, buf) = make_test_diag();
+        let err = run_lldb_hook_with(&program, 1, 10, HookTimeouts::default(), diag)
+            .unwrap_err()
+            .to_string();
+        let leaked_hex = format!("{:064}", 9);
+        assert!(!err.contains(&leaked_hex));
+        assert!(err.contains("目标进程不存在"), "got err: {err}");
+
+        let out = take_diag_string(&buf);
+        assert!(
+            out.contains("lldb stderr: error: attach failed: no such process"),
+            "{out}"
+        );
+        assert!(!out.contains("should not appear"), "{out}");
+        assert!(!out.contains(&leaked_hex), "hex must be dropped: {out}");
+        assert!(!out.contains("error: secret"), "{out}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hook_count_and_protocol_lines_never_parsed_as_keys() {
+        let lines = [
+            "[wx-cli hook] attached",
+            "[wx-cli hook] CCCryptorCreate locs=2",
+            "[wx-cli hook] skip sqlite3_key",
+            "[wx-cli hook] ready",
+            "[wx-cli hook] heartbeat elapsed=10 remaining=35 keys=0 hits=CCCryptorCreate:1/2,CCHmac:3",
+            "[wx-cli hook] summary elapsed=45 keys=0 hits=CCCryptorCreate:1/2,CCCrypt:0/0,CCHmac:3",
+            "[wx-cli hook] detach start",
+            "[wx-cli hook] detach done",
+            "[wx-cli hook] detach err failed",
+            "[wx-cli hook] err something",
+            // Even a 64-hex string on a non-key line must NOT be parsed as a key.
+            &format!("[wx-cli hook] heartbeat elapsed=10 remaining=10 keys=0 hits={}", "ab".repeat(32)),
+            &format!("[wx-cli hook] summary elapsed=10 keys=0 hits={}", "cd".repeat(32)),
+        ];
+        for line in lines {
+            assert!(
+                parse_hook_key(line).is_none(),
+                "must not parse as key: {line}"
+            );
+        }
+        // Verify heartbeat and summary parsing explicitly
+        let hb = parse_hook_event(
+            "[wx-cli hook] heartbeat elapsed=20 remaining=160 keys=2 hits=CCCryptorCreate:4/1,EVP_CipherInit_ex:9",
+        )
+        .unwrap();
+        assert_eq!(
+            hb,
+            HookProtocolEvent::Heartbeat {
+                elapsed: 20,
+                remaining: 160,
+                keys: 2,
+                hits: vec![
+                    HookHitStat::Cc {
+                        symbol: "CCCryptorCreate".into(),
+                        len32: 4,
+                        other: 1,
+                    },
+                    HookHitStat::Probe {
+                        symbol: "EVP_CipherInit_ex".into(),
+                        count: 9,
+                    },
+                ],
+            }
+        );
+        let sum = parse_hook_event("[wx-cli hook] summary elapsed=180 keys=0 hits=none").unwrap();
+        assert_eq!(
+            sum,
+            HookProtocolEvent::Summary {
+                elapsed: 180,
+                keys: 0,
+                hits: vec![],
+            }
+        );
+    }
+
+    #[test]
+    fn hook_script_preserves_memory_read_and_detach_invariants() {
+        let script = lldb_hook_script(60);
+        // No disk I/O
+        assert!(!script.contains("open("));
+        assert!(!script.contains("keys.txt"));
+        // Must not use `__name__ + ".on_cc"` which resolves to `builtins.on_cc` under `script exec(...)`.
+        assert!(!script.contains("__name__"));
+        // lldb evaluates `...` inside a command line as an expression, which
+        // breaks the whole `script exec(...)` command.
+        assert!(!script.contains('`'));
+        assert!(script.contains("_bind_callback(bp, \"on_cc\", name)"));
+        assert!(script.contains("_bind_callback(bp, \"on_count\", name)"));
+        // Replaced unsafe background HandleCommand("process detach")
+        assert!(!script.contains("HandleCommand(\"process detach\")"));
+        assert!(script.contains("SendAsyncInterrupt()"));
+        assert!(script.contains("Detach(False)"));
+        // All 4 original symbols + 8 count-only symbols present
+        for sym in CC_KEY_SYMBOLS.iter().chain(COUNT_ONLY_SYMBOLS.iter()) {
+            assert!(script.contains(sym), "missing symbol {sym}");
+        }
+        // Exactly one ReadMemory site (the original _try_read for key_len == 32)
+        assert_eq!(script.matches("ReadMemory").count(), 1);
+        // Count-only callback must not access registers or memory
+        let on_count_start = script.find("def on_count(").unwrap();
+        let on_count_end = script[on_count_start..].find("\ndef ").unwrap() + on_count_start;
+        let on_count_body = &script[on_count_start..on_count_end];
+        assert!(!on_count_body.contains("ReadMemory"));
+        assert!(!on_count_body.contains("FindRegister"));
+    }
+
+    #[test]
+    fn hook_script_python_mock_execution_and_detach_safety() {
+        let script_json = serde_json::to_string(&lldb_hook_script(30)).unwrap();
+        let harness = format!(
+            r#"
+import io, sys, types
+
+class SBError:
+    def __init__(self, ok=True, msg=""):
+        self._ok = ok
+        self._msg = msg
+    def Success(self): return self._ok
+    def Fail(self): return not self._ok
+    def GetCString(self): return self._msg
+
+class SBStructuredData:
+    pass
+
+class FakeReg:
+    def __init__(self, val): self._v = val
+    def GetValueAsUnsigned(self): return self._v
+
+class FakeBp:
+    def __init__(self, bid, locs):
+        self._id = bid
+        self._locs = locs
+        self.cb = None
+        self.auto_continue = False
+    def GetID(self): return self._id
+    def GetNumLocations(self): return self._locs
+    def SetScriptCallbackFunction(self, fn, extra=None):
+        self.cb = fn
+        return SBError(True)
+    def SetAutoContinue(self, v): self.auto_continue = v
+
+class FakeBpLoc:
+    def __init__(self, bp): self._bp = bp
+    def GetBreakpoint(self): return self._bp
+
+class FakeFrame:
+    def __init__(self, process, regs, forbid_regs=False):
+        self._p = process
+        self._regs = regs
+        self._forbid = forbid_regs
+    def GetThread(self):
+        p = self._p
+        return types.SimpleNamespace(GetProcess=lambda: p)
+    def FindRegister(self, name):
+        if self._forbid:
+            raise AssertionError("count-only callback must not read registers")
+        return FakeReg(self._regs.get(name, 0))
+
+class FakeProcess:
+    def __init__(self, target, detach_ok=True):
+        self._t = target
+        self._state = 5  # eStateStopped
+        self.detach_ok = detach_ok
+        self.continued = 0
+        self.detached = 0
+        self.reads = 0
+        self._syn_key = bytes([0x12] * 32)
+    def IsValid(self): return True
+    def GetProcessID(self): return 42
+    def GetTarget(self): return self._t
+    def GetState(self): return self._state
+    def ReadMemory(self, ptr, size, err):
+        self.reads += 1
+        assert size == 32
+        return self._syn_key
+    def Stop(self):
+        self._state = 5
+        return SBError(True)
+    def Continue(self):
+        self.continued += 1
+        self._state = 6
+        return SBError(True)
+    def SendAsyncInterrupt(self):
+        self._state = 5
+    def Detach(self, keep_stopped=False):
+        assert keep_stopped is False
+        self.detached += 1
+        if self.detach_ok:
+            self._state = 9
+            return SBError(True)
+        return SBError(False, "synthetic detach error")
+
+class FakeTarget:
+    def __init__(self, detach_ok=True):
+        self._next_id = 1
+        self.bps = dict()
+        self.deleted = 0
+        self._p = FakeProcess(self, detach_ok=detach_ok)
+    def IsValid(self): return True
+    def GetProcess(self): return self._p
+    def GetTriple(self): return "arm64-apple-macosx"
+    def BreakpointCreateByName(self, name):
+        locs = 1 if name in ("CCCryptorCreate", "CCCryptorCreateWithMode", "CCHmac") else 0
+        bp = FakeBp(self._next_id, locs)
+        self._next_id += 1
+        self.bps[name] = bp
+        return bp
+    def DeleteAllBreakpoints(self):
+        self.deleted += 1
+        return True
+
+def run_case(detach_ok):
+    target = FakeTarget(detach_ok=detach_ok)
+    mod = types.ModuleType("lldb")
+    mod.SBError = SBError
+    mod.SBStructuredData = SBStructuredData
+    mod.LLDB_INVALID_PROCESS_ID = 0
+    mod.eStateInvalid = 0
+    mod.eStateStopped = 5
+    mod.eStateRunning = 6
+    mod.eStateCrashed = 8
+    mod.eStateDetached = 9
+    mod.eStateExited = 10
+    mod.debugger = types.SimpleNamespace(GetSelectedTarget=lambda: target)
+    sys.modules["lldb"] = mod
+    ns = dict()
+    buf = io.StringIO()
+    old_stdout = sys.stdout
+    sys.stdout = buf
+    try:
+        exec({script_json}, ns)
+        p = target.GetProcess()
+        # Hit CCCryptorCreate with keyLength=32 and keyLength=16
+        bp_cc = target.bps["CCCryptorCreate"]
+        assert bp_cc.cb == "on_cc"
+        ns["on_cc"](FakeFrame(p, {{"x3": 0x1000, "x4": 32, "x5": 0, "x6": 0}}), FakeBpLoc(bp_cc), {{}})
+        ns["on_cc"](FakeFrame(p, {{"x3": 0x1000, "x4": 16, "x5": 0, "x6": 0}}), FakeBpLoc(bp_cc), {{}})
+        # Hit CCCryptorCreateWithMode with keyLength=32 on x6
+        bp_mode = target.bps["CCCryptorCreateWithMode"]
+        assert bp_mode.cb == "on_cc"
+        ns["on_cc"](FakeFrame(p, {{"x3": 0, "x4": 0, "x5": 0x2000, "x6": 32}}), FakeBpLoc(bp_mode), {{}})
+        # Hit count-only CCHmac twice: must NOT touch registers or memory
+        reads_before = p.reads
+        bp_hmac = target.bps["CCHmac"]
+        assert bp_hmac.cb == "on_count"
+        ns["on_count"](FakeFrame(p, {{}}, forbid_regs=True), FakeBpLoc(bp_hmac), {{}})
+        ns["on_count"](FakeFrame(p, {{}}, forbid_regs=True), FakeBpLoc(bp_hmac), {{}})
+        assert p.reads == reads_before
+        ns["_wx_finish"]()
+    finally:
+        sys.stdout = old_stdout
+    return buf.getvalue(), target
+
+out_ok, t_ok = run_case(detach_ok=True)
+assert "[wx-cli hook] attached" in out_ok, out_ok
+assert "[wx-cli hook] ready" in out_ok, out_ok
+assert "[wx-cli hook] key " + ("12" * 32) in out_ok, out_ok
+assert "CCCryptorCreate:1/1" in out_ok, out_ok
+assert "CCCryptorCreateWithMode:1/0" in out_ok, out_ok
+assert "CCHmac:2" in out_ok, out_ok
+assert "[wx-cli hook] detach start" in out_ok, out_ok
+assert "[wx-cli hook] detach done" in out_ok, out_ok
+assert t_ok.deleted == 1
+assert t_ok.GetProcess().detached == 1
+assert t_ok.GetProcess().continued == 0
+
+out_fail, t_fail = run_case(detach_ok=False)
+assert "[wx-cli hook] detach err synthetic detach error" in out_fail, out_fail
+# Crucial safety check: on detach failure while stopped, process.Continue() MUST be called
+assert t_fail.GetProcess().continued == 1, "must resume stopped process when detach fails"
+"#
+        );
+        let output = Command::new("python3")
+            .args(["-c", &harness])
+            .output()
+            .expect("python3 should be available on macOS");
+        assert!(
+            output.status.success(),
+            "python mock failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
