@@ -325,14 +325,65 @@ pub fn parse_keys(value: &serde_json::Value) -> Result<BTreeMap<String, String>>
     }
     Ok(keys)
 }
-/// Used only after dropping sudo privileges to the invoking user.
-pub fn stage_pending(db_dir: &Path, path: &Path, keys: &BTreeMap<String, String>) -> Result<()> {
+fn pending_value(db_dir: &Path, keys: &BTreeMap<String, String>) -> Result<serde_json::Value> {
     for (rel, key) in keys {
         account(db_dir, rel)?;
         validate(key)?;
     }
     let mut value = serde_json::to_value(keys)?;
     value["_account"] = serde_json::json!(account_hash(db_dir));
+    Ok(value)
+}
+
+const MAX_HANDOFF: u64 = 1024 * 1024;
+
+pub fn emit_pending(
+    db_dir: &Path,
+    keys: &BTreeMap<String, String>,
+    mut out: impl std::io::Write,
+) -> Result<()> {
+    anyhow::ensure!(!keys.is_empty(), "未获得可交接的密钥");
+    let mut line = serde_json::to_vec(&pending_value(db_dir, keys)?)?;
+    line.push(b'\n');
+    anyhow::ensure!(line.len() as u64 <= MAX_HANDOFF, "交接数据超过 1 MiB");
+    out.write_all(&line)?;
+    out.flush()?;
+    Ok(())
+}
+
+pub fn import_stdin(db_dir: &Path, input: impl std::io::Read) -> Result<()> {
+    let keys = read_handoff(db_dir, input, is_root())?;
+    write_all(&Keychain, db_dir, &keys)
+}
+
+fn read_handoff(
+    db_dir: &Path,
+    input: impl std::io::Read,
+    root: bool,
+) -> Result<BTreeMap<String, String>> {
+    use std::io::Read;
+    anyhow::ensure!(!root, "请以普通用户身份导入");
+    let mut bytes = Vec::new();
+    input.take(MAX_HANDOFF + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() as u64 <= MAX_HANDOFF, "交接数据超过 1 MiB");
+    let mut keys: BTreeMap<String, String> =
+        serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("交接数据格式错误"))?;
+    anyhow::ensure!(
+        keys.remove("_account") == Some(account_hash(db_dir)),
+        "交接账号与配置不符"
+    );
+    anyhow::ensure!(!keys.is_empty(), "交接数据缺少密钥");
+    crate::config::validate_key_paths(&keys.keys().cloned().collect::<Vec<_>>())?;
+    for (rel, key) in &keys {
+        account(db_dir, rel)?;
+        validate(key)?;
+    }
+    Ok(keys)
+}
+
+/// Used only after dropping sudo privileges to the invoking user.
+pub fn stage_pending(db_dir: &Path, path: &Path, keys: &BTreeMap<String, String>) -> Result<()> {
+    let value = pending_value(db_dir, keys)?;
     crate::disk::atomic_write(path, serde_json::to_vec_pretty(&value)?)?;
     #[cfg(unix)]
     {
@@ -343,15 +394,15 @@ pub fn stage_pending(db_dir: &Path, path: &Path, keys: &BTreeMap<String, String>
 }
 
 pub fn migrate_file(store: &impl KeyStore, db_dir: &Path, path: &Path) -> Result<()> {
-    if !path.exists() {
+    if !path.try_exists()? {
         return Ok(());
     }
     let value: serde_json::Value =
         serde_json::from_slice(&std::fs::read(path)?).context("密钥文件格式错误")?;
-    if let Some(hash) = value.get("_account").and_then(|v| v.as_str()) {
-        if hash != account_hash(db_dir) {
-            bail!("待迁移密钥所属账号与配置不同；请恢复取钥时的配置后重试")
-        }
+    if (value.get("_account").is_some() || path.ends_with("pending_keys.json"))
+        && value.get("_account").and_then(|v| v.as_str()) != Some(account_hash(db_dir).as_str())
+    {
+        bail!("待迁移密钥所属账号与配置不同；请恢复取钥时的配置后重试")
     }
     let keys = parse_keys(&value)?;
     write_all(store, db_dir, &keys)?;
@@ -540,7 +591,7 @@ mod tests {
         let path = tmp.join("pending_keys.json");
         std::fs::write(
             &path,
-            serde_json::to_vec(&serde_json::json!({"test.db":{"enc_key":"ab".repeat(32)}}))
+            serde_json::to_vec(&serde_json::json!({"_account":account_hash(&tmp),"test.db":{"enc_key":"ab".repeat(32)}}))
                 .unwrap(),
         )
         .unwrap();
@@ -562,6 +613,24 @@ mod tests {
         assert!(!path.exists());
         assert_eq!(read_all(&s, &tmp).unwrap().len(), 1);
         std::fs::remove_dir_all(tmp).unwrap();
+    }
+    #[test]
+    fn handoff_is_bounded_and_account_bound() {
+        let db = Path::new("synthetic/db_storage");
+        let keys = BTreeMap::from([("test.db".into(), "ab".repeat(32))]);
+        let mut line = vec![];
+        emit_pending(db, &keys, &mut line).unwrap();
+        assert_eq!(line.iter().filter(|&&b| b == b'\n').count(), 1);
+        assert!(read_handoff(db, &line[..], false).is_ok_and(|k| k == keys));
+        assert!(read_handoff(db, &line[..], true).is_err());
+        assert!(read_handoff(Path::new("other/db_storage"), &line[..], false).is_err());
+        let bad = serde_json::json!({"_account":account_hash(db),"test.db":"z".repeat(64)});
+        assert!(read_handoff(db, bad.to_string().as_bytes(), false).is_err());
+        assert!(read_handoff(db, b"{}".as_slice(), false).is_err());
+        line.resize(MAX_HANDOFF as usize, b' ');
+        assert!(read_handoff(db, &line[..], false).is_ok());
+        line.push(b' ');
+        assert!(read_handoff(db, &line[..], false).is_err());
     }
     #[test]
     fn pending_is_private_and_bound_to_the_extracted_account() {

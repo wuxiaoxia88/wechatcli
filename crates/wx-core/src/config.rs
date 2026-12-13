@@ -582,7 +582,7 @@ mod key_paths_tests {
     }
 }
 
-fn validate_key_paths(paths: &[String]) -> Result<()> {
+pub(crate) fn validate_key_paths(paths: &[String]) -> Result<()> {
     for rel in paths {
         anyhow::ensure!(
             !rel.is_empty()

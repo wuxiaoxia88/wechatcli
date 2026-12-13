@@ -110,9 +110,10 @@ CLI 和 MCP 通过 Unix socket 连接同一个按需启动的 daemon，不安装
 
 ~/.wechatcli/ 白名单：config.json、state.db（含 -wal/-shm）、logs/、models/、
 daemon.pid、daemon.sock、daemon.lock、daemon.status、Windows 的 keys.dpapi、
-root 提取后等待迁移的 pending_keys.json。
-pending_keys.json 是既有 sudo 取钥交接机制的临时敏感文件，不是长期存储；
-普通用户成功迁移到 Keychain 后删除，失败时保留以便重试。
+旧版 sudo 取钥路径的临时文件 pending_keys.json。
+临时副本脚本通过进程管道将密钥直接交给普通用户导入 Keychain。
+旧路径的明文文件迁移成功后删除，失败时保留。若 wx doctor 报告残留，
+运行 wx keychain authorize 重试。账号变更时先确认旧密钥不再需要，再删除该文件。
 
 日志最多 20 MiB；journal 默认最多 50 万行；模型约 230 MB，独立下载，
 权重采用 FunASR 模型许可，不随程序分发。除模型外默认总配额 200 MiB，
