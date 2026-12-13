@@ -252,6 +252,10 @@ pub fn scan_keys_with_options(
                     .collect();
                 let hooked_entries = match_key_hexes(db_dir, &hooked, &[], &missing_salts);
                 drop(hooked); // Do not retain unmatched candidates after validation.
+                for e in &hooked_entries {
+                    // Database paths only; never key material.
+                    eprintln!("[hook] 已匹配: {}", e.db_name);
+                }
                 let mut by_name: std::collections::BTreeMap<String, KeyEntry> = entries
                     .into_iter()
                     .map(|e| (e.db_name.clone(), e))
@@ -1268,7 +1272,7 @@ fn handle_hook_event(
             emit_diag(
                 diag,
                 &format!(
-                    "[hook] 请现在在微信里操作（打开未加载会话、滚动历史或查看图片/文件；已打开的库不会重触发，必要时可在登录界面启动提取后再登录），剩余 {seconds}s。"
+                    "[hook] 请现在在微信里操作：如果微信还停在登录界面，现在扫码登录；然后打开有图片的会话、点开大图（hook 就绪前已打开的库不会再被捕获），剩余 {seconds}s。"
                 ),
             );
         }

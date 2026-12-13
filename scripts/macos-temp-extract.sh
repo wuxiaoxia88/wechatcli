@@ -66,7 +66,7 @@ if [ "$MODE" = "dry-run" ]; then
     echo "4. xattr -dr com.apple.quarantine <TMP_DIR>/WeChat.app"
     echo "5. codesign -d --entitlements - --xml $APP > <TMP_DIR>/ent.plist && codesign --force --deep --sign - --entitlements <TMP_DIR>/ent.plist <TMP_DIR>/WeChat.app   # 仅签临时副本并保留官方 entitlements（沙盒等），绝不签官方包"
     echo "6. open -n <TMP_DIR>/WeChat.app   # 必须经 LaunchServices 启动，直接执行二进制会崩溃"
-    echo "7. sudo \"$WX\" key extract --hook-seconds $HOOK_SECONDS     # 登录临时副本并浏览图片，回终端按回车后再扫描"
+    echo "7. sudo \"$WX\" key extract --hook-seconds $HOOK_SECONDS     # 临时副本停在登录界面时启动；hook 就绪后再登录并浏览图片"
     echo "8. trap 自动退出临时副本进程并 rm -rf <TMP_DIR>"
     echo "9. \"$WX\" keychain authorize && \"$WX\" doctor --json"
     echo "10. 正常重新打开官方 /Applications/WeChat.app（截图等功能完全不受影响）"
@@ -145,19 +145,16 @@ if [ -z "$TEMP_PID" ]; then
 fi
 sleep 3
 
-# 先让微信把库加载进内存，再扫描：冷启动时内存里没有密钥，过早扫描会一无所获。
+# 必须在登录前启动 hook：微信在登录时打开各个数据库，库打开时的解密调用是取钥时机；
+# 先登录再启动 hook 会错过已打开的库（4.2.1 上内存扫描匹配不到密钥，只能靠 hook）。
 echo ""
-echo "[temp-extract] 请在刚弹出的【临时微信】窗口中完成以下操作："
-echo "  1) 扫码登录；"
-echo "  2) 打开 2~3 个有图片的聊天，点开几张图片看大图；"
-echo "  3) 再往上翻一些旧的图片消息并点开（触发图片资源库解密）。"
-echo "  完成后回到本终端按回车，开始扫描密钥。"
-printf "[temp-extract] 登录并浏览完图片后按回车继续... "
-# 从控制终端读取，避免受脚本 stdin 影响；非交互环境下回退为等待一段时间。
+echo "[temp-extract] 请让【临时微信】停留在扫码登录界面，先不要登录。"
+echo "  回到本终端按回车并输入 sudo 密码；等出现“请现在在微信里操作”后，"
+echo "  再扫码登录，打开几个有图片的聊天并点开大图。"
+printf "[temp-extract] 保持在登录界面，按回车开始... "
+# 从控制终端读取，避免受脚本 stdin 影响；非交互环境下不等待。
 if [ -r /dev/tty ]; then
     read -r _ < /dev/tty || true
-else
-    sleep 60
 fi
 
 echo "[temp-extract] 启动密钥提取（内存扫描 + LLDB 冷分片兜底）..."
