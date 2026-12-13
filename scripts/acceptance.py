@@ -207,7 +207,7 @@ def main():
             ("sync_status", {}),
             
         ]
-        expected = {name for name, _ in calls} | {"sync_pull", "sync_ack", "transcribe_voice", "ocr_image"}
+        expected = {name for name, _ in calls} | {"new_messages", "sync_pull", "sync_ack", "transcribe_voice", "ocr_image"}
         if {tool["name"] for tool in listing["tools"]} != expected:
             raise RuntimeError("tool_list_mismatch")
         for name, parameters in calls:

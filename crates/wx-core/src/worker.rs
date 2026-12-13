@@ -24,6 +24,20 @@ pub struct ErrorCodes {
     pub aborted: (&'static str, &'static str),
 }
 
+const MAX_RETIRED: usize = 4;
+fn retirement_slots() -> Arc<tokio::sync::Semaphore> {
+    // Tests create unrelated fake daemons concurrently.
+    #[cfg(not(test))]
+    {
+        static SLOTS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+        SLOTS
+            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_RETIRED)))
+            .clone()
+    }
+    #[cfg(test)]
+    Arc::new(tokio::sync::Semaphore::new(MAX_RETIRED))
+}
+
 const QUEUED: u8 = 0;
 const RUNNING: u8 = 1;
 const FINISHED: u8 = 2;
@@ -39,6 +53,7 @@ struct Job<I, O> {
 type RunJob<I, O, B> = dyn Fn(&mut B, I, Instant) -> Result<O> + Send + Sync;
 
 struct Workers<I, O, B> {
+    slots: Arc<tokio::sync::Semaphore>,
     jobs: crossbeam_channel::Receiver<Job<I, O>>,
     factory: Box<dyn Fn() -> Result<B> + Send + Sync>,
     run: Box<RunJob<I, O, B>>,
@@ -62,28 +77,39 @@ impl<I: Send + 'static, O: Send + 'static, B: 'static> Drop for Cancel<I, O, B> 
         {
             return;
         }
-        if Instant::now() >= self.deadline {
-            self.workers.replace_if_running(&self.state);
-        } else {
-            // A disconnected client still leaves a native call running until its deadline.
-            let workers = self.workers.clone();
-            let state = self.state.clone();
-            let deadline = self.deadline;
-            self.runtime.spawn(async move {
-                tokio::time::sleep_until(deadline.into()).await;
-                workers.replace_if_running(&state);
-            });
+        let workers = self.workers.clone();
+        let state = self.state.clone();
+        let deadline = self.deadline;
+        if Instant::now() >= deadline {
+            if let Ok(slot) = workers.slots.clone().try_acquire_owned() {
+                workers.replace_if_running(&state, slot);
+                return;
+            }
         }
+        // Other in-flight calls can time out while all replacement slots are
+        // taken. Allow them to finish normally until a slot becomes free.
+        self.runtime.spawn(async move {
+            tokio::time::sleep_until(deadline.into()).await;
+            if state.load(Ordering::Acquire) == RUNNING {
+                if let Ok(slot) = workers.slots.clone().acquire_owned().await {
+                    workers.replace_if_running(&state, slot);
+                }
+            }
+        });
     }
 }
 
 impl<I: Send + 'static, O: Send + 'static, B: 'static> Workers<I, O, B> {
-    fn replace_if_running(self: &Arc<Self>, state: &AtomicU8) {
+    fn replace_if_running(
+        self: &Arc<Self>,
+        state: &AtomicU8,
+        slot: tokio::sync::OwnedSemaphorePermit,
+    ) {
         if state
             .compare_exchange(RUNNING, RETIRED, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
-            // The retired worker must never take another job, even if its native call returns.
+            slot.forget();
             self.spawn();
         }
     }
@@ -141,7 +167,10 @@ impl<I: Send + 'static, O: Send + 'static, B: 'static> Workers<I, O, B> {
                             )
                             .is_err()
                         {
-                            break;
+                            // Release only after the retired backend has been dropped.
+                            drop(backend);
+                            workers.slots.add_permits(1);
+                            return;
                         }
                         let result = if Instant::now() < job.deadline {
                             result
@@ -183,6 +212,7 @@ impl<I: Send + 'static, O: Send + 'static, B: 'static> WorkerQueue<I, O, B> {
     {
         let (sender, receiver) = crossbeam_channel::bounded::<Job<I, O>>(queue_length);
         let workers = Arc::new(Workers {
+            slots: retirement_slots(),
             jobs: receiver,
             factory: Box::new(factory),
             run: Box::new(run),
@@ -201,6 +231,11 @@ impl<I: Send + 'static, O: Send + 'static, B: 'static> WorkerQueue<I, O, B> {
     }
 
     pub async fn submit(&self, input: I) -> Result<O> {
+        if self.workers.slots.available_permits() == 0 {
+            let mut error = Error::new("worker_unavailable", "识别后端不可用");
+            error.hint = Some("识别后端反复无响应，重启 daemon 后重试".into());
+            return Err(error.into());
+        }
         let state = Arc::new(AtomicU8::new(QUEUED));
         let deadline = Instant::now() + self.timeout;
         let (reply, rx) = tokio::sync::oneshot::channel();
@@ -347,6 +382,50 @@ where
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[tokio::test]
+    async fn blocked_backends_are_bounded_and_recover() {
+        let (release, block) = crossbeam_channel::unbounded::<()>();
+        let codes = ErrorCodes {
+            full: ("full", ""),
+            disconnected: ("closed", ""),
+            timeout: ("timeout", ""),
+            aborted: ("aborted", ""),
+        };
+        let q = WorkerQueue::spawn(
+            1,
+            4,
+            Duration::from_secs(1),
+            Duration::from_millis(100),
+            codes,
+            || Ok(()),
+            move |_, hang, _| {
+                if hang {
+                    let _ = block.recv();
+                }
+                Ok(())
+            },
+        );
+        for _ in 0..MAX_RETIRED {
+            assert_eq!(
+                Error::from_anyhow(&q.submit(true).await.unwrap_err()).code,
+                "timeout"
+            );
+        }
+        let e = Error::from_anyhow(&q.submit(false).await.unwrap_err());
+        assert_eq!(e.code, "worker_unavailable");
+        assert!(e.hint.is_some());
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while q.workers.slots.available_permits() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        q.submit(false).await.unwrap();
+        drop(release);
+    }
 
     #[tokio::test]
     async fn shared_failure_runs_once_and_later_requests_can_retry() {

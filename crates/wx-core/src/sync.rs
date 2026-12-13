@@ -1,4 +1,6 @@
 //! Single-writer journal ingestion and explicit consumer acknowledgements.
+pub const CLI_NEW: &str = "__new_messages_cli__";
+pub const MCP_NEW: &str = "__new_messages_mcp__";
 use crate::{cache::DbCache, model::Meta, state::State};
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension};
@@ -480,6 +482,21 @@ impl Sync {
             })?),
         )
     }
+    /// An auto-ack page may contain entries beyond its safe prefix.
+    pub fn page_cursors(
+        &self,
+        page: &crate::model::ListResponse<SyncEvent>,
+    ) -> Result<Vec<String>> {
+        let safe = self.decode(
+            page.next_cursor
+                .as_deref()
+                .ok_or_else(|| cursor_error("invalid_cursor"))?,
+        )?;
+        page.data
+            .iter()
+            .map(|e| self.cursor(e.seq.min(safe)))
+            .collect()
+    }
     fn decode(&self, cursor: &str) -> Result<i64> {
         use base64::Engine;
         if cursor.len() > 4096 {
@@ -573,7 +590,15 @@ impl Sync {
             match self.consumer_seq(name)? {
                 Some(seq) => seq,
                 None => {
-                    let seq = self.state.head()?;
+                    let inherited = if auto_ack && matches!(name, CLI_NEW | MCP_NEW) {
+                        self.consumer_seq("__new_messages__")?
+                    } else {
+                        None
+                    };
+                    let seq = match inherited {
+                        Some(seq) => seq,
+                        None => self.state.head()?,
+                    };
                     self.reserve_metadata()?;
                     self.state.conn.execute(
                         "INSERT INTO consumer VALUES (?1,?2,?3,?4,?4)",
@@ -585,7 +610,7 @@ impl Sync {
                         ],
                     )?;
                     meta.context = Some(
-                        serde_json::json!({"consumer_created":true,"notice":"新 consumer 从当前开始"}),
+                        serde_json::json!({"consumer_created":true,"notice":if inherited.is_some() {"已继承旧消费进度"} else {"新 consumer 从当前开始"}}),
                     );
                     seq
                 }
@@ -1132,6 +1157,11 @@ mod tests {
         assert!(page.data[0].message.is_some());
         assert!(page.data[1].message.is_none());
         assert!(page.data[2].message.is_some());
+        assert!(sync
+            .page_cursors(&page)
+            .unwrap()
+            .iter()
+            .all(|c| Some(c) == page.next_cursor.as_ref()));
         assert_eq!(
             sync.decode(page.next_cursor.as_deref().unwrap()).unwrap(),
             page.data[0].seq
@@ -1208,6 +1238,46 @@ mod tests {
             sync.decode(revoked.next_cursor.as_deref().unwrap())
                 .unwrap(),
             revoked.data[0].seq
+        );
+    }
+
+    #[tokio::test]
+    async fn new_messages_inherit_once_and_retry_independently() {
+        let (f, db, mut s) = setup().await;
+        let w = writer(&f);
+        let n = names();
+        let old = "__new_messages__";
+        s.pull(&db, &n, Some(old), None, 10).await.unwrap();
+        insert(&w, 3);
+        s.poll(&db).await.unwrap();
+        let cursor = s
+            .pull(&db, &n, Some(old), None, 1)
+            .await
+            .unwrap()
+            .next_cursor
+            .unwrap();
+        s.ack(old, &cursor).unwrap();
+        for name in [CLI_NEW, CLI_NEW, MCP_NEW] {
+            let page = s.pull_for_auto_ack(&db, &n, name, 10).await.unwrap();
+            assert_eq!(page.data.len(), 2);
+            assert_eq!(page.data[0].seq, s.decode(&cursor).unwrap() + 1);
+        }
+        let end = s.cursor(s.state.head().unwrap()).unwrap();
+        s.ack(CLI_NEW, &end).unwrap();
+        s.ack(old, &end).unwrap();
+        assert!(s
+            .pull_for_auto_ack(&db, &n, CLI_NEW, 10)
+            .await
+            .unwrap()
+            .data
+            .is_empty());
+        assert_eq!(
+            s.pull_for_auto_ack(&db, &n, MCP_NEW, 10)
+                .await
+                .unwrap()
+                .data
+                .len(),
+            2
         );
     }
 

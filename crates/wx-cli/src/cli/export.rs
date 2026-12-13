@@ -18,6 +18,7 @@ pub fn cmd_export(
     let (with_meta, debug_source) = opts.request_flags();
 
     let req = Request::History {
+        mcp: None,
         transcribe: false,
         ocr: false,
         cursor: None,

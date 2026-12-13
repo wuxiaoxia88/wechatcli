@@ -1,7 +1,7 @@
 //! Keep stdin half-close separate from completion of accepted requests.
+use crate::ipc::read_frame;
 use rmcp::{model::*, transport::Transport, RoleServer};
 use serde_json::{json, Value};
-use std::io::BufRead;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -12,7 +12,7 @@ use tokio::{
 };
 
 pub(super) struct Stdio {
-    input: mpsc::Receiver<std::io::Result<Option<String>>>,
+    input: mpsc::Receiver<std::io::Result<Option<Result<String, wx_core::Error>>>>,
     output: Arc<Mutex<tokio::io::Stdout>>,
     pending: Arc<AtomicUsize>,
     completed: Arc<Notify>,
@@ -26,9 +26,9 @@ impl Stdio {
             .name("wx-mcp-stdin".into())
             .spawn(move || {
                 let stdin = std::io::stdin();
-                let mut lines = stdin.lock().lines();
+                let mut lines = stdin.lock();
                 loop {
-                    let line = lines.next().transpose();
+                    let line = read_frame(&mut lines);
                     let finished = !matches!(&line, Ok(Some(_)));
                     if tx.blocking_send(line).is_err() || finished {
                         break;
@@ -91,7 +91,11 @@ impl Transport<RoleServer> for Stdio {
     async fn receive(&mut self) -> Option<ClientJsonRpcMessage> {
         loop {
             let line = match self.input.recv().await {
-                Some(Ok(Some(line))) => line,
+                Some(Ok(Some(Ok(line)))) => line,
+                Some(Ok(Some(Err(error)))) => {
+                    self.write(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32602,"message":"invalid_argument","data":error}}));
+                    continue;
+                }
                 Some(Ok(None)) | None => {
                     // rmcp closes immediately on None, cancelling outstanding handlers.
                     // Register before checking so a concurrent final flush cannot be missed.

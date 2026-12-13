@@ -2,6 +2,136 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 
+pub const MAX_LINE: usize = 8 * 1024 * 1024;
+
+pub fn line_error() -> wx_core::Error {
+    wx_core::Error::new("invalid_argument", "输入行无效或超过 8 MiB")
+}
+
+// Keep the unread suffix in the buffered reader, even when discarding a frame.
+#[derive(Default)]
+pub struct Frame {
+    bytes: Vec<u8>,
+    invalid: bool,
+    newline: bool,
+}
+impl Frame {
+    pub fn consume(&mut self, buf: &[u8]) -> (usize, bool) {
+        let n = buf.iter().position(|b| *b == b'\n').unwrap_or(buf.len());
+        self.newline = n < buf.len();
+        if self.bytes.len() + n > MAX_LINE + 1 {
+            self.invalid = true;
+        }
+        if !self.invalid {
+            self.bytes.extend_from_slice(&buf[..n]);
+        }
+        (
+            n + usize::from(self.newline),
+            self.newline || buf.is_empty(),
+        )
+    }
+    pub fn finish(mut self) -> Option<Result<String, wx_core::Error>> {
+        if !self.newline && self.bytes.is_empty() && !self.invalid {
+            return None;
+        }
+        if self.newline && self.bytes.last() == Some(&b'\r') {
+            self.bytes.pop();
+        }
+        Some(if self.invalid || self.bytes.len() > MAX_LINE {
+            Err(line_error())
+        } else {
+            String::from_utf8(self.bytes).map_err(|_| line_error())
+        })
+    }
+}
+pub fn read_frame(
+    reader: &mut impl std::io::BufRead,
+) -> std::io::Result<Option<Result<String, wx_core::Error>>> {
+    let mut frame = Frame::default();
+    loop {
+        let buf = reader.fill_buf()?;
+        let (n, done) = frame.consume(buf);
+        reader.consume(n);
+        if done {
+            return Ok(frame.finish());
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct McpPage {
+    pub reduced: bool,
+}
+
+pub const MCP_BYTES: usize = 256 * 1024;
+
+/// Size the public JSON envelope after enrichment, before sending it over IPC.
+/// Each boundary resumes just after the corresponding row.
+pub fn fit_mcp_page(value: &mut Value, reduced: bool, boundaries: &[String]) -> anyhow::Result<()> {
+    use serde_json::json;
+    use wx_core::Error;
+    fn size(v: &Value) -> serde_json::Result<usize> {
+        // Avoid allocating a second copy of the full enriched response.
+        #[derive(Default)]
+        struct Count(usize);
+        impl std::io::Write for Count {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0 += b.len();
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut count = Count::default();
+        serde_json::to_writer(&mut count, v)?;
+        Ok(count.0)
+    }
+    if !reduced && size(value)? <= MCP_BYTES {
+        return Ok(());
+    }
+    if value["meta"]["truncated"] != true {
+        value["meta"]["truncated"] = json!(true);
+        value["meta"]["warnings"]
+            .as_array_mut()
+            .ok_or_else(|| Error::new("internal", "meta 无效"))?
+            .push(
+                json!({"code":"truncated","message":"响应达到上限；如有 next_cursor，请继续分页"}),
+            );
+    }
+    if reduced && size(value)? <= MCP_BYTES {
+        return Ok(());
+    }
+    let too_large = || Error::new("response_too_large", "响应过大，请缩小查询范围");
+    if boundaries.is_empty() {
+        return Err(too_large().into());
+    }
+    let mut rows = std::mem::replace(&mut value["data"], json!([]));
+    let data = rows.as_array_mut().ok_or_else(too_large)?;
+    if data.len() != boundaries.len() {
+        return Err(Error::new("internal", "分页边界无效").into());
+    }
+    value["next_cursor"] = Value::Null;
+    let mut bytes = size(value)? - 4; // Replace null with the encoded cursor.
+    let mut keep = 0;
+    for (i, row) in data.iter().take(data.len().saturating_sub(1)).enumerate() {
+        bytes += size(row)? + usize::from(i > 0);
+        if bytes > MCP_BYTES {
+            break;
+        }
+        if bytes + serde_json::to_vec(&boundaries[i])?.len() <= MCP_BYTES {
+            keep = i + 1;
+        }
+    }
+    if keep == 0 {
+        return Err(too_large().into());
+    }
+    data.truncate(keep);
+    value["data"] = rows;
+    value["next_cursor"] = json!(boundaries[keep - 1]);
+    Ok(())
+}
+
 /// CLI 向 daemon 发送的请求（换行符分隔 JSON，与 Python 版兼容）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -17,6 +147,8 @@ pub enum Request {
         id: String,
     },
     SyncPull {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp: Option<McpPage>,
         #[serde(default)]
         transcribe: bool,
         #[serde(default)]
@@ -60,6 +192,8 @@ pub enum Request {
         debug_source: bool,
     },
     History {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp: Option<McpPage>,
         #[serde(default)]
         transcribe: bool,
         #[serde(default)]
@@ -89,6 +223,8 @@ pub enum Request {
         cursor: Option<String>,
     },
     Search {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp: Option<McpPage>,
         keyword: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         chats: Option<Vec<String>>,
@@ -126,6 +262,11 @@ pub enum Request {
     },
     Members {
         chat: String,
+    },
+    NewMessagesPull {
+        limit: usize,
+        mcp: Option<McpPage>,
+        cursor: Option<String>,
     },
     NewMessages {
         /// Deprecated wire field; ignored. Incremental state lives in state.db.
@@ -346,6 +487,19 @@ fn default_limit_100() -> usize {
 
 #[cfg(test)]
 mod contract_tests {
+    #[test]
+    fn frame_limit_excludes_line_ending_and_preserves_suffix() {
+        let mut input = vec![b'a'; super::MAX_LINE];
+        input.extend_from_slice(b"\r\n");
+        input.extend(std::iter::repeat_n(b'b', super::MAX_LINE + 1));
+        input.extend_from_slice(b"\n{}");
+        let mut reader = std::io::BufReader::with_capacity(4097, input.as_slice());
+        let mut next = || super::read_frame(&mut reader).unwrap();
+        assert_eq!(next().unwrap().unwrap().len(), super::MAX_LINE);
+        assert_eq!(next().unwrap().unwrap_err().code, "invalid_argument");
+        assert_eq!(next().unwrap().unwrap(), "{}");
+        assert!(next().is_none());
+    }
     use super::*;
     #[test]
     fn structured_error_survives_ipc_roundtrip() {

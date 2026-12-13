@@ -9,7 +9,6 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use wx_core::{config::McpConfig, Error};
 
-const MAX_BYTES: usize = 256 * 1024;
 type Sender = Arc<dyn Fn(Request) -> anyhow::Result<Value> + Send + Sync>;
 #[derive(Clone)]
 struct Server {
@@ -32,6 +31,7 @@ params!(Limit { limit: Option<usize> });
 params!(Messages { chat: String, since: Option<String>, until: Option<String>, cursor: Option<String>, limit: Option<usize>, types: Option<Vec<String>>, transcribe: Option<bool>, ocr: Option<bool> });
 params!(Search { keyword: String, chat: Option<String>, since: Option<String>, until: Option<String>, cursor: Option<String>, limit: Option<usize> });
 params!(Pull { consumer: String, limit: Option<usize>, transcribe: Option<bool>, ocr: Option<bool> });
+params!(New {limit:Option<usize>,cursor:Option<String>});
 params!(Ack {
     consumer: String,
     cursor: String
@@ -54,7 +54,7 @@ fn tool<T: JsonSchema>(name: &'static str, description: &'static str) -> Tool {
         input_schema: Arc::new(schema.as_object().unwrap().clone()),
         output_schema: None,
         annotations: Some(ToolAnnotations {
-            read_only_hint: Some(name != "sync_ack"),
+            read_only_hint: Some(!matches!(name, "sync_ack" | "new_messages")),
             idempotent_hint: Some(true),
             destructive_hint: Some(false),
             open_world_hint: Some(false),
@@ -72,6 +72,7 @@ fn tools() -> Vec<Tool> {
     tool::<Limit>("get_unread", "读取未读会话；limit 默认20、最多200；无游标。"),
     tool::<Messages>("get_messages", "读取会话消息；时间为本地日期/时间字符串；limit 默认50、最多200；原样传回 next_cursor 翻页；types 当前最多一种，可 transcribe 离线语音转写或 ocr 离线图片识别。"),
     tool::<Search>("search_messages", "搜索消息，可限定 chat 和时间；limit 默认20、最多200；原样传回 next_cursor 翻页。"),
+    tool::<New>("new_messages","便捷增量，limit 默认100、最多200。处理成功后下次传 cursor=next_cursor 确认上一批，不传则重拉。所有 MCP 客户端共享此进度。"),
     tool::<Pull>("sync_pull", "按独立 consumer 拉取增量；limit 默认100、最多200；处理成功后 sync_ack next_cursor，未确认可重拉；可 transcribe/ocr。"),
     tool::<Ack>("sync_ack", "确认 consumer 已处理的 next_cursor；仅改变本程序消费位置，幂等；无分页。"),
     tool::<Empty>("sync_status", "读取同步状态、消费者位置和完整性；无分页。"),
@@ -94,14 +95,17 @@ fn error(e: Error) -> CallToolResult {
     result(json!({"error":e}), true)
 }
 impl Server {
-    fn limit(&self, value: Option<usize>, default: usize) -> anyhow::Result<usize> {
-        let n = value.unwrap_or(default);
-        if n == 0 {
-            return Err(Error::new("invalid_argument", "limit 必须为正整数").into());
-        }
-        Ok(n.min(self.policy.max_limit.clamp(1, 200)))
-    }
-    fn request(&self, name: &str, args: Value) -> anyhow::Result<Request> {
+    fn request(&self, name: &str, args: Value) -> anyhow::Result<(Request, bool)> {
+        let mut reduced = false;
+        let mut limit = |value: Option<usize>, default: usize| -> anyhow::Result<usize> {
+            let n = value.unwrap_or(default);
+            if n == 0 {
+                return Err(Error::new("invalid_argument", "limit 必须为正整数").into());
+            }
+            let cap = self.policy.max_limit.clamp(1, 200);
+            reduced = n > cap;
+            Ok(n.min(cap))
+        };
         let flags = json!({"with_meta":false,"debug_source":false});
         let mut v = match name {
             "wx_status" | "sync_status" => {
@@ -110,11 +114,11 @@ impl Server {
             }
             "list_sessions" => {
                 let p: Sessions = parse(args)?;
-                json!({"cmd":"sessions","limit":self.limit(p.limit,20)?,"include_folded":p.include_folded.unwrap_or(false)})
+                json!({"cmd":"sessions","limit":limit(p.limit,20)?,"include_folded":p.include_folded.unwrap_or(false)})
             }
             "list_contacts" => {
                 let p: Contacts = parse(args)?;
-                json!({"cmd":"contacts","query":p.query,"limit":self.limit(p.limit,50)?})
+                json!({"cmd":"contacts","query":p.query,"limit":limit(p.limit,50)?})
             }
             "get_chat_members" => {
                 let p: Chat = parse(args)?;
@@ -122,7 +126,7 @@ impl Server {
             }
             "get_unread" => {
                 let p: Limit = parse(args)?;
-                json!({"cmd":"unread","limit":self.limit(p.limit,20)?})
+                json!({"cmd":"unread","limit":limit(p.limit,20)?})
             }
             "get_messages" => {
                 let p: Messages = parse(args)?;
@@ -139,15 +143,19 @@ impl Server {
                     .map(|s| crate::cli::history::parse_msg_type_required(s))
                     .transpose()
                     .map_err(|_| Error::new("invalid_argument", "未知消息类型"))?;
-                json!({"cmd":"history","chat":p.chat,"since":time(p.since,false)?,"until":time(p.until,true)?,"cursor":p.cursor,"limit":self.limit(p.limit,50)?,"msg_type":kind,"transcribe":p.transcribe.unwrap_or(false),"ocr":p.ocr.unwrap_or(false)})
+                json!({"cmd":"history","chat":p.chat,"since":time(p.since,false)?,"until":time(p.until,true)?,"cursor":p.cursor,"limit":limit(p.limit,50)?,"msg_type":kind,"transcribe":p.transcribe.unwrap_or(false),"ocr":p.ocr.unwrap_or(false)})
             }
             "search_messages" => {
                 let p: Search = parse(args)?;
-                json!({"cmd":"search","keyword":p.keyword,"chats":p.chat.map(|c|vec![c]),"since":time(p.since,false)?,"until":time(p.until,true)?,"cursor":p.cursor,"limit":self.limit(p.limit,20)?})
+                json!({"cmd":"search","keyword":p.keyword,"chats":p.chat.map(|c|vec![c]),"since":time(p.since,false)?,"until":time(p.until,true)?,"cursor":p.cursor,"limit":limit(p.limit,20)?})
+            }
+            "new_messages" => {
+                let p: New = parse(args)?;
+                json!({"cmd":"new_messages_pull","limit":limit(p.limit,100)?,"cursor":p.cursor})
             }
             "sync_pull" => {
                 let p: Pull = parse(args)?;
-                json!({"cmd":"sync_pull","consumer":p.consumer,"limit":self.limit(p.limit,100)?,"transcribe":p.transcribe.unwrap_or(false),"ocr":p.ocr.unwrap_or(false)})
+                json!({"cmd":"sync_pull","consumer":p.consumer,"limit":limit(p.limit,100)?,"transcribe":p.transcribe.unwrap_or(false),"ocr":p.ocr.unwrap_or(false)})
             }
             "sync_ack" => {
                 let p: Ack = parse(args)?;
@@ -166,7 +174,8 @@ impl Server {
         v.as_object_mut()
             .unwrap()
             .extend(flags.as_object().unwrap().clone());
-        Ok(serde_json::from_value(v)?)
+        v["mcp"] = json!(crate::ipc::McpPage { reduced });
+        Ok((serde_json::from_value(v)?, reduced))
     }
     fn allowed(&self, chat: &str) -> bool {
         !self.policy.deny_chats.iter().any(|c| c == chat)
@@ -197,8 +206,7 @@ impl Server {
         Ok(())
     }
     fn call(&self, name: &str, args: Value) -> anyhow::Result<Value> {
-        let requested_limit = args.get("limit").and_then(Value::as_u64);
-        let mut req = self.request(name, args)?;
+        let (mut req, reduced) = self.request(name, args)?;
         if self.restricted() {
             // Resolve via core, exactly as CLI does, before applying username policy.
             let chat = match &req {
@@ -239,41 +247,21 @@ impl Server {
                 }
             }
         }
-        let mut reduced =
-            requested_limit.is_some_and(|n| n > self.policy.max_limit.clamp(1, 200) as u64);
-        loop {
-            let mut value = (self.send)(req.clone())?;
-            if !matches!(
-                name,
-                "wx_status"
-                    | "sync_status"
-                    | "sync_ack"
-                    | "get_chat_members"
-                    | "transcribe_voice"
-                    | "ocr_image"
-            ) {
-                self.check_rows(&value)?;
-            }
-            if reduced {
-                value["meta"]["warnings"].as_array_mut().ok_or_else(||Error::new("internal","meta 无效"))?.push(json!({"code":"truncated","message":"响应达到上限；如有 next_cursor，请继续分页"}));
-            }
-            if serde_json::to_vec(&value)?.len() <= MAX_BYTES {
-                return Ok(value);
-            }
-            let limit = match &mut req {
-                Request::History { limit, .. }
-                | Request::Search { limit, .. }
-                | Request::SyncPull { limit, .. } => limit,
-                _ => {
-                    return Err(Error::new("response_too_large", "响应过大，请缩小查询范围").into())
-                }
-            };
-            if *limit <= 1 {
-                return Err(Error::new("response_too_large", "单条消息超过响应限制").into());
-            }
-            *limit = (*limit / 2).max(1);
-            reduced = true;
+        let mut value = (self.send)(req)?;
+        if !matches!(
+            name,
+            "wx_status"
+                | "sync_status"
+                | "sync_ack"
+                | "get_chat_members"
+                | "transcribe_voice"
+                | "ocr_image"
+        ) {
+            self.check_rows(&value)?;
         }
+        // Non-paged tools and older daemons have no per-row boundaries.
+        crate::ipc::fit_mcp_page(&mut value, reduced, &[])?;
+        Ok(value)
     }
 }
 fn time(value: Option<String>, end: bool) -> anyhow::Result<Option<i64>> {
@@ -450,23 +438,77 @@ mod tests {
     }
 
     #[test]
-    fn truncation_requeries_cursor_without_dropping_rows() {
+    fn new_messages_only_confirms_the_supplied_cursor() {
         let mut server = mock();
         server.send = Arc::new(|req| {
-            let Request::History { limit, .. } = req else {
-                panic!("unexpected request")
+            let Request::NewMessagesPull {
+                mcp: Some(_),
+                cursor,
+                ..
+            } = req
+            else {
+                panic!("unexpected IPC")
             };
             Ok(
-                json!({"data":(0..limit).map(|_|json!({"text":"x".repeat(100000)})).collect::<Vec<_>>(),"meta":{"complete":true,"warnings":[]},"next_cursor":format!("cursor-{limit}")}),
+                json!({"data":[{"seq":if cursor.as_deref()==Some("first"){2}else{1}}],"next_cursor":"first","meta":{"complete":true,"warnings":[]}}),
             )
+        });
+        let first = server.call("new_messages", json!({})).unwrap();
+        assert_eq!(server.call("new_messages", json!({})).unwrap(), first);
+        let second = server
+            .call("new_messages", json!({"cursor":first["next_cursor"]}))
+            .unwrap();
+        assert_eq!(second["data"][0]["seq"], 2);
+    }
+    #[test]
+    fn default_limit_reduction_is_visible() {
+        let mut server = mock();
+        server.policy.max_limit = 5;
+        for (name, args) in [
+            ("list_sessions", json!({})),
+            ("get_messages", json!({"chat":"synthetic"})),
+            ("new_messages", json!({})),
+        ] {
+            let v = server.call(name, args).unwrap();
+            assert_eq!(v["meta"]["truncated"], true);
+            assert_eq!(v["meta"]["warnings"][0]["code"], "truncated");
+        }
+    }
+    #[test]
+    fn truncation_queries_once_without_dropping_rows() {
+        let mut server = mock();
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let count = Arc::new(AtomicUsize::new(0));
+        let calls = count.clone();
+        server.send = Arc::new(move |req| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            let Request::History {
+                limit,
+                mcp: Some(page),
+                ..
+            } = req
+            else {
+                panic!("unexpected request")
+            };
+            let mut v = json!({"data":(0..limit).map(|_|json!({"text":"x".repeat(100000)})).collect::<Vec<_>>(),"meta":{"complete":true,"warnings":[]},"next_cursor":null});
+            crate::ipc::fit_mcp_page(
+                &mut v,
+                page.reduced,
+                &(1..=limit)
+                    .map(|n| format!("cursor-{n}"))
+                    .collect::<Vec<_>>(),
+            )?;
+            Ok(v)
         });
         let v = server
             .call("get_messages", json!({"chat":"synthetic","limit":8}))
             .unwrap();
         assert_eq!(v["data"].as_array().unwrap().len(), 2);
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        assert_eq!(v["meta"]["truncated"], true);
         assert_eq!(v["next_cursor"], "cursor-2");
         assert_eq!(v["meta"]["warnings"][0]["code"], "truncated");
-        assert!(serde_json::to_vec(&v).unwrap().len() <= MAX_BYTES);
+        assert!(serde_json::to_vec(&v).unwrap().len() <= crate::ipc::MCP_BYTES);
     }
     #[tokio::test]
     async fn protocol_all_tools_and_errors() {
@@ -474,7 +516,7 @@ mod tests {
         let task = tokio::spawn(async { mock().serve(a).await.unwrap().waiting().await.unwrap() });
         let client = ().serve(b).await.unwrap();
         let listed = client.list_all_tools().await.unwrap();
-        assert_eq!(listed.len(), 12);
+        assert_eq!(listed.len(), 13);
         let cases = [
             ("wx_status", json!({})),
             ("sync_status", json!({})),
@@ -484,6 +526,7 @@ mod tests {
             ("get_unread", json!({})),
             ("get_messages", json!({"chat":"synthetic"})),
             ("search_messages", json!({"keyword":"synthetic"})),
+            ("new_messages", json!({})),
             ("sync_pull", json!({"consumer":"synthetic"})),
             (
                 "sync_ack",
@@ -592,16 +635,17 @@ mod policy_integration_tests {
                 };
                 let start = if cursor.is_some() { 1 } else { 0 };
                 let n = if cursor.is_some() { 1 } else { limit };
-                Ok(
-                    json!({"data":(start..start+n).map(|id|json!({"id":id,"text":"x".repeat(140000)})).collect::<Vec<_>>(),"meta":{"complete":true,"warnings":[]},"next_cursor":if cursor.is_some(){Value::Null}else{json!("continue")}}),
-                )
+                let mut v = json!({"data":(start..start+n).map(|id|json!({"id":id,"text":"x".repeat(140000)})).collect::<Vec<_>>(),"meta":{"complete":true,"warnings":[]},"next_cursor":null});
+                crate::ipc::fit_mcp_page(&mut v, false, &["continue".into(), "end".into()])?;
+                Ok(v)
             }),
         };
         let (a, b) = tokio::io::duplex(1024 * 1024);
         let task =
             tokio::spawn(async move { server.serve(a).await.unwrap().waiting().await.unwrap() });
         let client = ().serve(b).await.unwrap();
-        for (cursor, expected) in [(None, 0), (Some("continue"), 1)] {
+        let mut cursor = Value::Null;
+        for expected in 0..2 {
             let value = client
                 .call_tool(CallToolRequestParam {
                     name: "get_messages".into(),
@@ -618,8 +662,9 @@ mod policy_integration_tests {
                 .unwrap();
             assert_eq!(value["data"].as_array().unwrap().len(), 1);
             assert_eq!(value["data"][0]["id"], expected);
-            if cursor.is_none() {
-                assert_eq!(value["next_cursor"], "continue");
+            cursor = value["next_cursor"].clone();
+            if expected == 0 {
+                assert_eq!(cursor, "continue");
                 assert_eq!(value["meta"]["warnings"][0]["code"], "truncated");
             } else {
                 assert!(value["next_cursor"].is_null());

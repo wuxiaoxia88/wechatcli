@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -244,9 +244,8 @@ fn ping_unix() -> Result<bool> {
     let req = serde_json::to_string(&Request::Ping)? + "\n";
     stream.write_all(req.as_bytes())?;
 
-    let mut line = String::new();
     let mut reader = BufReader::new(&stream);
-    reader.read_line(&mut line)?;
+    let line = crate::ipc::read_frame(&mut reader)?.context("后台响应为空")??;
 
     let resp: Response = serde_json::from_str(&line)?;
     Ok(resp.ok && resp.data.get("pong").and_then(|p| p.as_bool()) == Some(true))
@@ -281,9 +280,8 @@ fn ping_windows() -> Result<bool> {
     stream.write_all(req.as_bytes())?;
     stream.flush()?;
 
-    let mut line = String::new();
     let mut reader = BufReader::new(stream);
-    reader.read_line(&mut line)?;
+    let line = crate::ipc::read_frame(&mut reader)?.context("后台响应为空")??;
 
     let resp: Response = serde_json::from_str(&line)?;
     Ok(resp.ok && resp.data.get("pong").and_then(|p| p.as_bool()) == Some(true))
@@ -507,9 +505,8 @@ fn send_on_unix_stream(
     let req_str = serde_json::to_string(req)? + "\n";
     stream.write_all(req_str.as_bytes())?;
 
-    let mut line = String::new();
     let mut reader = BufReader::new(&stream);
-    reader.read_line(&mut line)?;
+    let line = crate::ipc::read_frame(&mut reader)?.context("后台响应为空")??;
 
     let resp: Response = serde_json::from_str(&line).context("解析 daemon 响应失败")?;
 
@@ -548,9 +545,8 @@ fn send_on_windows_pipe(mut stream: std::fs::File, req: &Request) -> Result<Resp
     stream.write_all(req_str.as_bytes())?;
     stream.flush()?;
 
-    let mut line = String::new();
     let mut reader = BufReader::new(stream);
-    reader.read_line(&mut line)?;
+    let line = crate::ipc::read_frame(&mut reader)?.context("后台响应为空")??;
 
     let resp: Response = serde_json::from_str(&line).context("解析 daemon 响应失败")?;
 

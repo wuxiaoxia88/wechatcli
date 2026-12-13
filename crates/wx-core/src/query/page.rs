@@ -74,8 +74,22 @@ pub async fn messages_page(
     keyword: Option<&str>,
     opts: PageOptions<'_>,
 ) -> Result<ListResponse<Message>> {
-    let (response, warnings) =
-        observe::capture(messages_page_inner(db, names, chats, keyword, opts)).await;
+    messages_page_with_cursors(db, names, chats, keyword, opts, None).await
+}
+
+/// Optional boundaries for MCP byte-budget pagination, including the final page.
+pub async fn messages_page_with_cursors(
+    db: &DbCache,
+    names: &Names,
+    chats: Option<Vec<String>>,
+    keyword: Option<&str>,
+    opts: PageOptions<'_>,
+    boundaries: Option<&mut Vec<String>>,
+) -> Result<ListResponse<Message>> {
+    let (response, warnings) = observe::capture(messages_page_inner(
+        db, names, chats, keyword, opts, boundaries,
+    ))
+    .await;
     let mut response = response?;
     for warning in warnings {
         response.meta.complete &= observe::is_informational(&warning.code);
@@ -89,6 +103,7 @@ async fn messages_page_inner(
     chats: Option<Vec<String>>,
     keyword: Option<&str>,
     opts: PageOptions<'_>,
+    boundaries: Option<&mut Vec<String>>,
 ) -> Result<ListResponse<Message>> {
     if opts.limit == 0 || opts.limit > 10000 {
         return Err(crate::Error::new("invalid_argument", "limit 必须在 1 到 10000 之间").into());
@@ -283,6 +298,11 @@ async fn messages_page_inner(
             message
         })
         .collect();
+    if let Some(out) = boundaries {
+        for message in &data {
+            out.push(encode_cursor(sort_key(message), scope.clone())?);
+        }
+    }
     let next_cursor = if more {
         data.last()
             .map(|m| encode_cursor(sort_key(m), scope))
@@ -1464,6 +1484,23 @@ mod tests {
         assert_eq!(first.data.len(), 1);
         assert_eq!(second.data.len(), 1);
         assert_ne!(first.data[0].key, second.data[0].key);
+        let mut boundaries = vec![];
+        let full = messages_page_with_cursors(
+            &db,
+            &n,
+            None,
+            Some("needle"),
+            PageOptions {
+                limit: 2,
+                ..Default::default()
+            },
+            Some(&mut boundaries),
+        )
+        .await
+        .unwrap();
+        assert!(full.next_cursor.is_none());
+        assert_eq!(boundaries[0], first.next_cursor.unwrap());
+        assert_eq!(full.data[1].key, second.data[0].key);
         assert!(second.next_cursor.is_none());
     }
     #[tokio::test]

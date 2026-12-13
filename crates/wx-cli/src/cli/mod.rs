@@ -622,6 +622,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             let (with_meta, debug_source) = opts.request_flags();
             send_and_print(
                 Request::Search {
+                    mcp: None,
                     keyword,
                     cursor,
                     chats: (!chats.is_empty()).then_some(chats),
@@ -695,17 +696,19 @@ fn dispatch(cli: Cli) -> Result<()> {
         Commands::Voice { command } => voice::voice(command),
         Commands::Ocr { command } => ocr::run(command),
         Commands::NewMessages { limit, json } => {
-            let opts = opts_for(json);
-            let (with_meta, debug_source) = opts.request_flags();
-            send_and_print(
-                Request::NewMessages {
-                    state: None,
-                    limit,
-                    with_meta,
-                    debug_source,
-                },
-                opts,
-            )
+            let response = transport::send(Request::NewMessagesPull {
+                limit,
+                mcp: None,
+                cursor: None,
+            })?;
+            output::emit_warnings(&response.data);
+            output::deliver_new(&response.data, json, std::io::stdout().lock(), |cursor| {
+                transport::send(Request::SyncAck {
+                    consumer: wx_core::sync::CLI_NEW.into(),
+                    cursor: cursor.into(),
+                })?;
+                Ok(())
+            })
         }
         Commands::Stats {
             chat,

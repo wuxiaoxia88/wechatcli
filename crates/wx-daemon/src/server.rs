@@ -5,7 +5,7 @@ pub async fn checkpoint_sync() -> Result<()> {
     Ok(())
 }
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -131,6 +131,56 @@ async fn serve_windows(
     }
 }
 
+async fn read_request(
+    lines: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+) -> Result<Option<Request>> {
+    let line = loop {
+        let mut frame = crate::ipc::Frame::default();
+        loop {
+            let (n, done) = frame.consume(lines.fill_buf().await?);
+            lines.consume(n);
+            if done {
+                break;
+            }
+        }
+        match frame.finish() {
+            Some(Ok(line)) => break line,
+            Some(Err(err)) => {
+                let resp = Response::from_error(&err.into());
+                writer.write_all(resp.to_json_line()?.as_bytes()).await?;
+                writer.flush().await?;
+            }
+            None => return Ok(None),
+        }
+    };
+
+    let req: Request = match serde_json::from_str(&line) {
+        Ok(r) => r,
+        Err(_) => {
+            let resp = Response::from_error(&crate::ipc::line_error().into());
+            writer.write_all(resp.to_json_line()?.as_bytes()).await?;
+            return Ok(None);
+        }
+    };
+
+    Ok(Some(req))
+}
+
+#[tokio::test]
+async fn oversized_ipc_line_is_discarded_before_ping() {
+    let mut input = vec![b'x'; crate::ipc::MAX_LINE + 1];
+    input.extend_from_slice(b"\n{\"cmd\":\"ping\"}\n");
+    let mut output = Vec::new();
+    let next = read_request(&mut BufReader::new(input.as_slice()), &mut output)
+        .await
+        .unwrap();
+    assert!(matches!(next, Some(Request::Ping)));
+    assert!(output.len() < 512);
+    let err: Response = serde_json::from_slice(&output).unwrap();
+    assert_eq!(err.error.unwrap().code, "invalid_argument");
+}
+
 async fn handle_connection<S>(
     stream: S,
     db: Arc<DbCache>,
@@ -141,22 +191,10 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let (reader, mut writer) = tokio::io::split(stream);
-    let mut lines = BufReader::new(reader).lines();
-
-    let line = match lines.next_line().await? {
-        Some(l) => l,
-        None => return Ok(()),
+    let mut lines = BufReader::new(reader);
+    let Some(req) = read_request(&mut lines, &mut writer).await? else {
+        return Ok(());
     };
-
-    let req: Request = match serde_json::from_str(&line) {
-        Ok(r) => r,
-        Err(e) => {
-            let resp = Response::err(format!("JSON 解析错误: {}", e));
-            writer.write_all(resp.to_json_line()?.as_bytes()).await?;
-            return Ok(());
-        }
-    };
-
     // Dropping the dispatch future cancels queued voice/OCR jobs when a client exits.
     let cancelable_request = matches!(
         &req,
@@ -176,7 +214,7 @@ where
     let resp = if cancelable_request {
         tokio::select! {
             response = dispatch(req, &db, &names, ocr_service) => response,
-            _ = lines.next_line() => return Ok(()),
+            _ = lines.fill_buf() => return Ok(()),
         }
     } else {
         dispatch(req, &db, &names, ocr_service).await
@@ -235,7 +273,19 @@ async fn dispatch(
             Err(e) => Response::from_error(&e),
         };
     }
-    let mut response = dispatch_query(req, db, names).await;
+    let page = match &req {
+        Request::History { mcp, .. }
+        | Request::Search { mcp, .. }
+        | Request::SyncPull { mcp, .. }
+        | Request::NewMessagesPull { mcp, .. } => *mcp,
+        _ => None,
+    };
+    let mut boundaries = Vec::new();
+    let mut response =
+        match dispatch_query_inner(req, db, names, page.map(|_| &mut boundaries)).await {
+            Ok(v) => Response::ok(v),
+            Err(e) => return Response::from_error(&e),
+        };
     if transcribe && response.ok {
         let result = match VOICE.get() {
             Some(service) => service.enrich_response(db, &mut response.data).await,
@@ -254,24 +304,19 @@ async fn dispatch(
             return Response::from_error(&e);
         }
     }
-    response
-}
-
-async fn dispatch_query(
-    req: Request,
-    db: &DbCache,
-    names: &tokio::sync::RwLock<Arc<Names>>,
-) -> Response {
-    match dispatch_query_inner(req, db, names).await {
-        Ok(v) => Response::ok(v),
-        Err(e) => Response::from_error(&e),
+    if let Some(page) = page {
+        if let Err(e) = crate::ipc::fit_mcp_page(&mut response.data, page.reduced, &boundaries) {
+            return Response::from_error(&e);
+        }
     }
+    response
 }
 
 async fn dispatch_query_inner(
     req: Request,
     db: &DbCache,
     names: &tokio::sync::RwLock<Arc<Names>>,
+    boundaries: Option<&mut Vec<String>>,
 ) -> Result<serde_json::Value> {
     use super::query;
     use crate::ipc::Request::*;
@@ -287,6 +332,7 @@ async fn dispatch_query_inner(
             | SyncStatus
             | SyncReset { .. }
             | SyncBaseline { .. }
+            | NewMessagesPull { .. }
             | NewMessages { .. }
     ) {
         let mut sync = SYNC
@@ -305,10 +351,15 @@ async fn dispatch_query_inner(
                 after,
                 limit,
                 ..
-            } => Ok(serde_json::to_value(
-                sync.pull(db, &names_arc, consumer.as_deref(), after.as_deref(), limit)
-                    .await?,
-            )?),
+            } => {
+                let page = sync
+                    .pull(db, &names_arc, consumer.as_deref(), after.as_deref(), limit)
+                    .await?;
+                if let Some(out) = boundaries {
+                    *out = sync.page_cursors(&page)?;
+                }
+                Ok(serde_json::to_value(page)?)
+            }
             WatchPull { limit } => Ok(serde_json::to_value(
                 sync.pull_for_auto_ack(db, &names_arc, "__watch__", limit)
                     .await?,
@@ -368,14 +419,23 @@ async fn dispatch_query_inner(
                 response["next_cursor"] = serde_json::json!(sync.cursor(0)?);
                 Ok(response)
             }
-            NewMessages { limit, .. } => {
-                let response = sync
-                    .pull_for_auto_ack(db, &names_arc, "__new_messages__", limit)
-                    .await?;
-                let output = serde_json::to_value(response)?;
-                let cursor = output["next_cursor"].as_str().context("后台响应缺少游标")?;
-                sync.ack("__new_messages__", cursor)?;
-                Ok(output)
+            NewMessagesPull { limit, mcp, cursor } => {
+                use wx_core::sync::{CLI_NEW, MCP_NEW};
+                let name = if mcp.is_some() { MCP_NEW } else { CLI_NEW };
+                if let Some(cursor) = cursor {
+                    if mcp.is_none() || !(1..=200).contains(&limit) {
+                        return Err(wx_core::Error::new("invalid_argument", "确认参数无效").into());
+                    }
+                    sync.ack(name, &cursor)?;
+                }
+                let page = sync.pull_for_auto_ack(db, &names_arc, name, limit).await?;
+                if let Some(out) = boundaries {
+                    *out = sync.page_cursors(&page)?;
+                }
+                Ok(serde_json::to_value(page)?)
+            }
+            NewMessages { .. } => {
+                Err(wx_core::Error::new("invalid_argument", "请升级客户端后重试").into())
             }
             _ => unreachable!(),
         };
@@ -389,6 +449,7 @@ async fn dispatch_query_inner(
         | SyncStatus
         | SyncReset { .. }
         | SyncBaseline { .. }
+        | NewMessagesPull { .. }
         | NewMessages { .. }
         | TranscribeVoice { .. }
         | OcrRecognize { .. } => unreachable!(),
@@ -443,7 +504,7 @@ async fn dispatch_query_inner(
                 (None, Some(a)) => Some(a.saturating_sub(1)),
             };
             Ok(serde_json::to_value(
-                query::page::messages_page(
+                query::page::messages_page_with_cursors(
                     db,
                     &names_arc,
                     Some(vec![chat]),
@@ -457,6 +518,7 @@ async fn dispatch_query_inner(
                         msg_type,
                         cursor: cursor.as_deref(),
                     },
+                    boundaries,
                 )
                 .await?,
             )?)
@@ -471,7 +533,7 @@ async fn dispatch_query_inner(
             cursor,
             ..
         } => {
-            let v = query::page::messages_page(
+            let v = query::page::messages_page_with_cursors(
                 db,
                 &names_arc,
                 chats,
@@ -485,6 +547,7 @@ async fn dispatch_query_inner(
                     msg_type,
                     cursor: cursor.as_deref(),
                 },
+                boundaries,
             )
             .await?;
             Ok(serde_json::to_value(wx_core::model::ListResponse {

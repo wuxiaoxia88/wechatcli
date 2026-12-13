@@ -46,7 +46,7 @@ fn stdout_contains_only_json_rpc() {
     let _ = child.wait();
     let value: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
     assert_eq!(value["id"], 2);
-    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 12);
+    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 13);
     for line in rx.try_iter() {
         let v: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(v["jsonrpc"], "2.0");
@@ -154,7 +154,7 @@ fn early_requests_get_errors_and_connection_recovers() {
             .as_array()
             .unwrap()
             .len(),
-        12
+        13
     );
 }
 #[test]
@@ -162,4 +162,19 @@ fn initialize_alone_exits_on_eof() {
     let responses = pipeline(&[initialize()], true);
     assert_eq!(responses.len(), 1);
     assert_eq!(responses[0]["id"], 1);
+}
+
+#[test]
+fn oversized_input_does_not_break_initialization() {
+    let replies = pipeline(
+        &[serde_json::json!("x".repeat(8 * 1024 * 1024)), initialize()],
+        true,
+    );
+    assert_eq!(replies.len(), 2);
+    assert!(replies
+        .iter()
+        .any(|r| r["error"]["data"]["code"] == "invalid_argument" && r.to_string().len() < 512));
+    assert!(replies
+        .iter()
+        .any(|r| r["result"]["protocolVersion"].is_string()));
 }

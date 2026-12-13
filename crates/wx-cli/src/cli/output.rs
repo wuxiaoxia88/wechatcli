@@ -42,14 +42,21 @@ pub fn print_value(value: &serde_json::Value, fmt: &Fmt) -> anyhow::Result<()> {
     }) {
         return Ok(());
     }
+    write_value(value, fmt, &mut std::io::stdout().lock())
+}
+fn write_value(
+    value: &serde_json::Value,
+    fmt: &Fmt,
+    out: &mut impl std::io::Write,
+) -> anyhow::Result<()> {
     match fmt {
-        Fmt::Json => println!("{}", serde_json::to_string_pretty(value)?),
-        Fmt::Text => print_text(value)?,
+        Fmt::Json => writeln!(out, "{}", serde_json::to_string_pretty(value)?)?,
+        Fmt::Text => print_text(value, out)?,
     }
     Ok(())
 }
 
-fn print_text(value: &serde_json::Value) -> anyhow::Result<()> {
+fn print_text(value: &serde_json::Value, out: &mut impl std::io::Write) -> anyhow::Result<()> {
     if let Some(rows) = value
         .get("data")
         .and_then(|v| v.as_array())
@@ -57,23 +64,25 @@ fn print_text(value: &serde_json::Value) -> anyhow::Result<()> {
     {
         for row in rows {
             if row.get("event").is_some() {
-                println!(
+                writeln!(
+                    out,
                     "{}  {}  {}",
                     row["seq"],
                     row["event"].as_str().unwrap_or(""),
                     row["key"].as_str().unwrap_or("")
-                );
+                )?;
                 if let Some(m) = row.get("message").filter(|m| m.is_object()) {
-                    println!("{}", m["text"].as_str().unwrap_or(""));
+                    writeln!(out, "{}", m["text"].as_str().unwrap_or(""))?;
                 }
             } else if row.get("key").is_some() || row.get("message").is_some() {
                 let m = row.get("message").unwrap_or(row);
-                println!(
+                writeln!(
+                    out,
                     "{}  {}  {}",
                     required_string(m, "/time")?,
                     required_string(m, "/sender/display_name")?,
                     m["text"].as_str().unwrap_or("")
-                );
+                )?;
             } else {
                 let fields: Vec<_> = row
                     .as_object()
@@ -91,14 +100,59 @@ fn print_text(value: &serde_json::Value) -> anyhow::Result<()> {
                         }
                     })
                     .collect();
-                println!("{}", fields.join("  "));
+                writeln!(out, "{}", fields.join("  "))?;
             }
         }
-        println!("共 {} 条", rows.len());
+        writeln!(out, "共 {} 条", rows.len())?;
     } else {
-        println!("{value}");
+        writeln!(out, "{value}")?;
     }
     Ok(())
+}
+
+pub(super) fn deliver_new(
+    data: &serde_json::Value,
+    json: bool,
+    mut out: impl std::io::Write,
+    ack: impl FnOnce(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    response_rows(data)?;
+    let cursor = data["next_cursor"]
+        .as_str()
+        .ok_or_else(|| wx_core::Error::new("internal", "后台响应缺少游标"))?;
+    write_value(data, &resolve(json), &mut out)?;
+    out.flush()?;
+    ack(cursor)
+}
+
+#[test]
+fn failed_flush_leaves_batch_pending() {
+    struct Broken;
+    impl std::io::Write for Broken {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+    }
+    let data =
+        serde_json::json!({"data":[],"next_cursor":"c","meta":{"complete":true,"warnings":[]}});
+    let mut acked = false;
+    for json in [false, true] {
+        assert!(deliver_new(&data, json, Broken, |_| {
+            acked = true;
+            Ok(())
+        })
+        .is_err());
+        assert!(!acked);
+    }
+    deliver_new(&data, true, Vec::new(), |c| {
+        acked = c == "c";
+        Ok(())
+    })
+    .unwrap();
+    assert!(acked);
 }
 
 pub fn print_response(data: &serde_json::Value, opts: &OutputOpts) -> anyhow::Result<()> {

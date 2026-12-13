@@ -61,6 +61,7 @@ pub fn run(command: SyncCommand) -> Result<()> {
             json,
         } => (
             Request::SyncPull {
+                mcp: None,
                 transcribe,
                 ocr,
                 consumer,

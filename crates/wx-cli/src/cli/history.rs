@@ -34,6 +34,7 @@ pub fn cmd_history(
     let (with_meta, debug_source) = opts.request_flags();
 
     let req = Request::History {
+        mcp: None,
         transcribe,
         ocr,
         chat,
