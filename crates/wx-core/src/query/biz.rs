@@ -244,30 +244,29 @@ pub async fn q_biz_articles(
     unread: bool,
 ) -> Result<Value> {
     let (result, warnings) = observe::capture(async {
-        let mut biz_paths = Vec::new();
+        let mut biz_leases = Vec::new();
         for rel_key in message_shards(db, names)
             .await
             .iter()
             .filter(|s| !crate::meta::shard_relevant(s, Some(false)))
         {
-            if let Some(path) = db.get(rel_key).await? {
-                biz_paths.push((rel_key.clone(), path));
+            if let Some((lease, _)) = db.open_query_conn(rel_key).await? {
+                biz_leases.push((rel_key.clone(), lease));
             }
         }
-        if biz_paths.is_empty() {
+        if biz_leases.is_empty() {
             return Err(crate::Error::new("source_not_found", "未发现公众号消息库").into());
         }
 
         // 开启 --unread：从 session.db 拿“公众号 + unread_count>0”的 username 子集，
         // 作为合集过滤（与 --account 取交集），后续结果按 account_username 去重取顶 1 篇。
         let unread_usernames: Option<std::collections::HashSet<String>> = if unread {
-            let session_path = db
-                .get("session/session.db")
+            let (conn, _) = db
+                .open_query_conn("session/session.db")
                 .await?
                 .context("无法解密 session.db")?;
-            let session_path2 = session_path.clone();
+
             let unread_rows: Vec<String> = observe::spawn_blocking(move || {
-                let conn = session_path2.open()?;
                 let mut stmt = conn
                     .prepare("SELECT username FROM SessionTable WHERE unread_count > 0")
                     .inspect_err(|_| observe::partial("session/session.db"))?;
@@ -296,24 +295,24 @@ pub async fn q_biz_articles(
         };
 
         // 1. 从全部 biz shard 的 Name2Id 表收集 username，再推导 md5 -> username
-        let biz_paths2 = biz_paths.clone();
-        let biz_usernames: HashSet<String> = observe::spawn_blocking(move || {
-            let mut usernames = HashSet::new();
-            for (source, biz_path) in biz_paths2 {
-                let conn = biz_path.open()?;
-                let mut stmt = conn.prepare(
-                    "SELECT DISTINCT user_name FROM Name2Id \
+
+        let (biz_usernames, biz_leases): (HashSet<String>, _) =
+            observe::spawn_blocking(move || {
+                let mut usernames = HashSet::new();
+                for (source, conn) in &biz_leases {
+                    let mut stmt = conn.prepare(
+                        "SELECT DISTINCT user_name FROM Name2Id \
                  WHERE user_name IS NOT NULL AND user_name != ''",
-                )?;
-                let rows: Vec<String> = stmt
-                    .query_map([], |row| row.get::<_, String>(0))?
-                    .filter_map(|r| r.inspect_err(|_| observe::partial(&source)).ok())
-                    .collect();
-                usernames.extend(rows);
-            }
-            Ok::<_, anyhow::Error>(usernames)
-        })
-        .await??;
+                    )?;
+                    let rows: Vec<String> = stmt
+                        .query_map([], |row| row.get::<_, String>(0))?
+                        .filter_map(|r| r.inspect_err(|_| observe::partial(source)).ok())
+                        .collect();
+                    usernames.extend(rows);
+                }
+                Ok::<_, anyhow::Error>((usernames, biz_leases))
+            })
+            .await??;
 
         // 构建 md5(username) -> username 映射
         let md5_to_uname: HashMap<String, String> = biz_usernames
@@ -355,7 +354,6 @@ pub async fn q_biz_articles(
         }
 
         // 3. 进行数据库查询
-        let biz_paths3 = biz_paths;
         let since2 = since;
         let until2 = until;
         let target_hashes: Option<Vec<String>> = target_usernames.as_ref().map(|unames| {
@@ -376,8 +374,7 @@ pub async fn q_biz_articles(
         let rows: Vec<ArticleRow> = observe::spawn_blocking(move || {
             let mut all_rows: Vec<ArticleRow> = Vec::new();
 
-            for (source, biz_path) in biz_paths3 {
-                let conn = biz_path.open()?;
+            for (source, conn) in biz_leases {
                 let mut stmt = conn.prepare(
                     "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'",
                 )?;
@@ -603,6 +600,7 @@ mod rework_tests {
         let short = q_biz_articles(&db, &names, 2, None, None, None, false)
             .await
             .unwrap();
+        assert_eq!(db.open_count(source), 1);
         assert_eq!(short["meta"]["complete"], true);
         assert_eq!(short["meta"]["warnings"], json!([]));
         let notification = &short["data"][0];

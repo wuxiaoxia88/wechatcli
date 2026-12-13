@@ -89,7 +89,7 @@ pub fn collect_db_salts(db_dir: &Path) -> Vec<(String, String)> {
 /// 旧版 WCDB 会把 `raw key + file salt` 连续保存在内存字符串里，因此 salt
 /// 相同的候选优先尝试；最终仍以数据库第一页的 HMAC/解密结果为准。新版构建即使
 /// 不再保留 key/salt 邻接关系，也能从其余候选中找到对应 key。
-#[allow(dead_code)] // Linux/Windows 扫描器使用；macOS 走 match_key_hexes
+#[allow(dead_code)] // Windows 扫描器使用；macOS 走 match_key_hexes
 pub(crate) fn match_raw_keys(
     db_dir: &Path,
     raw_keys: &[(String, String)],

@@ -47,6 +47,8 @@ SQLCipher 在线只读访问加密库，不解密整库落盘；密钥进入系�
 
 #### Windows（原生无需修改微信）
 
+Windows OCR 未经真机验证。安装脚本不提供应用包标识。请安装简体中文 OCR 语言功能，并运行 `wx ocr status --json` 检查能否创建引擎。若返回 `ocr_unavailable`，请检查包标识和语言功能。wxgf / HEVC 图片需要 PATH 中的 ffmpeg.exe，遇到 `hevc_decoder_missing` 时请安装或修复 PATH 后重启 daemon。
+
 1. 正常登录 Windows 微信 4.x（`Weixin.exe`）。
 2. 右键“终端 / PowerShell”选择“以管理员身份运行”，执行取钥：
 
@@ -109,13 +111,13 @@ CLI 和 MCP 通过 Unix socket 连接同一个按需启动的 daemon，不安装
 ## 隐私、磁盘与限制
 
 ~/.wechatcli/ 白名单：config.json、state.db（含 -wal/-shm）、logs/、models/、
-daemon.pid、daemon.sock、daemon.lock、daemon.status、Windows 的 keys.dpapi、
+daemon.pid、daemon.sock、daemon.lock、quota.lock、daemon.status、Windows 的 keys.dpapi、
 旧版 sudo 取钥路径的临时文件 pending_keys.json。
 临时副本脚本通过进程管道将密钥直接交给普通用户导入 Keychain。
 旧路径的明文文件迁移成功后删除，失败时保留。若 wx doctor 报告残留，
 运行 wx keychain authorize 重试。账号变更时先确认旧密钥不再需要，再删除该文件。
 
-日志最多 20 MiB；journal 默认最多 50 万行；模型约 230 MB，独立下载，
+日志最多 20 MiB；journal 每账号默认最多 50 万行（`sync.journal_limit`）；模型约 230 MB，独立下载，
 权重采用 FunASR 模型许可，不随程序分发。除模型外默认总配额 200 MiB，
 超限先回收日志再拒绝写入。转写只缓存文本与元数据，不写音频中间文件。
 wx doctor --disk --json 检查白名单和配额。

@@ -8,11 +8,12 @@ pub async fn q_sns_notifications(
     include_read: bool,
 ) -> Result<Value> {
     let (result, warnings) = observe::capture(async {
-        let path = db.get("sns/sns.db").await?.context("无法解密 sns.db")?;
+        let (conn, _) = db
+            .open_query_conn("sns/sns.db")
+            .await?
+            .context("无法解密 sns.db")?;
 
-        let path2 = path.clone();
-        let rows: Vec<_> = observe::spawn_blocking(move || {
-            let conn = path2.open()?;
+        let (rows, conn) = observe::spawn_blocking(move || {
             let mut clauses: Vec<&str> = Vec::new();
             let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
             if !include_read {
@@ -64,7 +65,8 @@ pub async fn q_sns_notifications(
                     }))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok::<_, anyhow::Error>(rows)
+            drop(stmt);
+            Ok::<_, anyhow::Error>((rows, conn))
         })
         .await??;
 
@@ -78,13 +80,13 @@ pub async fn q_sns_notifications(
             v.dedup();
             v
         };
-        let path3 = path.clone();
+
         let feed_ids_clone = feed_ids.clone();
         let feeds: HashMap<i64, _> = observe::spawn_blocking(move || {
             if feed_ids_clone.is_empty() {
                 return Ok::<_, anyhow::Error>(HashMap::new());
             }
-            let conn = path3.open()?;
+
             let placeholders = std::iter::repeat_n("?", feed_ids_clone.len())
                 .collect::<Vec<_>>()
                 .join(",");
@@ -410,7 +412,7 @@ pub async fn q_sns_feed(
     user: Option<&str>,
 ) -> Result<Value> {
     let (result, warnings) = observe::capture(async {
-    let path = db.get("sns/sns.db").await?.context("无法解密 sns.db")?;
+    let (conn,_) = db.open_query_conn("sns/sns.db").await?.context("无法解密 sns.db")?;
 
     let limit = limit.min(SNS_MAX_LIMIT);
     let user_uname = match user {
@@ -426,9 +428,8 @@ pub async fn q_sns_feed(
     // 真正作者只在 XML <username> 里。SQL 层 `user_name = ?` 会把这部分提前漏掉，
     // 让 parse_post_xml 的 fallback 失效。所以扫全表 → parse → 用 ParsedPost.author_username 过滤。
     // (createTime 也不是列，本来就要扫全表 parse XML 才能正确按时间排序。)
-    let path2 = path.clone();
+
     let parsed: Vec<_> = observe::spawn_blocking(move || {
-        let conn = path2.open()?;
         validate_timeline(&conn)?;
         let sql = "SELECT tid, user_name, content FROM SnsTimeLine ORDER BY tid DESC";
         let mut stmt = conn.prepare(sql).inspect_err(|_|observe::partial("sns/sns.db"))?;
@@ -500,7 +501,7 @@ pub async fn q_sns_search(
     if keyword.trim().is_empty() {
         anyhow::bail!("搜索关键词不能为空");
     }
-    let path = db.get("sns/sns.db").await?.context("无法解密 sns.db")?;
+    let (conn,_) = db.open_query_conn("sns/sns.db").await?.context("无法解密 sns.db")?;
 
     let limit = limit.min(SNS_MAX_LIMIT);
     let user_uname = match user {
@@ -518,9 +519,8 @@ pub async fn q_sns_search(
     let like_pattern = format!("%{}%", escape_like_pattern(keyword));
     let keyword_owned = keyword.to_string();
 
-    let path2 = path.clone();
+
     let parsed: Vec<_> = observe::spawn_blocking(move || {
-        let conn = path2.open()?;
         validate_timeline(&conn)?;
         let sql = "SELECT tid, user_name, content FROM SnsTimeLine \
                    WHERE CAST(content AS TEXT) LIKE ? ESCAPE '\\' ORDER BY tid DESC";
@@ -607,6 +607,12 @@ mod feed_tests {
             verify_flags: HashMap::new(),
         };
         let page = q_sns_feed(&db, &names, 5, None, None, None).await.unwrap();
+        assert_eq!(db.open_count("sns/sns.db"), 1);
+        conn.execute_batch("CREATE TABLE SnsMessage_tmp3(local_id,create_time,type,feed_id,from_username,from_nickname,content); INSERT INTO SnsMessage_tmp3 VALUES(1,1,1,1,NULL,NULL,NULL)").unwrap();
+        q_sns_notifications(&db, &names, 5, None, None, true)
+            .await
+            .unwrap();
+        assert_eq!(db.open_count("sns/sns.db"), 2);
         assert_eq!(page["data"].as_array().unwrap().len(), 1);
         conn.execute(
             "INSERT INTO SnsTimeLine VALUES(2,'synthetic_author', ?)",
@@ -636,6 +642,7 @@ mod feed_tests {
             assert_eq!(full["meta"]["warnings"][0]["source"], "sns/sns.db");
             assert_eq!(short["meta"]["warnings"], json!([]));
         }
+        assert_eq!(db.open_count("sns/sns.db"), 6);
         conn.execute_batch(
             "DROP TABLE SnsTimeLine; CREATE TABLE SnsTimeLine(tid,user_name,content);",
         )

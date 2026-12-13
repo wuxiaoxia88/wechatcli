@@ -66,3 +66,7 @@ Write-Host "  3. Subsequent queries run as a normal user:"
 Write-Host "       wx doctor --json"
 Write-Host "       wx asr install   # optional offline voice transcription"
 Write-Host "       wx ocr status    # check system OCR availability"
+Write-Host "Windows OCR is unverified on hardware. Check package identity and Simplified Chinese OCR language support."
+if (-not (Get-Command ffmpeg.exe -CommandType Application -ErrorAction SilentlyContinue)) {
+    Write-Warning "HEVC/wxgf OCR requires ffmpeg.exe. Install ffmpeg, add its directory to PATH and restart the daemon."
+}

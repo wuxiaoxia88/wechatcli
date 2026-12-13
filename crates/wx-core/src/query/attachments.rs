@@ -337,7 +337,8 @@ pub async fn q_extract(
         // 1) 拿 message_resource.db
         let resource_path = db
             .get("message/message_resource.db")
-            .await?
+            .await
+            .map_err(resolver::resource_error)?
             .ok_or_else(|| crate::Error::new("missing_key", "附件资源库不可用，请检查密钥"))?;
 
         // 2) 推 wxchat_base = db_dir.parent()，再拼 attach_root
@@ -563,7 +564,7 @@ fn atomic_output(path: &std::path::Path, data: &[u8], overwrite: bool) -> Result
         }
         #[cfg(not(target_os = "macos"))]
         {
-            // hard_link fails atomically with AlreadyExists if `path` exists (both Windows & Linux).
+            // hard_link fails atomically with AlreadyExists if `path` exists.
             std::fs::hard_link(&cleanup.0, path).map_err(|e| extract_io_error(&e, false))?;
             let _ = std::fs::remove_file(&cleanup.0);
         }

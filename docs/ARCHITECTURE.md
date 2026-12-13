@@ -27,8 +27,8 @@
 | # | 约束 | 验证方式 |
 |---|---|---|
 | D1 | **禁止把微信数据库解密成明文文件落盘**（整库、分片、tmp 都不行）。所有读取走 SQLCipher 只读连接，`query_only=ON`、`temp_store=MEMORY`。上游 `full_decrypt`/明文 cache 路径从服务链路中删除，不保留静默回退。 | 集成测试断言数据目录内无白名单外文件 |
-| D2 | 数据目录 `~/.wechatcli/` 只允许白名单文件：`config.json`、`state.db`(+wal/shm)、`logs/`、`models/`、`daemon.pid`、`daemon.sock`、`daemon.lock`、`daemon.status`、临时 `pending_keys.json`（仅旧取钥路径，迁移后删除）。 | `wx doctor --disk` + 测试 |
-| D3 | 配额：`logs/` ≤ 20MB（按大小轮转）；`state.db` 中同步日志有行数上限（默认 50 万行，约 30MB）；转写结果只存文本；`models/` 一次性约 230MB。除模型外总占用默认上限 200MB，超限时先回收再拒绝写入。 | 配额单测 |
+| D2 | 数据目录 `~/.wechatcli/` 只允许白名单文件：`config.json`、`state.db`(+wal/shm)、`logs/`、`models/`、`daemon.pid`、`daemon.sock`、`daemon.lock`、`quota.lock`、`daemon.status`、Windows 的 `keys.dpapi`、临时 `pending_keys.json`（仅旧取钥路径，迁移后删除）。 | `wx doctor --disk` + 测试 |
+| D3 | 配额：`logs/` ≤ 20MB（按大小轮转）；`state.db` 中同步日志按账号裁剪和审计（`sync.journal_limit` 默认每账号 50 万行，约 30MB）；转写结果只存文本；`models/` 一次性约 230MB。除模型外总占用默认上限 200MB，超限时先回收再拒绝写入。独立的 `quota.lock` 串行化预算检查、轮转和写入，避免与 daemon 启动锁冲突。 | 配额单测 |
 | D4 | 空闲（微信无新消息）时不写磁盘；每条新消息的写入量与消息数成正比，与数据库大小无关。 | 压测脚本统计写入字节 |
 | D5 | 不向微信数据目录写入任何业务文件。SQLite 只读打开 WAL 库时可能生成的 `-shm` 是唯一例外，M0 必须实测并记录。 | M0 报告 |
 | D6 | 音频解码/语音转写与图片 `.dat` 解密/OCR 推理全程在内存完成，不落 PCM/WAV/MP3 或明文 PNG/JPG 中间文件。 | 代码审查 + 测试 |

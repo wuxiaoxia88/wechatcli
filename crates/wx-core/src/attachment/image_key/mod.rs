@@ -5,7 +5,6 @@
 //!   + brute-force fallback（`md5(str(uin))[:4] == wxid_suffix` 枚举 2^24）
 //! - Windows：扫 `Weixin.exe` 内存，匹配 `[a-zA-Z0-9]{32}` 候选，按已知 AES ciphertext-block
 //!   反验（`find_image_key.py` / `find_image_key.c` 已写实）
-//! - Linux：上游空白；当前不实现，遇到 V2 .dat 返回 unsupported 错误
 
 #[cfg(target_os = "macos")]
 pub mod macos;

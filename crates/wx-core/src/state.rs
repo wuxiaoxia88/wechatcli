@@ -1,15 +1,82 @@
 //! Private, versioned metadata database. Message bodies never enter this module.
+use crate::disk::Budget;
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection};
 use std::path::Path;
 
+// Keep the reservation next to the SQLite write, including consumer updates
+// and the entire ingest transaction. Read-only calls do not acquire it.
+pub(crate) struct StateConnection {
+    db: Connection,
+    root: std::path::PathBuf,
+}
+impl std::ops::Deref for StateConnection {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.db
+    }
+}
+
+pub(crate) struct StateTransaction<'a> {
+    tx: rusqlite::Transaction<'a>,
+    budget: Budget<'a>,
+}
+impl<'a> std::ops::Deref for StateTransaction<'a> {
+    type Target = rusqlite::Transaction<'a>;
+    fn deref(&self) -> &Self::Target {
+        &self.tx
+    }
+}
+impl StateConnection {
+    pub(crate) fn transaction(&self) -> Result<StateTransaction<'_>> {
+        let budget = Budget::lock(&self.root)?;
+        budget.check(65536)?;
+        let tx = self.db.unchecked_transaction()?;
+        Ok(StateTransaction { tx, budget })
+    }
+    pub(crate) fn execute(&self, sql: &str, params: impl rusqlite::Params) -> Result<usize> {
+        let tx = self.transaction()?;
+        let n = tx.execute(sql, params)?;
+        tx.commit()?;
+        Ok(n)
+    }
+}
+impl StateTransaction<'_> {
+    pub(crate) fn commit(self) -> Result<()> {
+        // cache_spill is off, so all dirty pages are still resident. Allow
+        // space for WAL frames, checkpoint growth and SHM/header overhead.
+        let mut cache = 0;
+        let mut high = 0;
+        // SAFETY: the transaction owns a live connection for this synchronous
+        // status call. Both output pointers refer to local integers.
+        let rc = unsafe {
+            rusqlite::ffi::sqlite3_db_status(
+                self.tx.handle(),
+                rusqlite::ffi::SQLITE_DBSTATUS_CACHE_USED,
+                &mut cache,
+                &mut high,
+                0,
+            )
+        };
+        if rc != rusqlite::ffi::SQLITE_OK || cache < 0 {
+            bail!("state cache size unavailable");
+        }
+        self.budget.check(2 * cache as u64 + 65536)?;
+        self.tx.commit()?;
+        Ok(())
+    }
+}
+
 pub struct State {
-    pub(crate) conn: Connection,
+    pub(crate) conn: StateConnection,
     pub account: String,
     pub epoch: String,
 }
 impl State {
     pub fn open(path: &Path, account: &str) -> Result<Self> {
+        let root = path.parent().unwrap_or(Path::new("."));
+        let budget = Budget::lock(root)?;
+        budget.check(256 * 1024)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -54,8 +121,13 @@ impl State {
             |r| r.get(0),
         )?;
         conn.execute("INSERT INTO meta VALUES ('epoch',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value", [&epoch])?;
+        conn.execute_batch("PRAGMA cache_spill=OFF")?;
+        drop(budget);
         let mut state = Self {
-            conn,
+            conn: StateConnection {
+                db: conn,
+                root: root.to_owned(),
+            },
             account: account.into(),
             epoch,
         };
@@ -135,6 +207,7 @@ impl State {
         )?)
     }
     pub fn checkpoint(&self) -> Result<()> {
+        let _budget = Budget::lock(&self.conn.root)?;
         checkpoint(&self.conn)
     }
     pub fn head(&self) -> Result<i64> {
@@ -237,14 +310,75 @@ pub(crate) fn source_id(conn: &Connection, account: &str, shard: &str, table: &s
     Ok(conn.query_row("SELECT s.id FROM src_table s JOIN account a ON a.id=s.account_id WHERE a.hash=?1 AND s.shard=?2 AND s.tbl=?3",params![account,shard,table],|r|r.get(0))?)
 }
 /// Disk doctor reads counts without running migrations or creating a database.
-pub fn journal_rows(path: &Path) -> Result<u64> {
+/// Report the total, but compare the largest account with the same limit
+/// used by ingest. No account identifiers leave SQLite.
+pub fn journal_usage(path: &Path, limit: usize) -> Result<(u64, bool)> {
     let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    Ok(conn.query_row("SELECT count(*) FROM journal", [], |r| r.get(0))?)
+    conn.execute_batch("PRAGMA query_only=ON; PRAGMA temp_store=MEMORY")?;
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let source = if version < 2 {
+        "journal"
+    } else {
+        "journal_read"
+    };
+    let (total, max): (u64, u64) = conn.query_row(
+        &format!(
+            "SELECT coalesce(sum(n),0), coalesce(max(n),0)
+                  FROM (SELECT count(*) n FROM {source} GROUP BY account_id)"
+        ),
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok((total, max > limit as u64))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rejected_state_transaction_leaves_no_rows_or_spilled_pages() -> Result<()> {
+        let f = crate::testutil::Fixture::new();
+        let root = f.root.join("data");
+        std::fs::create_dir(&root)?;
+        let state = State::open(&root.join("state.db"), "a")?;
+        let before = crate::disk::audit(&root)?.total_bytes;
+        std::fs::File::create(root.join("config.json"))?
+            .set_len(crate::disk::DATA_LIMIT - before - 128 * 1024)?;
+        let tx = state.conn.transaction()?;
+        tx.execute("INSERT INTO query_meta VALUES('a',zeroblob(3145728))", [])?;
+        assert!(tx.commit().is_err());
+        let count: i64 = state
+            .conn
+            .query_row("SELECT count(*) FROM query_meta", [], |r| r.get(0))?;
+        assert_eq!(count, 0);
+        assert!(!crate::disk::audit(&root)?.data_over_quota);
+        Ok(())
+    }
+
+    #[test]
+    fn journal_limit_is_per_account() -> Result<()> {
+        let f = crate::testutil::Fixture::new();
+        let path = f.root.join("state.db");
+        let state = State::open(&path, "a")?;
+        for account in ["a", "b"] {
+            let source = source_id(&state.conn, account, "shard", "table")?;
+            state.conn.execute(
+                "INSERT INTO journal(event,src_table_id,local_id,create_time) VALUES(0,?1,1,1)",
+                [source],
+            )?;
+        }
+        let mut sync = crate::sync::Sync::new(state);
+        assert_eq!(
+            sync.journal_limit,
+            crate::config::SyncConfig::default().journal_limit
+        );
+        sync.journal_limit = 1;
+        assert_eq!(journal_usage(&path, sync.journal_limit)?, (2, false));
+        sync.state.conn.execute("INSERT INTO journal(event,src_table_id,local_id,create_time) SELECT event,src_table_id,2,2 FROM journal LIMIT 1",[])?;
+        assert_eq!(journal_usage(&path, sync.journal_limit)?, (3, true));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn v1_migration_preserves_consumers_sequences_and_metadata() {
         let f = crate::testutil::Fixture::new();

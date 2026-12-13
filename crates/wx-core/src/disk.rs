@@ -15,6 +15,7 @@ const ALLOWED: &[&str] = &[
     "models",
     "daemon.pid",
     "daemon.lock",
+    "quota.lock",
     "daemon.status",
     "daemon.sock",
 ];
@@ -73,24 +74,50 @@ pub fn audit(root: &Path) -> Result<Audit> {
     a.unexpected.sort();
     Ok(a)
 }
-pub fn ensure_capacity(root: &Path, incoming: u64) -> Result<()> {
-    let usage = |a: Audit| {
-        a.total_bytes
-            .saturating_sub(a.items.get("models").copied().unwrap_or(0))
-    };
-    if usage(audit(root)?) + incoming <= DATA_LIMIT {
-        return Ok(());
+/// Unlike daemon.lock, this lock is held only for the duration of one write.
+/// Never unlink the inode while other processes may be waiting on it.
+pub(crate) struct Budget<'a> {
+    root: &'a Path,
+    _file: std::fs::File,
+}
+impl<'a> Budget<'a> {
+    pub(crate) fn lock(root: &'a Path) -> Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join("quota.lock"))?;
+        file.lock()?;
+        Ok(Self { root, _file: file })
     }
-    for i in (1..=3).rev() {
-        let p = root.join(format!("logs/daemon.log.{i}"));
-        if p.exists() {
-            std::fs::remove_file(p)?;
-        }
-        if usage(audit(root)?) + incoming <= DATA_LIMIT {
+    pub(crate) fn check(&self, incoming: u64) -> Result<()> {
+        let root = self.root;
+        let usage = |a: Audit| {
+            // A checkpoint may extend state.db before truncating the WAL.
+            // Keep that space reserved even between separate transactions.
+            a.total_bytes
+                .saturating_sub(a.items.get("models").copied().unwrap_or(0))
+                .saturating_add(a.items.get("state.db-wal").copied().unwrap_or(0))
+        };
+        if usage(audit(root)?).saturating_add(incoming) <= DATA_LIMIT {
             return Ok(());
         }
+        for i in (1..=3).rev() {
+            let p = root.join(format!("logs/daemon.log.{i}"));
+            if p.exists() {
+                std::fs::remove_file(p)?;
+            }
+            if usage(audit(root)?).saturating_add(incoming) <= DATA_LIMIT {
+                return Ok(());
+            }
+        }
+        bail!("data quota exceeded; remove old logs and retry")
     }
-    bail!("data quota exceeded; remove old logs and retry")
+}
+/// Early preflight only. A writer must recheck inside its own critical section.
+pub fn ensure_capacity(root: &Path, incoming: u64) -> Result<()> {
+    Budget::lock(root)?.check(incoming)
 }
 pub fn atomic_write(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -101,9 +128,8 @@ pub fn atomic_write(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
         return Ok(());
     }
     std::fs::create_dir_all(parent)?;
-    if parent == crate::config::cli_dir() {
-        ensure_capacity(parent, bytes.len() as u64)?;
-    }
+    let budget = Budget::lock(parent)?;
+    budget.check(bytes.len() as u64)?;
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
     let mut created = false;
@@ -194,14 +220,19 @@ pub fn redact<T: std::fmt::Display + ?Sized>(value: &T) -> String {
 }
 pub fn event(location: &str, message: std::fmt::Arguments<'_>) {
     use std::io::Write;
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = LOCK.lock().unwrap();
+
     let line = format!("{location}: {}\n", message);
     let path = crate::config::log_path();
     let _ = (|| -> Result<()> {
         std::fs::create_dir_all(path.parent().unwrap())?;
-        rotate(&path, line.len() as u64)?;
-        ensure_capacity(&crate::config::cli_dir(), line.len() as u64)?;
+        let root = crate::config::cli_dir();
+        let budget = Budget::lock(&root)?;
+        let incoming = line.len() as u64;
+        if incoming > LOG_LIMIT {
+            bail!("log entry exceeds quota");
+        }
+        rotate(&path, incoming)?;
+        budget.check(incoming)?;
         let mut f = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -288,6 +319,30 @@ mod log_tests {
             "daemon 预热完成，3 个消息分片，耗时 120ms；路径 [redacted]"
         );
         assert_eq!(redact(&anyhow::anyhow!("synthetic secret")), "[redacted]");
+    }
+
+    #[test]
+    fn concurrent_writers_share_last_bytes() {
+        let fixture = crate::testutil::Fixture::new();
+        let root = fixture.root.join("data");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::File::create(root.join("state.db"))
+            .unwrap()
+            .set_len(super::DATA_LIMIT - 8)
+            .unwrap();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let write = |name: &str| {
+                start.wait();
+                super::atomic_write(&root.join(name), [0; 8]).is_ok()
+            };
+            let a = scope.spawn(move || write("config.json"));
+            let b = scope.spawn(move || write("daemon.pid"));
+            assert_ne!(a.join().unwrap(), b.join().unwrap());
+        });
+        let audit = super::audit(&root).unwrap();
+        assert_eq!(audit.total_bytes, super::DATA_LIMIT);
+        assert!(audit.unexpected.is_empty());
     }
 
     #[test]

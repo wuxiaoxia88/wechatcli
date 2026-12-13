@@ -124,3 +124,61 @@ impl SearchMatcher {
         }
     }
 }
+
+#[tokio::test]
+#[ignore = "synthetic rare keyword timing"]
+async fn rare_compressed_search_timing() -> Result<()> {
+    use crate::testutil::{Fixture, KEY};
+    let f = Fixture::new();
+    let rel = "message/message_0.db";
+    std::fs::create_dir(f.root.join("message"))?;
+    let mut writer = rusqlite::Connection::open(f.root.join(rel))?;
+    let hash = format!("{:x}", md5::compute("fixture"));
+    writer.execute_batch(&format!("PRAGMA key=\"x'{KEY}'\"; CREATE TABLE Name2Id(user_name TEXT); INSERT INTO Name2Id VALUES('fixture');
+        CREATE TABLE Msg_{hash}(local_id INTEGER PRIMARY KEY,server_id INTEGER,sort_seq INTEGER,create_time INTEGER,local_type INTEGER,real_sender_id INTEGER,message_content BLOB,WCDB_CT_message_content INTEGER);"))?;
+    let tx = writer.transaction()?;
+    let compressed = zstd::encode_all(&[b'0'; 1024][..], 1)?;
+    let hit = zstd::encode_all(&b"314159265"[..], 1)?;
+    let n = 10000;
+    {
+        let mut insert = tx.prepare(&format!(
+            "INSERT INTO Msg_{hash} VALUES(?1,?1,?1,?1,1,1,?2,4)"
+        ))?;
+        for i in 1..=n {
+            insert.execute(rusqlite::params![
+                i,
+                if i == 1 { &hit } else { &compressed }
+            ])?;
+        }
+    }
+    tx.commit()?;
+    let db = DbCache::new(f.root.clone(), HashMap::from([(rel.into(), KEY.into())])).await?;
+    let names = Names {
+        aliases: HashMap::new(),
+        map: HashMap::new(),
+        md5_to_uname: HashMap::from([(hash, "fixture".into())]),
+        msg_db_keys: vec![rel.into()],
+        biz_msg_db_keys: vec![],
+        verify_flags: HashMap::new(),
+    };
+    let start = std::time::Instant::now();
+    let page = page::messages_page(
+        &db,
+        &names,
+        None,
+        Some("314159265"),
+        page::PageOptions {
+            limit: 5,
+            ..Default::default()
+        },
+    )
+    .await?;
+    println!(
+        "rows={n} hits={} ms={}",
+        page.data.len(),
+        start.elapsed().as_millis()
+    );
+    assert_eq!(page.data.len(), 1);
+    assert!(page.meta.complete);
+    Ok(())
+}

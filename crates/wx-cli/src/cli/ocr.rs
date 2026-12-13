@@ -76,6 +76,12 @@ fn print_status(json: bool) -> Result<()> {
             data["languages"],
             data["hevc_decoder"].as_str().unwrap_or("")
         );
+        if let Some(hint) = data["error"]["hint"].as_str() {
+            println!(
+                "{} {hint}",
+                data["error"]["code"].as_str().unwrap_or_default()
+            );
+        }
     }
     Ok(())
 }

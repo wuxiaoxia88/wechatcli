@@ -26,11 +26,12 @@ pub struct ResolvedMemoryImage {
 pub async fn resolve_image_md5(db: &DbCache, id: &AttachmentId) -> Result<Option<String>> {
     let resource_db = db
         .get("message/message_resource.db")
-        .await?
+        .await
+        .map_err(resolver::resource_error)?
         .ok_or_else(|| Error::new("missing_key", "附件资源库不可用，请检查密钥"))?;
     let id = id.clone();
     tokio::task::spawn_blocking(move || {
-        let conn = resource_db.open()?;
+        let conn = resource_db.open().map_err(resolver::lookup_failed)?;
         Ok(
             resolver::lookup_md5_blocking(&conn, &id.chat, id.local_id, id.create_time, 3)?
                 .map(|m| m.md5),
@@ -43,7 +44,8 @@ pub async fn resolve_image_md5(db: &DbCache, id: &AttachmentId) -> Result<Option
 pub async fn read_image_in_memory(db: &DbCache, id: &AttachmentId) -> Result<ResolvedMemoryImage> {
     let resource_db = db
         .get("message/message_resource.db")
-        .await?
+        .await
+        .map_err(resolver::resource_error)?
         .ok_or_else(|| Error::new("missing_key", "附件资源库不可用，请检查密钥"))?;
     let wxchat_base = db
         .db_dir()
@@ -54,8 +56,15 @@ pub async fn read_image_in_memory(db: &DbCache, id: &AttachmentId) -> Result<Res
     let id = id.clone();
 
     tokio::task::spawn_blocking(move || -> Result<ResolvedMemoryImage> {
-        let resolved = resolver::resolve_blocking(&id, &resource_db, &attach_root)
-            .map_err(|_| Error::new("image_not_found", "未找到本地加密图片文件"))?;
+        let resolved =
+            resolver::resolve_blocking(&id, &resource_db, &attach_root).map_err(|err| {
+                let error = Error::from_anyhow(&err);
+                if error.code == "source_not_found" {
+                    Error::new("image_not_found", "未找到本地加密图片文件")
+                } else {
+                    error
+                }
+            })?;
         let unreadable = |_| Error::new("media_read_failed", "无法读取加密图片文件");
         let mut dat_bytes = Vec::new();
         std::fs::File::open(&resolved.dat_path)
@@ -134,9 +143,10 @@ pub fn status() -> serde_json::Value {
     #[cfg(target_os = "macos")]
     let (backend, languages, decoder) = ("apple-vision", vision::languages(), "videotoolbox");
     #[cfg(windows)]
-    let (backend, languages, decoder) = (
+    let (languages, available) = windows::probe();
+    #[cfg(windows)]
+    let (backend, decoder) = (
         "windows-media-ocr",
-        windows::languages(),
         if windows::ffmpeg_available() {
             "ffmpeg"
         } else {
@@ -145,16 +155,21 @@ pub fn status() -> serde_json::Value {
     );
     #[cfg(not(any(target_os = "macos", windows)))]
     let (backend, languages, decoder) = ("unsupported", Vec::<String>::new(), "missing");
-    #[cfg(windows)]
-    let available = languages.iter().any(|tag| windows::chinese(tag));
     #[cfg(not(windows))]
     let available = !languages.is_empty();
-    serde_json::json!({
+    let status = serde_json::json!({
         "backend": backend,
         "available": available,
         "languages": languages,
         "hevc_decoder": decoder
-    })
+    });
+    #[cfg(windows)]
+    if !available {
+        let mut status = status;
+        status["error"] = serde_json::json!(windows::unavailable());
+        return status;
+    }
+    status
 }
 
 #[cfg(any(target_os = "macos", windows))]

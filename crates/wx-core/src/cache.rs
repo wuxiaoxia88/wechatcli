@@ -91,6 +91,8 @@ type MsgTablesCacheSlot = Option<(CacheKey, Arc<Vec<(String, i64)>>)>;
 
 #[derive(Clone)]
 pub struct Database {
+    #[cfg(test)]
+    opens: Arc<std::sync::atomic::AtomicUsize>,
     path: PathBuf,
     key: String,
     idle: Arc<Mutex<Option<(u64, Connection)>>>,
@@ -194,6 +196,9 @@ impl Drop for Lease {
 
 impl Database {
     pub fn open(&self) -> Result<Lease> {
+        #[cfg(test)]
+        self.opens
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let db_fp = file_fingerprint(&self.path)?;
         #[cfg(unix)]
         let inode = db_fp.id;
@@ -257,6 +262,8 @@ impl DbCache {
         Ok(databases
             .entry(rel.to_owned())
             .or_insert_with(|| Database {
+                #[cfg(test)]
+                opens: Default::default(),
                 path: self.source_path(rel),
                 key,
                 idle: Arc::new(Mutex::new(None)),
@@ -264,6 +271,13 @@ impl DbCache {
                 msg_tables_cache: Arc::new(Mutex::new(None)),
             })
             .clone())
+    }
+    #[cfg(test)]
+    pub(crate) fn open_count(&self, rel: &str) -> usize {
+        self.database_entry(rel)
+            .unwrap()
+            .opens
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
     pub async fn get(&self, rel: &str) -> Result<Option<Database>> {
         let db = self.database_entry(rel)?;
