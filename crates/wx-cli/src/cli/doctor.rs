@@ -120,8 +120,16 @@ pub fn cmd_doctor(json: bool, fix: bool, disk: bool) -> Result<()> {
         let mut audit = crate::disk::audit(&config::cli_dir())?;
         let path = config::cli_dir().join("state.db");
         if path.exists() {
-            let conn = wx_core::state::journal_rows(&path)?;
-            audit.journal_rows = Some(conn);
+            let sync = if audit.items.contains_key("config.json") {
+                config::load_config()?.sync
+            } else {
+                config::SyncConfig::default()
+            };
+            let (rows, over) = wx_core::state::journal_usage(&path, sync.journal_limit)?;
+            if over {
+                anyhow::bail!("同步日志超过单账号 sync.journal_limit，请检查同步配置和裁剪状态");
+            }
+            audit.journal_rows = Some(rows);
         }
         let ok = audit.unexpected.is_empty() && !audit.logs_over_quota && !audit.data_over_quota;
 

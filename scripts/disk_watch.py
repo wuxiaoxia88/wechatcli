@@ -11,7 +11,7 @@ import tempfile
 import time
 
 ALLOWED = frozenset(("config.json", "pending_keys.json", "keys.dpapi", "state.db", "state.db-wal",
-                     "state.db-shm", "logs", "models", "daemon.pid", "daemon.lock",
+                     "state.db-shm", "logs", "models", "daemon.pid", "daemon.lock", "quota.lock",
                      "daemon.status", "daemon.sock"))
 
 
@@ -34,7 +34,17 @@ def snapshot(root):
             items[path.name] = amount
         else:
             unexpected += 1
-    rows = 0
+    rows = largest = 0
+    config = root / "config.json"
+    if config.is_symlink():
+        raise ValueError("unsafe_config")
+    raw = json.loads(config.read_text(encoding="utf-8")) if config.exists() else {}
+    if not isinstance(raw, dict) or not isinstance(raw.get("sync", {}), dict):
+        raise ValueError("invalid_config")
+    default = int(Path(__file__).with_name("journal_limit.txt").read_text())
+    limit = raw.get("sync", {}).get("journal_limit", default)
+    if type(limit) is not int or limit <= 0:
+        raise ValueError("invalid_journal_limit")
     state = root / "state.db"
     if state.exists():
         if state.is_symlink():
@@ -43,11 +53,21 @@ def snapshot(root):
         with closing(sqlite3.connect(state.as_uri() + "?mode=ro", uri=True, timeout=5)) as conn:
             conn.execute("PRAGMA query_only=ON")
             conn.execute("PRAGMA temp_store=MEMORY")
-            rows = conn.execute("SELECT count(*) FROM journal").fetchone()[0]
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name='journal_read'").fetchone():
+                rows, largest = conn.execute(
+                    "SELECT coalesce(sum(n),0),coalesce(max(n),0) FROM "
+                    "(SELECT count(*) n FROM journal_read GROUP BY account_id)"
+                ).fetchone()
+            else:
+                # Legacy databases without the dictionary view.
+                columns = {col[1] for col in conn.execute("PRAGMA table_info(journal)")}
+                group = " GROUP BY account_id" if "account_id" in columns else ""
+                counts = [row[0] for row in conn.execute("SELECT count(*) FROM journal" + group)]
+                rows, largest = sum(counts), max(counts, default=0)
     return dict(total_bytes=total, items=items, unexpected_file_count=unexpected,
                 journal_rows=rows, logs_over_quota=items["logs"] > 20 * 1024**2,
                 data_over_quota=total-items["models"] > 200 * 1024**2,
-                journal_over_quota=rows > 500000)
+                journal_over_quota=largest > limit)
 
 
 def main():

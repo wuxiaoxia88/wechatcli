@@ -9,17 +9,34 @@
 //!      下找对应文件，按 full > _h > _t 优先级选一个
 //!
 //! `<wxchat_base>` 由 daemon 已知（同 `db_dir` 的父目录），路径 layout 平台差异：
-//! - Linux: `~/Documents/xwechat_files/<wxid>`
 //! - macOS: `~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/<wxid>`
 //!   ⚠️  msg/attach/... 子树 layout 待我用真实账号验证；上游 docstring 只写了 Windows
 //! - Windows: `<root>\xwechat_files\<wxid>`（root 从 `%APPDATA%\Tencent\xwechat\config\*.ini` 读）
 
 use anyhow::Result;
 use chrono::TimeZone;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 
 use super::AttachmentId;
+
+pub(crate) fn lookup_failed<E>(_: E) -> crate::Error {
+    crate::Error::new(
+        "attachment_lookup_failed",
+        "附件索引或资源目录读取失败，请检查访问权限和资源库结构",
+    )
+}
+
+pub(crate) fn resource_error(err: anyhow::Error) -> crate::Error {
+    if err
+        .downcast_ref::<crate::Error>()
+        .is_some_and(|e| e.code == "missing_key")
+    {
+        crate::Error::new("missing_key", "附件资源库缺少密钥")
+    } else {
+        lookup_failed(err)
+    }
+}
 
 /// 单条 attachment 在资源库 + 本地 attach 树下的解析结果。
 #[derive(Debug, Clone)]
@@ -42,7 +59,7 @@ pub struct AttachmentMetadata {
 
 /// 用 `(chat, local_id)` 查 message_resource.db 拿 file md5。
 ///
-/// 调用方传已经解密好的 `message_resource.db` 路径（由 daemon 的 `DBCache` 准备）。
+/// 调用方传入资源库的在线只读连接。
 /// 同步函数 — caller 在 `spawn_blocking` 里跑。
 pub fn lookup_md5_blocking(
     conn: &Connection,
@@ -58,7 +75,8 @@ pub fn lookup_md5_blocking(
             [chat],
             |row| row.get(0),
         )
-        .ok();
+        .optional()
+        .map_err(lookup_failed)?;
     let Some(chat_id) = chat_id else {
         return Ok(None);
     };
@@ -79,9 +97,12 @@ pub fn lookup_md5_blocking(
             rusqlite::params![chat_id, local_id, msg_local_type_lo32, create_time],
             |row| row.get(0),
         )
-        .ok();
+        .optional()
+        .map_err(lookup_failed)?;
 
-    let packed: Option<Vec<u8>> = packed_exact.or_else(|| {
+    let packed: Option<Vec<u8>> = if packed_exact.is_some() {
+        packed_exact
+    } else {
         conn.query_row(
             "SELECT packed_info FROM MessageResourceInfo
              WHERE chat_id = ?1
@@ -92,8 +113,9 @@ pub fn lookup_md5_blocking(
             rusqlite::params![chat_id, local_id, msg_local_type_lo32],
             |row| row.get(0),
         )
-        .ok()
-    });
+        .optional()
+        .map_err(lookup_failed)?
+    };
 
     let Some(blob) = packed else {
         return Ok(None);
@@ -156,57 +178,50 @@ pub fn find_dat_file(
     chat: &str,
     file_md5: &str,
     create_time: i64,
-) -> Option<PathBuf> {
-    let chat_hash = format!("{:x}", md5::compute(chat.as_bytes()));
-    let chat_dir = attach_root.join(&chat_hash);
-    if !chat_dir.is_dir() {
-        return None;
-    }
-
-    // 第一步：试 create_time 当月 + 前后各一个月（共 3 个候选目录）
-    let candidates_ym: Vec<String> = three_month_candidates(create_time);
-    for ym in &candidates_ym {
-        let img_dir = chat_dir.join(ym).join("Img");
-        if let Some(p) = pick_best_in_img_dir(&img_dir, file_md5) {
-            return Some(p);
+) -> Result<Option<PathBuf>> {
+    let chat_dir = attach_root.join(format!("{:x}", md5::compute(chat.as_bytes())));
+    for month in three_month_candidates(create_time) {
+        if let Some(path) = pick_best_in_img_dir(&chat_dir.join(month).join("Img"), file_md5)? {
+            return Ok(Some(path));
         }
     }
-
-    // 第二步 fallback：扫整个 chat_dir 的所有月份子目录
-    let entries = std::fs::read_dir(&chat_dir).ok()?;
-    let mut all_months: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    // 已经试过的 3 个候选可以跳过，但成本极小；保留全量扫
-    all_months.sort();
-    for month_dir in all_months {
-        let img_dir = month_dir.join("Img");
-        if let Some(p) = pick_best_in_img_dir(&img_dir, file_md5) {
-            return Some(p);
+    let entries = match std::fs::read_dir(&chat_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(lookup_failed(e).into()),
+    };
+    let mut months = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(lookup_failed)?.path();
+        if metadata(&path)?.is_some_and(|m| m.is_dir()) {
+            months.push(path);
         }
     }
-    None
+    months.sort();
+    for month in months {
+        if let Some(path) = pick_best_in_img_dir(&month.join("Img"), file_md5)? {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
 }
 
-fn pick_best_in_img_dir(img_dir: &Path, file_md5: &str) -> Option<PathBuf> {
-    if !img_dir.is_dir() {
-        return None;
+fn metadata(path: &Path) -> Result<Option<std::fs::Metadata>> {
+    match std::fs::metadata(path) {
+        Ok(m) => Ok(Some(m)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(lookup_failed(e).into()),
     }
-    let full = img_dir.join(format!("{}.dat", file_md5));
-    if full.is_file() {
-        return Some(full);
+}
+
+fn pick_best_in_img_dir(img_dir: &Path, file_md5: &str) -> Result<Option<PathBuf>> {
+    for suffix in ["", "_h", "_t"] {
+        let path = img_dir.join(format!("{file_md5}{suffix}.dat"));
+        if metadata(&path)?.is_some_and(|m| m.is_file()) {
+            return Ok(Some(path));
+        }
     }
-    let hd = img_dir.join(format!("{}_h.dat", file_md5));
-    if hd.is_file() {
-        return Some(hd);
-    }
-    let thumb = img_dir.join(format!("{}_t.dat", file_md5));
-    if thumb.is_file() {
-        return Some(thumb);
-    }
-    None
+    Ok(None)
 }
 
 fn three_month_candidates(unix_ts: i64) -> Vec<String> {
@@ -230,7 +245,7 @@ pub fn attach_root_for(wxchat_base: &Path) -> PathBuf {
 
 /// 完整流程：用 `attachment_id` 拿 md5 + 找 .dat。失败返回带具体诊断信息的 `Err`。
 ///
-/// `resource_db_path` 由 daemon 提供（DBCache 已经解密好）；
+/// `resource_db_path` 是 daemon 缓存的加密库句柄。
 /// `attach_root` 由 caller 拼好（`attach_root_for(wxchat_base)`）。
 /// 同步函数 — caller 在 `spawn_blocking` 里跑。
 pub fn resolve_blocking(
@@ -246,7 +261,7 @@ pub fn resolve_blocking(
     };
 
     let meta = lookup_md5_blocking(
-        &*resource_db_path.open()?,
+        &*resource_db_path.open().map_err(lookup_failed)?,
         &id.chat,
         id.local_id,
         id.create_time,
@@ -254,14 +269,16 @@ pub fn resolve_blocking(
     )?
     .ok_or_else(|| {
         crate::Error::new(
-            "invalid_argument",
+            "source_not_found",
             "attachment_id 已过期或附件资源记录不存在",
         )
     })?;
 
-    let dat_path = find_dat_file(attach_root, &id.chat, &meta.md5, id.create_time)
+    let dat_path = find_dat_file(attach_root, &id.chat, &meta.md5, id.create_time)?
         .ok_or_else(|| crate::Error::new("source_not_found", "附件源文件不存在或尚未下载"))?;
-    let size = std::fs::metadata(&dat_path).map(|m| m.len()).unwrap_or(0);
+    let size = metadata(&dat_path)?
+        .ok_or_else(|| crate::Error::new("source_not_found", "附件源文件已清理"))?
+        .len();
 
     Ok(ResolvedAttachment {
         id: id.clone(),
@@ -274,6 +291,28 @@ pub fn resolve_blocking(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lookup_distinguishes_absence_and_failure() -> Result<()> {
+        let f = crate::testutil::Fixture::new();
+        let c = &f.writer;
+        let check = |err: anyhow::Error| {
+            assert_eq!(
+                crate::Error::from_anyhow(&err).code,
+                "attachment_lookup_failed"
+            )
+        };
+        check(lookup_md5_blocking(c, "", 1, 1, 3).unwrap_err());
+        c.execute_batch("CREATE TABLE ChatName2Id(user_name TEXT)")?;
+        assert!(lookup_md5_blocking(c, "", 1, 1, 3)?.is_none());
+        c.execute_batch("INSERT INTO ChatName2Id VALUES('')")?;
+        check(lookup_md5_blocking(c, "", 1, 1, 3).unwrap_err());
+        assert!(find_dat_file(&f.root, "", "", 1)?.is_none());
+        // ENOTDIR is deterministic even for privileged test runners.
+        std::fs::write(f.root.join(format!("{:x}", md5::compute(""))), [])?;
+        check(find_dat_file(&f.root, "", "", 1).unwrap_err());
+        Ok(())
+    }
 
     #[test]
     fn extract_md5_main_path() {
@@ -414,6 +453,7 @@ mod tests {
         assert_eq!(
             pick_best_in_img_dir(&img, md5)
                 .unwrap()
+                .unwrap()
                 .file_name()
                 .unwrap(),
             format!("{}_h.dat", md5).as_str()
@@ -422,6 +462,7 @@ mod tests {
         std::fs::write(img.join(format!("{}.dat", md5)), b"full").unwrap();
         assert_eq!(
             pick_best_in_img_dir(&img, md5)
+                .unwrap()
                 .unwrap()
                 .file_name()
                 .unwrap(),

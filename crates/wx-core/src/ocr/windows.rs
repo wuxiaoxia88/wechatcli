@@ -32,7 +32,7 @@ struct Apartment;
 impl Apartment {
     fn new() -> Result<Self> {
         // Worker threads own the apartment for as long as they own the engine.
-        unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(|_| failed())?;
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(|_| unavailable())?;
         Ok(Self)
     }
 }
@@ -66,11 +66,22 @@ fn installed_languages() -> ::windows::core::Result<Vec<String>> {
         .collect()
 }
 
-pub(super) fn languages() -> Vec<String> {
-    let Ok(_apartment) = Apartment::new() else {
-        return Vec::new();
-    };
-    installed_languages().unwrap_or_default()
+pub(super) fn unavailable() -> Error {
+    let mut e = Error::new("ocr_unavailable", "无法启动 Windows 系统 OCR");
+    e.hint=Some("请检查应用包标识，在设置 → 时间和语言 → 中文（简体）安装光学字符识别功能，重启 daemon 后运行 wx ocr status".into());
+    e
+}
+
+fn missing_decoder() -> Error {
+    let mut e = Error::new("hevc_decoder_missing", "无法启动 Windows HEVC 解码器");
+    e.hint = Some("请安装 ffmpeg，把 ffmpeg.exe 所在目录加入 PATH，重启 daemon 后重试".into());
+    e
+}
+
+pub(super) fn probe() -> (Vec<String>, bool) {
+    let mut languages = Vec::new();
+    let available = WindowsOcr::create(4096, &mut languages).is_ok();
+    (languages, available)
 }
 
 pub(super) struct WindowsOcr {
@@ -81,18 +92,23 @@ pub(super) struct WindowsOcr {
 
 impl WindowsOcr {
     pub fn new(max_side: u32) -> Result<Self> {
+        Self::create(max_side, &mut Vec::new())
+    }
+
+    fn create(max_side: u32, installed: &mut Vec<String>) -> Result<Self> {
         let apartment = Apartment::new()?;
-        let installed = installed_languages().map_err(|_| failed())?;
-        let preferred = Language::CreateLanguage(&HSTRING::from("zh-Hans-CN"))
-            .and_then(|language| OcrEngine::TryCreateFromLanguage(&language));
-        let engine = preferred.or_else(|_| OcrEngine::TryCreateFromUserProfileLanguages());
-        if !installed.iter().any(|tag| chinese(tag)) {
-            let mut error = Error::new("ocr_language_missing", "Windows 缺少中文 OCR 语言包");
-            error.hint = Some("设置 → 时间和语言 → 语言 → 中文（简体）→ 光学字符识别".into());
-            return Err(error.into());
+        *installed = installed_languages().map_err(|_| unavailable())?;
+        let tag = installed
+            .iter()
+            .find(|tag| chinese(tag))
+            .ok_or_else(unavailable)?;
+        let engine = Language::CreateLanguage(&HSTRING::from(tag.as_str()))
+            .and_then(|language| OcrEngine::TryCreateFromLanguage(&language))
+            .map_err(|_| unavailable())?;
+        let max_side = max_side.min(OcrEngine::MaxImageDimension().map_err(|_| unavailable())?);
+        if max_side == 0 {
+            return Err(unavailable().into());
         }
-        let engine = engine.map_err(|_| failed())?;
-        let max_side = max_side.min(OcrEngine::MaxImageDimension().map_err(|_| failed())?);
         Ok(Self {
             engine,
             max_side,
@@ -114,11 +130,7 @@ pub(super) fn ffmpeg_available() -> bool {
 
 fn decode_hevc(bytes: &[u8], deadline: Instant) -> Result<Vec<u8>> {
     let picture = hevc::first_picture(bytes)?;
-    let tool = ffmpeg_path().ok_or_else(|| {
-        let mut error = Error::new("ocr_decoder_missing", "Windows wxgf 解码需要 ffmpeg");
-        error.hint = Some("安装 ffmpeg 并将 ffmpeg.exe 所在目录加入 PATH，再重启 wx daemon".into());
-        error
-    })?;
+    let tool = ffmpeg_path().ok_or_else(missing_decoder)?;
     let mut child = Command::new(tool)
         .args([
             "-nostdin",
@@ -144,9 +156,9 @@ fn decode_hevc(bytes: &[u8], deadline: Instant) -> Result<Vec<u8>> {
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW.0)
         .spawn()
-        .map_err(|_| Error::new("ocr_decoder_missing", "无法启动 PATH 中的 ffmpeg.exe"))?;
-    let mut input = child.stdin.take().expect("piped stdin");
-    let stdout = child.stdout.take().expect("piped stdout");
+        .map_err(|_| missing_decoder())?;
+    let mut input = child.stdin.take().ok_or_else(missing_decoder)?;
+    let stdout = child.stdout.take().ok_or_else(missing_decoder)?;
     let stream = picture.annex_b();
     let overflow = AtomicBool::new(false);
     thread::scope(|scope| {
@@ -297,5 +309,20 @@ impl OcrBackend for WindowsOcr {
         })()
         .map_err(|_| failed())?;
         Ok(output(boxes, start))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn capability_errors_are_actionable() {
+        for (e, code) in [
+            (unavailable(), "ocr_unavailable"),
+            (missing_decoder(), "hevc_decoder_missing"),
+        ] {
+            assert_eq!(e.code, code);
+            assert!(e.hint.is_some_and(|h| !h.is_empty()));
+        }
     }
 }

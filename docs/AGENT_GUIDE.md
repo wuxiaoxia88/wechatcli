@@ -516,7 +516,7 @@ MCP 版本：循环调用 `sync_pull({"consumer": "my-agent", "limit": 100})`，
 | `missing_key` | 对应数据库缺少密钥 | 告诉用户哪个功能不可用；补密钥需要用户在本机终端操作 |
 | `keychain_auth_required` | 需要钥匙串授权 | 请用户在本机终端运行 `wx keychain authorize` |
 | `keychain_timeout` | 钥匙串没响应 | 请用户确认已登录、登录钥匙串已解锁 |
-| `process_access_denied` | 签名预检或进程内存访问被拒绝 | 请用户按 hint 检查 sudo 与签名；官方 Hardened Runtime 在扫描前报错，重签命令及风险见 hint，不自动操作 |
+| `process_access_denied` | 签名预检或进程内存访问被拒绝 | 请用户在系统终端按下方临时副本流程操作，保留官方签名 |
 | `process_not_found` | 找不到唯一 WeChat PID | 请用户确认微信正在运行 |
 | `encrypted_database_not_found` | 没找到加密数据库 | 请用户检查账号配置及登录状态 |
 | `database_scan_failed` | 枚举或读取数据库失败 | 请用户检查数据目录状态；权限问题另报 permission_denied |
@@ -549,7 +549,7 @@ MCP 版本：循环调用 `sync_pull({"consumer": "my-agent", "limit": 100})`，
 - **并发**：所有调用共享同一个后台服务，可以并发读取。语音转写比较耗 CPU，建议串行执行。
 - **权限跟着宿主 App 走**：运行你（Agent）的那个 App（Claude Code、Codex、AntiGravity、Cursor、Claude Desktop 等）必须在 系统设置 → 隐私与安全性 → **完全磁盘访问权限** 中开启，开启后要完全退出并重新打开该 App 才生效。后台服务由第一个调用 wx 的 App 启动，并继承它的权限；如果出现权限类错误，开好权限、重启 App 后，运行一次 `wx daemon stop`，让下次查询重新启动后台服务。在 SSH 会话里启动的后台服务读不了钥匙串，不要通过 SSH 验证功能。
 - **隐私名单**：用户可以在 `~/.wechatcli/config.json` 中设置 `mcp.allow_chats`（只放行）或 `mcp.deny_chats`（拒绝）。命中拒绝名单时，整批结果返回 `chat_not_allowed`，不会悄悄省略。
-- **微信升级后**：可能需要重新签名微信、重新取钥，这些都要用户在本机操作。可以用 `doctor --json` 帮用户诊断。
+- **微信升级后**：先用 `wx doctor --json` 检查。macOS 缺钥时，由用户退出官方微信，在仓库根目录运行 `sh scripts/macos-temp-extract.sh --run`。临时副本停在登录界面时按回车启动 hook，等就绪提示后再登录。密钥通过管道导入钥匙串，明文不落盘。
 - **不会写入微信目录**：所有读取都是只读的，不会产生解密后的数据库文件。
 
 ---

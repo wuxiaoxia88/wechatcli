@@ -18,7 +18,6 @@ decoded_images/
 hook_output.txt
 hook_start_output.txt
 hook_stderr.txt
-run_hook.bat
 
 # Python
 __pycache__/
@@ -28,5 +27,4 @@ __pycache__/
 # OS
 Thumbs.db
 find_all_keys_macos
-.claude/worktrees/
 .claude/

@@ -7,48 +7,62 @@ pub struct Audio {
     pub duration_ms: i64,
 }
 
-pub fn decode(bytes: &[u8]) -> Result<Audio> {
-    let standard = bytes.strip_prefix(&[2]).unwrap_or(bytes);
-    let header = if bytes.starts_with(b"\x02#!SILK_V3") {
+pub(super) fn header_type(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x02#!SILK_V3") {
         "tencent"
-    } else if standard.starts_with(b"#!SILK_V3") {
+    } else if bytes.starts_with(b"#!SILK_V3") {
         "standard"
     } else {
         container_kind(bytes)
-    };
-    let failure = || {
-        let mut e = Error::new("voice_decode_failed", "SILK 数据无效或解码失败");
-        e.details = serde_json::json!({"byte_length":bytes.len(),"header_type":header});
-        e
-    };
-    // Bound memory and require at least a packet. Do not forward headers/content to errors.
-    if !matches!(header, "tencent" | "standard") || bytes.len() > 4 * 1024 * 1024 {
-        return Err(failure().into());
     }
+}
+
+pub(super) const MAX_BYTES: usize = 4 * 1024 * 1024;
+
+pub(super) fn decode_failure(length: usize, bytes: &[u8]) -> Error {
+    let mut e = Error::new("voice_decode_failed", "SILK 数据无效或解码失败");
+    e.details = serde_json::json!({"byte_length":length,"header_type":header_type(bytes)});
+    e
+}
+
+pub(super) fn valid_framing(bytes: &[u8]) -> bool {
+    if !matches!(header_type(bytes), "tencent" | "standard") || bytes.len() > MAX_BYTES {
+        return false;
+    }
+    let standard = bytes.strip_prefix(&[2]).unwrap_or(bytes);
     // Validate framing before allocating decoded output. Each packet can contain up to 100ms.
     let mut packets = &standard[b"#!SILK_V3".len()..];
     let mut count = 0;
     while !packets.is_empty() {
         if packets.len() < 2 {
-            return Err(failure().into());
+            return false;
         }
         let size = i16::from_le_bytes([packets[0], packets[1]]);
         packets = &packets[2..];
         if size == -1 {
             if !packets.is_empty() {
-                return Err(failure().into());
+                return false;
             }
             break;
         }
         if size <= 0 || size as usize > 1024 || packets.len() < size as usize {
-            return Err(failure().into());
+            return false;
         }
         count += 1;
         if count > 6000 {
-            return Err(failure().into());
+            return false;
         }
         packets = &packets[size as usize..];
     }
+    count > 0
+}
+
+pub fn decode(bytes: &[u8]) -> Result<Audio> {
+    let failure = || decode_failure(bytes.len(), bytes);
+    if !valid_framing(bytes) {
+        return Err(failure().into());
+    }
+    let standard = bytes.strip_prefix(&[2]).unwrap_or(bytes);
     let pcm = silk_codec::DecoderBuilder::default()
         .output_sample_rate(24000)
         .build()
@@ -135,9 +149,11 @@ mod tests {
             }
             let _ = decode(&bytes);
         }
+        let error = Error::from_anyhow(&decode(b"bad").err().unwrap());
+        assert_eq!(error.code, "voice_decode_failed");
         assert_eq!(
-            Error::from_anyhow(&decode(b"bad").err().unwrap()).code,
-            "voice_decode_failed"
+            error.details,
+            serde_json::json!({"header_type":"unknown","byte_length":3})
         );
     }
 }

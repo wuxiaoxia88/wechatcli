@@ -33,7 +33,6 @@ anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
 
 # 跨平台路径
-dirs = "5"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

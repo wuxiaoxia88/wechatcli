@@ -81,7 +81,10 @@ pub struct SyncConfig {
 impl Default for SyncConfig {
     fn default() -> Self {
         Self {
-            journal_limit: 500_000,
+            journal_limit: include_str!("../../../scripts/journal_limit.txt")
+                .trim()
+                .parse()
+                .expect("invalid built-in journal limit"),
             tail_rows: 50,
             poll_ms: 1500,
         }
@@ -411,7 +414,7 @@ fn known_documents_dir() -> Option<PathBuf> {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn detect_db_dir_impl() -> Option<PathBuf> {
     None
 }
