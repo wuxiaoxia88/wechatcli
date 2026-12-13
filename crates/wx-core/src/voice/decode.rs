@@ -20,12 +20,15 @@ pub(super) fn header_type(bytes: &[u8]) -> &'static str {
 pub(super) const MAX_BYTES: usize = 4 * 1024 * 1024;
 
 pub(super) fn decode_failure(length: usize, bytes: &[u8]) -> Error {
-    let mut e = Error::new("voice_decode_failed", "SILK 数据无效或解码失败");
+    let mut e = Error::new("voice_decode_failed", "语音数据无效或解码失败");
     e.details = serde_json::json!({"byte_length":length,"header_type":header_type(bytes)});
     e
 }
 
 pub(super) fn valid_framing(bytes: &[u8]) -> bool {
+    if bytes.starts_with(OPUS_MAGIC) {
+        return opus_stream(bytes).is_some();
+    }
     if !matches!(header_type(bytes), "tencent" | "standard") || bytes.len() > MAX_BYTES {
         return false;
     }
@@ -49,7 +52,7 @@ pub(super) fn valid_framing(bytes: &[u8]) -> bool {
             return false;
         }
         count += 1;
-        if count > 6000 {
+        if count > MAX_PACKETS {
             return false;
         }
         packets = &packets[size as usize..];
@@ -57,8 +60,86 @@ pub(super) fn valid_framing(bytes: &[u8]) -> bool {
     count > 0
 }
 
+const OPUS_MAGIC: &[u8] = b"#!OPUS_RAW_V1";
+const MAX_PACKETS: usize = 6000;
+const RATE: opus1::SampleRate = opus1::SampleRate::Hz16000;
+
+struct OpusStream<'a> {
+    channels: opus1::Channels,
+    packets: Vec<&'a [u8]>,
+    samples: usize,
+}
+
+fn opus_stream(bytes: &[u8]) -> Option<OpusStream<'_>> {
+    use opus1::{packet, Channels};
+    if bytes.len() > MAX_BYTES {
+        return None;
+    }
+    let (header, mut data) = bytes.strip_prefix(OPUS_MAGIC)?.split_at_checked(3)?;
+    // Only the middle byte appears to indicate channels. The outer bytes
+    // (observed 02 and 00) are undocumented. Fall back to the packet TOC
+    // for unknown counts; a single Opus stream carries at most two channels.
+    let mut packets = Vec::new();
+    let mut samples = 0;
+    while !data.is_empty() {
+        let (size, rest) = data.split_at_checked(2)?;
+        let len = u16::from_le_bytes([size[0], size[1]]) as usize;
+        if len == 0 || packets.len() >= MAX_PACKETS {
+            return None;
+        }
+        let (payload, tail) = rest.split_at_checked(len)?;
+        let parsed = packet::parse(payload, packet::Framing::Normal).ok()?;
+        samples += parsed.nb_frames() * packet::samples_per_frame(parsed.toc(), RATE);
+        if samples > 16000 * 120 {
+            return None;
+        }
+        packets.push(payload);
+        data = tail;
+    }
+    let first = packets.first()?;
+    let channels = match header[1] {
+        1 => Channels::Mono,
+        2 => Channels::Stereo,
+        _ => packet::nb_channels(first[0]),
+    };
+    Some(OpusStream {
+        channels,
+        packets,
+        samples,
+    })
+}
+
+fn decode_opus(stream: OpusStream<'_>) -> Option<Audio> {
+    let mut decoder = opus1::OpusDecoder::new(RATE, stream.channels).ok()?;
+    let channels = stream.channels as usize;
+    // Opus packets contain at most 120 ms per channel.
+    let mut pcm = vec![0.0; 1920 * channels];
+    let mut samples = Vec::with_capacity(stream.samples);
+    for packet in stream.packets {
+        let count = decoder.decode(packet, 1920, &mut pcm).ok()?;
+        if count == 0 || samples.len() + count > stream.samples {
+            return None;
+        }
+        samples.extend(
+            pcm[..count * channels]
+                .chunks_exact(channels)
+                .map(|frame| frame.iter().sum::<f32>() / channels as f32),
+        );
+    }
+    (samples.len() == stream.samples).then_some(Audio {
+        duration_ms: samples.len() as i64 * 1000 / 16000,
+        sample_rate: 16000,
+        samples,
+    })
+}
+
 pub fn decode(bytes: &[u8]) -> Result<Audio> {
     let failure = || decode_failure(bytes.len(), bytes);
+    if bytes.starts_with(OPUS_MAGIC) {
+        return opus_stream(bytes)
+            .and_then(decode_opus)
+            .ok_or_else(|| failure().into());
+    }
     if !valid_framing(bytes) {
         return Err(failure().into());
     }
@@ -86,7 +167,9 @@ pub fn decode(bytes: &[u8]) -> Result<Audio> {
 /// Names a non-SILK container by its magic bytes only, for diagnostics.
 fn container_kind(bytes: &[u8]) -> &'static str {
     let at = |offset: usize, magic: &[u8]| bytes.get(offset..offset + magic.len()) == Some(magic);
-    if at(0, b"#!AMR-WB") {
+    if at(0, OPUS_MAGIC) {
+        "opus_raw"
+    } else if at(0, b"#!AMR-WB") {
         "amr_wb"
     } else if at(0, b"#!AMR") {
         "amr"
@@ -129,6 +212,76 @@ pub(crate) fn fixture() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn opus_fixture(channels: opus1::Channels, bandwidth: opus1::Bandwidth) -> Vec<u8> {
+        let mut encoder = opus1::OpusEncoder::new(
+            opus1::SampleRate::Hz48000,
+            channels,
+            opus1::Application::RestrictedLowDelay,
+        )
+        .unwrap();
+        encoder.set_bandwidth(Some(bandwidth));
+        let mut bytes = OPUS_MAGIC.to_vec();
+        bytes.extend([2, channels as u8, 0]);
+        let mut packet = [0; 1500];
+        for i in 0..50 {
+            let mut input = Vec::new();
+            for n in i * 960..(i + 1) * 960 {
+                let tone = (n as f32 * 440.0 * std::f32::consts::TAU / 48000.0).sin() * 0.5;
+                input.push(tone);
+                if channels == opus1::Channels::Stereo {
+                    input.push(0.0);
+                }
+            }
+            let len = encoder.encode(&input, 960, &mut packet).unwrap();
+            assert_eq!(opus1::packet::bandwidth(packet[0]), bandwidth);
+            bytes.extend((len as u16).to_le_bytes());
+            bytes.extend(&packet[..len]);
+        }
+        bytes
+    }
+
+    #[test]
+    fn opus_celt_roundtrip() {
+        use opus1::{Bandwidth, Channels};
+        for (channels, bandwidth, toc) in [
+            (Channels::Mono, Bandwidth::Wideband, 0xb8),
+            (Channels::Mono, Bandwidth::Fullband, 0xf8),
+            (Channels::Stereo, Bandwidth::Fullband, 0xfc),
+        ] {
+            let bytes = opus_fixture(channels, bandwidth);
+            assert_eq!(bytes[18], toc);
+            let audio = decode(&bytes).unwrap();
+            assert_eq!(audio.sample_rate, 16000);
+            assert!((audio.duration_ms - 1000).abs() <= 40);
+            assert_eq!(audio.samples.len(), 16000);
+            let rms = (audio.samples.iter().map(|x| x * x).sum::<f32>() / 16000.0).sqrt();
+            assert!((0.25..0.45).contains(&(rms * channels as usize as f32)));
+        }
+    }
+
+    #[test]
+    fn malformed_opus_is_classified() {
+        let header = b"#!OPUS_RAW_V1\x02\x01\x00";
+        for bytes in [
+            OPUS_MAGIC.to_vec(),
+            header.to_vec(),
+            [header.as_slice(), &[1]].concat(),
+            [header.as_slice(), &[0, 0]].concat(),
+            [header.as_slice(), &[255, 255, 0xb8]].concat(),
+            [header.as_slice(), &[1, 0, 0xbb]].concat(),
+            [header.as_slice(), &[1, 0, 0x80].repeat(MAX_PACKETS + 1)].concat(),
+            [header.as_slice(), &[1, 0, 0x18].repeat(2001)].concat(),
+            [header.as_slice(), &vec![0; MAX_BYTES]].concat(),
+        ] {
+            let error = Error::from_anyhow(&decode(&bytes).err().unwrap());
+            assert_eq!(error.code, "voice_decode_failed");
+            assert_eq!(
+                error.details,
+                serde_json::json!({"header_type":"opus_raw","byte_length":bytes.len()})
+            );
+        }
+    }
+
     #[test]
     fn synthesized_roundtrip_and_malformed_inputs() {
         let standard = fixture();

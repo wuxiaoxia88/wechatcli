@@ -5,6 +5,7 @@ edition = "2021"
 license = "Apache-2.0"
 [dependencies]
 crossbeam-channel = "0.5"
+opus1 = "=0.3.0"
 silk-codec = { version = "=0.3.1", default-features = false }
 sherpa-onnx = "=2.0.1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff"] }

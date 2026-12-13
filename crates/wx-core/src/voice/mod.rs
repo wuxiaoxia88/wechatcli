@@ -68,7 +68,10 @@ fn read_rows(conn: &rusqlite::Connection, id: i64) -> Result<Option<Vec<u8>>> {
             }
             continue;
         }
-        if matches!(decode::header_type(part), "standard" | "tencent") {
+        if matches!(
+            decode::header_type(part),
+            "standard" | "tencent" | "opus_raw"
+        ) {
             heads += 1;
             head = bytes.len()..bytes.len() + part.len();
         }
@@ -125,6 +128,24 @@ pub async fn read_voice(db: &DbCache, server_id: i64) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn opus_rows_keep_split_packet_and_ignore_unrelated_prefix() -> Result<()> {
+        let fixture = crate::testutil::Fixture::new();
+        let c = &fixture.writer;
+        c.execute_batch(
+            "CREATE TABLE VoiceInfo(svr_id INTEGER, data_index INTEGER, voice_data BLOB)",
+        )?;
+        let audio = b"#!OPUS_RAW_V1\x02\x01\x00\x03\x00\xf8\xff\xfe";
+        for (index, part) in [(1, &audio[..19]), (2, &audio[19..])] {
+            c.execute("INSERT INTO VoiceInfo VALUES(1,?1,?2)", (index, part))?;
+        }
+        assert_eq!(read_rows(c, 1)?.unwrap(), audio);
+        c.execute("INSERT INTO VoiceInfo VALUES(2,1,zeroblob(1))", [])?;
+        c.execute("INSERT INTO VoiceInfo VALUES(2,2,?1)", [audio.as_slice()])?;
+        assert_eq!(read_rows(c, 2)?.unwrap(), audio);
+        Ok(())
+    }
+
     #[test]
     fn indexed_and_legacy_rows() -> Result<()> {
         let fixture = crate::testutil::Fixture::new();
