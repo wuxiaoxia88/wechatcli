@@ -68,7 +68,7 @@ if [ "$MODE" = "dry-run" ]; then
     echo "6. open -n <TMP_DIR>/WeChat.app   # 必须经 LaunchServices 启动，直接执行二进制会崩溃"
     echo "7. sudo \"$WX\" key extract --hook-seconds $HOOK_SECONDS     # 临时副本停在登录界面时启动；hook 就绪后再登录并浏览图片"
     echo "8. trap 自动退出临时副本进程并 rm -rf <TMP_DIR>"
-    echo "9. \"$WX\" keychain authorize && \"$WX\" doctor --json"
+    echo "9. \"$WX\" keychain authorize && \"$WX\" daemon stop && \"$WX\" doctor --json   # 停掉缓存旧密钥的 daemon"
     echo "10. 正常重新打开官方 /Applications/WeChat.app（截图等功能完全不受影响）"
     exit 0
 fi
@@ -166,5 +166,7 @@ if [ -n "$TEMP_PID" ]; then
     TEMP_PID=""
 fi
 "$WX" keychain authorize || true
+# 运行中的 daemon 缓存了旧密钥；停掉它，下次调用会用新密钥重新启动。
+"$WX" daemon stop >/dev/null 2>&1 || true
 "$WX" doctor --json || true
 echo "[temp-extract] 完成！现在可以正常双击启动原版官方微信（截图与官方权限完好无损）。"
