@@ -14,7 +14,7 @@ pub fn decode(bytes: &[u8]) -> Result<Audio> {
     } else if standard.starts_with(b"#!SILK_V3") {
         "standard"
     } else {
-        "unknown"
+        container_kind(bytes)
     };
     let failure = || {
         let mut e = Error::new("voice_decode_failed", "SILK 数据无效或解码失败");
@@ -22,7 +22,7 @@ pub fn decode(bytes: &[u8]) -> Result<Audio> {
         e
     };
     // Bound memory and require at least a packet. Do not forward headers/content to errors.
-    if header == "unknown" || bytes.len() > 4 * 1024 * 1024 {
+    if !matches!(header, "tencent" | "standard") || bytes.len() > 4 * 1024 * 1024 {
         return Err(failure().into());
     }
     // Validate framing before allocating decoded output. Each packet can contain up to 100ms.
@@ -67,6 +67,38 @@ pub fn decode(bytes: &[u8]) -> Result<Audio> {
         sample_rate: 16000,
         duration_ms,
     })
+}
+
+/// Names a non-SILK container by its magic bytes only, for diagnostics.
+fn container_kind(bytes: &[u8]) -> &'static str {
+    let at = |offset: usize, magic: &[u8]| bytes.get(offset..offset + magic.len()) == Some(magic);
+    if at(0, b"#!AMR-WB") {
+        "amr_wb"
+    } else if at(0, b"#!AMR") {
+        "amr"
+    } else if at(0, b"OggS") {
+        "ogg"
+    } else if at(4, b"ftyp") {
+        "mp4"
+    } else if at(0, b"ID3") || at(0, &[0xff, 0xfb]) || at(0, &[0xff, 0xf3]) {
+        "mp3"
+    } else if at(0, &[0xff, 0xf1]) || at(0, &[0xff, 0xf9]) {
+        "aac_adts"
+    } else if at(0, b"RIFF") {
+        "riff"
+    } else if at(0, b"fLaC") {
+        "flac"
+    } else if at(0, &[0x28, 0xb5, 0x2f, 0xfd]) {
+        "zstd"
+    } else if at(0, &[0x1f, 0x8b]) {
+        "gzip"
+    } else if at(0, b"wxgf") {
+        "wxgf"
+    } else if at(0, &[0x02]) {
+        "prefix02_other"
+    } else {
+        "unknown"
+    }
 }
 
 #[cfg(test)]
